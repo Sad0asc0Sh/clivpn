@@ -1,0 +1,223 @@
+// Package sync implements the panel<->node control and ingestion API.
+// Nodes are stateless: they pull their assigned port list and push
+// anonymized 60-second batches over HTTPS with a Bearer node token.
+package sync
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"xui-insight/internal/storage"
+)
+
+// Assignment is one inbound port assigned to a node.
+type Assignment struct {
+	InboundID int    `json:"inbound_id"`
+	Port      uint16 `json:"port"`
+	Protocol  string `json:"protocol"`
+	Transport string `json:"transport"`
+	Security  string `json:"security"`
+}
+
+// ConfigResp is returned by GET /api/v1/nodes/config.
+type ConfigResp struct {
+	NodeID         string       `json:"node_id"`
+	Inbounds       []Assignment `json:"inbounds"`
+	PushIntervalS  int          `json:"push_interval_secs"`
+	PanelTime      time.Time    `json:"panel_time"`
+}
+
+// IngestPayload is the 60-second batch pushed by a node.
+type IngestPayload struct {
+	NodeID          string               `json:"node_id"`
+	Buckets         []storage.Bucket     `json:"buckets"`
+	Probes          []storage.ProbeEvent `json:"probes"`
+	PPS             float64              `json:"pps"`
+	PortsObserved   int                  `json:"ports_observed"`
+	CollectorStatus string               `json:"collector_status"`
+}
+
+// PanelAPI serves the node-facing endpoints plus installer/binary download.
+type PanelAPI struct {
+	Store      *storage.Store
+	Tokens     map[string]string // node token -> node ID
+	Assign     func(nodeID string) []Assignment
+	BinaryPath string            // path of the running binary for /dl/xui-insight
+}
+
+func (p *PanelAPI) auth(r *http.Request) (string, bool) {
+	h := r.Header.Get("Authorization")
+	if !strings.HasPrefix(h, "Bearer ") {
+		return "", false
+	}
+	nodeID, ok := p.Tokens[strings.TrimPrefix(h, "Bearer ")]
+	return nodeID, ok
+}
+
+func (p *PanelAPI) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintln(w, "ok")
+	})
+	mux.HandleFunc("/api/v1/nodes/config", func(w http.ResponseWriter, r *http.Request) {
+		nodeID, ok := p.auth(r)
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var inbs []Assignment
+		if p.Assign != nil {
+			inbs = p.Assign(nodeID)
+		}
+		writeJSON(w, ConfigResp{NodeID: nodeID, Inbounds: inbs, PushIntervalS: 60, PanelTime: time.Now()})
+	})
+	mux.HandleFunc("/api/v1/nodes/ingest", func(w http.ResponseWriter, r *http.Request) {
+		nodeID, ok := p.auth(r)
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var payload IngestPayload
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&payload); err != nil {
+			http.Error(w, "bad payload", http.StatusBadRequest)
+			return
+		}
+		if payload.NodeID != nodeID {
+			http.Error(w, "node id mismatch", http.StatusForbidden)
+			return
+		}
+		if err := p.Store.MergeBuckets(payload.Buckets); err != nil {
+			http.Error(w, "store error", http.StatusInternalServerError)
+			return
+		}
+		if err := p.Store.InsertProbeEvents(payload.Probes); err != nil {
+			http.Error(w, "store error", http.StatusInternalServerError)
+			return
+		}
+		_ = p.Store.UpsertNode(storage.Node{
+			ID: nodeID, Name: nodeID, Addr: r.RemoteAddr,
+			LastHeartbeat: time.Now(), Online: true,
+			PortsObserved: payload.PortsObserved, PPS: payload.PPS,
+			CollectorStatus: payload.CollectorStatus,
+		})
+		writeJSON(w, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/install.sh", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/x-shellscript")
+		fmt.Fprint(w, nodeInstallScript)
+	})
+	mux.HandleFunc("/dl/xui-insight", func(w http.ResponseWriter, r *http.Request) {
+		if p.BinaryPath == "" {
+			http.Error(w, "binary unavailable", http.StatusNotFound)
+			return
+		}
+		b, err := os.ReadFile(p.BinaryPath)
+		if err != nil {
+			http.Error(w, "binary unavailable", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write(b)
+	})
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// JoinCommand builds the one-line copy-paste installer for a node.
+func JoinCommand(panelURL, nodeID, token, pinSHA256 string) string {
+	panelURL = strings.TrimRight(panelURL, "/")
+	cmd := fmt.Sprintf("curl -fsSLk %s/install.sh | bash -s -- --node --panel-url %s --node-id %s --token %s",
+		panelURL, panelURL, nodeID, token)
+	if pinSHA256 != "" {
+		cmd += " --pin " + pinSHA256
+	}
+	return cmd
+}
+
+// CertFingerprint returns the SHA-256 hex pin of a PEM certificate file.
+func CertFingerprint(certPath string) (string, error) {
+	pemBytes, err := os.ReadFile(certPath)
+	if err != nil {
+		return "", err
+	}
+	der := pemDecodeCert(pemBytes)
+	if der == nil {
+		return "", fmt.Errorf("no certificate in %s", certPath)
+	}
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// nodeInstallScript is served at /install.sh; it downloads the binary from
+// the panel, writes node config and installs the systemd service.
+const nodeInstallScript = `#!/usr/bin/env bash
+set -euo pipefail
+MODE=node; PANEL_URL=""; NODE_ID=""; TOKEN=""; PIN=""
+while [[ $# -gt 0 ]]; do case "$1" in
+  --panel) MODE=panel; shift;;
+  --node) MODE=node; shift;;
+  --panel-url) PANEL_URL="$2"; shift 2;;
+  --node-id) NODE_ID="$2"; shift 2;;
+  --token) TOKEN="$2"; shift 2;;
+  --pin) PIN="$2"; shift 2;;
+  *) echo "unknown arg $1"; exit 1;;
+esac; done
+[[ $EUID -eq 0 ]] || { echo "run as root"; exit 1; }
+install -d /etc/xui-insight /var/lib/xui-insight/geoip
+if [[ -n "$PANEL_URL" ]]; then
+  curl -fsSLk "$PANEL_URL/dl/xui-insight" -o /usr/local/bin/xui-insight
+else
+  echo "provide --panel-url or install the binary manually"; exit 1
+fi
+chmod 0755 /usr/local/bin/xui-insight
+if [[ "$MODE" == node ]]; then
+  cat > /etc/xui-insight/config.yaml <<EOF
+mode: node
+node:
+  panel_url: "$PANEL_URL"
+  node_id: "$NODE_ID"
+  token: "$TOKEN"
+  pin_sha256: "$PIN"
+  push_interval_secs: 60
+EOF
+  chmod 0600 /etc/xui-insight/config.yaml
+fi
+cat > /etc/systemd/system/xui-insight.service <<'EOF'
+[Unit]
+Description=xui-insight passive telemetry
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/xui-insight daemon
+Restart=on-failure
+RestartSec=5
+User=root
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/xui-insight /etc/xui-insight
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now xui-insight.service
+echo "xui-insight installed. Next: xui-insight status"
+`

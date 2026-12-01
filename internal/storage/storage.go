@@ -1,0 +1,658 @@
+// Package storage persists anonymized telemetry in a pure-Go SQLite (WAL)
+// database. No raw IP ever enters any struct or column in this package.
+package storage
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"xui-insight/internal/stats"
+)
+
+// Bucket is the storage-side 1-minute bucket received from a collector
+// (local or remote). Route fields contain geo attributes only.
+type Bucket struct {
+	NodeID      string    `json:"node_id"`
+	InboundID   int       `json:"inbound_id"`
+	Port        uint16    `json:"port"`
+	Protocol    string    `json:"protocol"`
+	Transport   string    `json:"transport"`
+	ASN         uint      `json:"asn"`
+	ISP         string    `json:"isp"`
+	Province    string    `json:"province"`
+	WindowStart time.Time `json:"window_start"`
+	Attempts    int       `json:"total_attempts"`
+	OK          int       `json:"handshake_ok"`
+	Fail        int       `json:"handshake_fail"`
+	EarlyDrops  int       `json:"early_drops"`
+	Samples     []float64 `json:"rtt_samples"`
+}
+
+// ProbeEvent mirrors collector.ProbeEvent for ingestion/storage.
+type ProbeEvent struct {
+	Time      time.Time `json:"time"`
+	NodeID    string    `json:"node_id"`
+	InboundID int       `json:"inbound_id"`
+	Kind      string    `json:"kind"`
+	Score     int       `json:"score"`
+}
+
+type Node struct {
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	Addr            string    `json:"addr"`
+	LastHeartbeat   time.Time `json:"last_heartbeat"`
+	Online          bool      `json:"online"`
+	PortsObserved   int       `json:"ports_observed"`
+	PPS             float64   `json:"pps"`
+	CollectorStatus string    `json:"collector_status"`
+}
+
+type Inbound struct {
+	ID        int    `json:"id"`
+	NodeID    string `json:"node_id"`
+	Port      uint16 `json:"port"`
+	Protocol  string `json:"protocol"`
+	Transport string `json:"transport"`
+	Security  string `json:"security"`
+	Tag       string `json:"tag"`
+	Direct    bool   `json:"direct"`
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS nodes (
+	id TEXT PRIMARY KEY, name TEXT, addr TEXT,
+	last_heartbeat INTEGER, online INTEGER,
+	ports_observed INTEGER, pps REAL, collector_status TEXT
+);
+CREATE TABLE IF NOT EXISTS inbounds (
+	id INTEGER, node_id TEXT, port INTEGER, protocol TEXT, transport TEXT,
+	security TEXT, tag TEXT, direct INTEGER,
+	PRIMARY KEY (id, node_id)
+);
+CREATE TABLE IF NOT EXISTS route_metrics_5m (
+	window_start INTEGER, node_id TEXT, inbound_id INTEGER, port INTEGER,
+	protocol TEXT, transport TEXT, asn INTEGER, isp TEXT, province TEXT,
+	attempts INTEGER, handshake_ok INTEGER, handshake_fail INTEGER, early_drops INTEGER,
+	rtt_samples TEXT, rtt_p50 REAL, rtt_p95 REAL,
+	PRIMARY KEY (window_start, node_id, inbound_id, port, protocol, transport, asn, isp, province)
+);
+CREATE TABLE IF NOT EXISTS probe_events (
+	ts INTEGER, node_id TEXT, inbound_id INTEGER, kind TEXT, score INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_probe_ts ON probe_events (ts);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS isp_rankings (
+	asn INTEGER, province TEXT, node_id TEXT, inbound_id INTEGER,
+	score REAL, success_rate REAL, p50_rtt REAL, early_drop_rate REAL,
+	updated_at INTEGER, expires_at INTEGER,
+	PRIMARY KEY (asn, province, node_id, inbound_id)
+);
+CREATE TABLE IF NOT EXISTS alerts_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT,
+	node_id TEXT, inbound_id INTEGER, asn INTEGER, province TEXT,
+	message TEXT, alternatives TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts_log (ts);
+`
+
+const maxSamples = 1024
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(path string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // modernc.org/sqlite: serialize writers
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// MergeBuckets folds 1-minute buckets into 5-minute rollup rows. RTT samples
+// are merged (capped) and percentiles recomputed exactly over the sample set.
+func (s *Store) MergeBuckets(buckets []Bucket) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, b := range buckets {
+		w := b.WindowStart.Truncate(5 * time.Minute).Unix()
+		var existing sql.NullString
+		var a, ok, f, e int
+		err := tx.QueryRow(`SELECT attempts, handshake_ok, handshake_fail, early_drops, rtt_samples
+			FROM route_metrics_5m WHERE window_start=? AND node_id=? AND inbound_id=? AND port=?
+			AND protocol=? AND transport=? AND asn=? AND isp=? AND province=?`,
+			w, b.NodeID, b.InboundID, b.Port, b.Protocol, b.Transport, b.ASN, b.ISP, b.Province).
+			Scan(&a, &ok, &f, &e, &existing)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		samples := b.Samples
+		if existing.Valid && existing.String != "" {
+			var old []float64
+			if json.Unmarshal([]byte(existing.String), &old) == nil {
+				samples = append(old, samples...)
+			}
+		}
+		if len(samples) > maxSamples {
+			samples = samples[len(samples)-maxSamples:]
+		}
+		sb, _ := json.Marshal(samples)
+		_, err = tx.Exec(`INSERT INTO route_metrics_5m
+			(window_start,node_id,inbound_id,port,protocol,transport,asn,isp,province,
+			 attempts,handshake_ok,handshake_fail,early_drops,rtt_samples,rtt_p50,rtt_p95)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT DO UPDATE SET
+			 attempts=excluded.attempts, handshake_ok=excluded.handshake_ok,
+			 handshake_fail=excluded.handshake_fail, early_drops=excluded.early_drops,
+			 rtt_samples=excluded.rtt_samples, rtt_p50=excluded.rtt_p50, rtt_p95=excluded.rtt_p95`,
+			w, b.NodeID, b.InboundID, b.Port, b.Protocol, b.Transport, b.ASN, b.ISP, b.Province,
+			a+b.Attempts, ok+b.OK, f+b.Fail, e+b.EarlyDrops, string(sb),
+			stats.Percentile(samples, 50), stats.Percentile(samples, 95))
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) InsertProbeEvents(events []ProbeEvent) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, e := range events {
+		if _, err := tx.Exec(`INSERT INTO probe_events (ts,node_id,inbound_id,kind,score) VALUES (?,?,?,?,?)`,
+			e.Time.Unix(), e.NodeID, e.InboundID, e.Kind, e.Score); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UpsertNode(n Node) error {
+	online := 0
+	if n.Online {
+		online = 1
+	}
+	_, err := s.db.Exec(`INSERT INTO nodes (id,name,addr,last_heartbeat,online,ports_observed,pps,collector_status)
+		VALUES (?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET name=excluded.name, addr=excluded.addr,
+		last_heartbeat=excluded.last_heartbeat, online=excluded.online,
+		ports_observed=excluded.ports_observed, pps=excluded.pps, collector_status=excluded.collector_status`,
+		n.ID, n.Name, n.Addr, n.LastHeartbeat.Unix(), online, n.PortsObserved, n.PPS, n.CollectorStatus)
+	return err
+}
+
+func (s *Store) UpsertInbounds(inbs []Inbound) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, i := range inbs {
+		d := 0
+		if i.Direct {
+			d = 1
+		}
+		if _, err := tx.Exec(`INSERT INTO inbounds (id,node_id,port,protocol,transport,security,tag,direct)
+			VALUES (?,?,?,?,?,?,?,?)
+			ON CONFLICT(id,node_id) DO UPDATE SET port=excluded.port, protocol=excluded.protocol,
+			transport=excluded.transport, security=excluded.security, tag=excluded.tag, direct=excluded.direct`,
+			i.ID, i.NodeID, i.Port, i.Protocol, i.Transport, i.Security, i.Tag, d); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Nodes() ([]Node, error) {
+	rows, err := s.db.Query(`SELECT id,name,addr,last_heartbeat,online,ports_observed,pps,collector_status FROM nodes ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Node
+	for rows.Next() {
+		var n Node
+		var hb int64
+		var online int
+		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &hb, &online, &n.PortsObserved, &n.PPS, &n.CollectorStatus); err != nil {
+			return nil, err
+		}
+		n.LastHeartbeat = time.Unix(hb, 0)
+		n.Online = online == 1
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Inbounds() ([]Inbound, error) {
+	rows, err := s.db.Query(`SELECT id,node_id,port,protocol,transport,security,tag,direct FROM inbounds ORDER BY node_id,id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Inbound
+	for rows.Next() {
+		var i Inbound
+		var d int
+		if err := rows.Scan(&i.ID, &i.NodeID, &i.Port, &i.Protocol, &i.Transport, &i.Security, &i.Tag, &d); err != nil {
+			return nil, err
+		}
+		i.Direct = d == 1
+		out = append(out, i)
+	}
+	return out, rows.Err()
+}
+
+// Cell is one ISP x Inbound aggregation for the health matrix.
+type Cell struct {
+	ISP, Province string
+	NodeID        string
+	InboundID     int
+	Protocol      string
+	Transport     string
+	Attempts      int
+	OK            int
+	EarlyDrops    int
+	P50           float64
+	P95           float64
+}
+
+// Cells aggregates route metrics since the given time.
+func (s *Store) Cells(since time.Time) ([]Cell, error) {
+	rows, err := s.db.Query(`SELECT isp,province,node_id,inbound_id,protocol,transport,
+		attempts,handshake_ok,early_drops,rtt_samples FROM route_metrics_5m WHERE window_start>=?`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type agg struct {
+		cell    Cell
+		samples []float64
+	}
+	m := map[string]*agg{}
+	var order []string
+	for rows.Next() {
+		var c Cell
+		var samplesJSON string
+		if err := rows.Scan(&c.ISP, &c.Province, &c.NodeID, &c.InboundID, &c.Protocol, &c.Transport,
+			&c.Attempts, &c.OK, &c.EarlyDrops, &samplesJSON); err != nil {
+			return nil, err
+		}
+		key := fmt.Sprintf("%s|%s|%s|%d|%s|%s", c.ISP, c.Province, c.NodeID, c.InboundID, c.Protocol, c.Transport)
+		a := m[key]
+		if a == nil {
+			a = &agg{cell: Cell{
+				ISP: c.ISP, Province: c.Province, NodeID: c.NodeID,
+				InboundID: c.InboundID, Protocol: c.Protocol, Transport: c.Transport,
+			}}
+			m[key] = a
+			order = append(order, key)
+		}
+		a.cell.Attempts += c.Attempts
+		a.cell.OK += c.OK
+		a.cell.EarlyDrops += c.EarlyDrops
+		var ss []float64
+		if json.Unmarshal([]byte(samplesJSON), &ss) == nil {
+			a.samples = append(a.samples, ss...)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]Cell, 0, len(order))
+	for _, k := range order {
+		a := m[k]
+		a.cell.P50 = stats.Percentile(a.samples, 50)
+		a.cell.P95 = stats.Percentile(a.samples, 95)
+		out = append(out, a.cell)
+	}
+	return out, nil
+}
+
+// ProbeSummary is the rolling-window probe status of one inbound.
+type ProbeSummary struct {
+	NodeID    string
+	InboundID int
+	Replays   int
+	Bursts    int
+	Score     int
+	LastEvent time.Time
+}
+
+func (s *Store) ProbeSummaries(since time.Time) ([]ProbeSummary, error) {
+	rows, err := s.db.Query(`SELECT node_id,inbound_id,kind,ts,score FROM probe_events WHERE ts>=? ORDER BY ts`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	m := map[string]*ProbeSummary{}
+	var order []string
+	for rows.Next() {
+		var nodeID, kind string
+		var inboundID, score int
+		var ts int64
+		if err := rows.Scan(&nodeID, &inboundID, &kind, &ts, &score); err != nil {
+			return nil, err
+		}
+		key := fmt.Sprintf("%s|%d", nodeID, inboundID)
+		ps := m[key]
+		if ps == nil {
+			ps = &ProbeSummary{NodeID: nodeID, InboundID: inboundID}
+			m[key] = ps
+			order = append(order, key)
+		}
+		switch kind {
+		case "replay":
+			ps.Replays++
+		case "burst":
+			ps.Bursts++
+		}
+		if score > ps.Score {
+			ps.Score = score
+		}
+		ps.LastEvent = time.Unix(ts, 0)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]ProbeSummary, 0, len(order))
+	for _, k := range order {
+		out = append(out, *m[k])
+	}
+	return out, nil
+}
+
+// Prune removes data older than the retention window.
+func (s *Store) Prune(retentionDays int) error {
+	cutoff := time.Now().AddDate(0, 0, -retentionDays).Unix()
+	if _, err := s.db.Exec(`DELETE FROM route_metrics_5m WHERE window_start<?`, cutoff); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM probe_events WHERE ts<?`, cutoff); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM alerts_log WHERE ts<?`, cutoff); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM isp_rankings WHERE expires_at<?`, time.Now().Unix())
+	return err
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+func (s *Store) Setting(key string) (string, error) {
+	var v string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return v, err
+}
+
+// --- Phase 2: rankings, alerts, route windows ---
+
+// Ranking is one live Direct-quality ranking entry with a 6-hour TTL.
+type Ranking struct {
+	ASN       uint      `json:"asn"`
+	Province  string    `json:"province"`
+	NodeID    string    `json:"node_id"`
+	InboundID int       `json:"inbound_id"`
+	Score     float64   `json:"score"`
+	Success   float64   `json:"success_rate"`
+	P50       float64   `json:"p50_rtt"`
+	EarlyDrop float64   `json:"early_drop_rate"`
+	UpdatedAt time.Time `json:"updated_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+func (s *Store) UpsertRankings(rs []Ranking) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, r := range rs {
+		if _, err := tx.Exec(`INSERT INTO isp_rankings
+			(asn,province,node_id,inbound_id,score,success_rate,p50_rtt,early_drop_rate,updated_at,expires_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(asn,province,node_id,inbound_id) DO UPDATE SET
+			score=excluded.score, success_rate=excluded.success_rate, p50_rtt=excluded.p50_rtt,
+			early_drop_rate=excluded.early_drop_rate, updated_at=excluded.updated_at, expires_at=excluded.expires_at`,
+			r.ASN, r.Province, r.NodeID, r.InboundID, r.Score, r.Success, r.P50, r.EarlyDrop,
+			r.UpdatedAt.Unix(), r.ExpiresAt.Unix()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// Rankings returns non-expired rankings for (asn, province), best first.
+func (s *Store) Rankings(asn uint, province string, now time.Time) ([]Ranking, error) {
+	rows, err := s.db.Query(`SELECT asn,province,node_id,inbound_id,score,success_rate,p50_rtt,early_drop_rate,updated_at,expires_at
+		FROM isp_rankings WHERE asn=? AND province=? AND expires_at>? ORDER BY score DESC`, asn, province, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Ranking
+	for rows.Next() {
+		var r Ranking
+		var up, ex int64
+		if err := rows.Scan(&r.ASN, &r.Province, &r.NodeID, &r.InboundID, &r.Score, &r.Success, &r.P50, &r.EarlyDrop, &up, &ex); err != nil {
+			return nil, err
+		}
+		r.UpdatedAt = time.Unix(up, 0)
+		r.ExpiresAt = time.Unix(ex, 0)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// AllRankings returns every non-expired ranking, best first.
+func (s *Store) AllRankings(now time.Time) ([]Ranking, error) {
+	rows, err := s.db.Query(`SELECT asn,province,node_id,inbound_id,score,success_rate,p50_rtt,early_drop_rate,updated_at,expires_at
+		FROM isp_rankings WHERE expires_at>? ORDER BY score DESC`, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Ranking
+	for rows.Next() {
+		var r Ranking
+		var up, ex int64
+		if err := rows.Scan(&r.ASN, &r.Province, &r.NodeID, &r.InboundID, &r.Score, &r.Success, &r.P50, &r.EarlyDrop, &up, &ex); err != nil {
+			return nil, err
+		}
+		r.UpdatedAt = time.Unix(up, 0)
+		r.ExpiresAt = time.Unix(ex, 0)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// AlertRecord is one persisted alert (inspectable via `xui-insight alerts`).
+type AlertRecord struct {
+	ID           int64     `json:"id"`
+	Time         time.Time `json:"time"`
+	Kind         string    `json:"kind"`
+	NodeID       string    `json:"node_id"`
+	InboundID    int       `json:"inbound_id"`
+	ASN          uint      `json:"asn"`
+	Province     string    `json:"province"`
+	Message      string    `json:"message"`
+	Alternatives []string  `json:"alternatives,omitempty"`
+}
+
+func (s *Store) InsertAlert(a AlertRecord) error {
+	alts, _ := json.Marshal(a.Alternatives)
+	_, err := s.db.Exec(`INSERT INTO alerts_log (ts,kind,node_id,inbound_id,asn,province,message,alternatives)
+		VALUES (?,?,?,?,?,?,?,?)`,
+		a.Time.Unix(), a.Kind, a.NodeID, a.InboundID, a.ASN, a.Province, a.Message, string(alts))
+	return err
+}
+
+func (s *Store) Alerts(limit int) ([]AlertRecord, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`SELECT id,ts,kind,node_id,inbound_id,asn,province,message,alternatives
+		FROM alerts_log ORDER BY ts DESC, id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AlertRecord
+	for rows.Next() {
+		var a AlertRecord
+		var ts int64
+		var alts string
+		if err := rows.Scan(&a.ID, &ts, &a.Kind, &a.NodeID, &a.InboundID, &a.ASN, &a.Province, &a.Message, &alts); err != nil {
+			return nil, err
+		}
+		a.Time = time.Unix(ts, 0)
+		_ = json.Unmarshal([]byte(alts), &a.Alternatives)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// RouteWindow is one (NodeID, InboundID, ASN, Province) aggregate for a
+// single 5-minute window — the analyzer's input unit.
+type RouteWindow struct {
+	NodeID      string
+	InboundID   int
+	ASN         uint
+	Province    string
+	WindowStart time.Time
+	Attempts    int
+	OK          int
+	EarlyDrops  int
+	P50         float64
+}
+
+func (s *Store) scanRouteWindows(rows *sql.Rows) ([]RouteWindow, error) {
+	defer rows.Close()
+	var out []RouteWindow
+	for rows.Next() {
+		var w RouteWindow
+		var ws int64
+		var samplesJSON string
+		if err := rows.Scan(&w.NodeID, &w.InboundID, &w.ASN, &w.Province, &ws,
+			&w.Attempts, &w.OK, &w.EarlyDrops, &samplesJSON); err != nil {
+			return nil, err
+		}
+		w.WindowStart = time.Unix(ws, 0)
+		var samples []float64
+		if json.Unmarshal([]byte(samplesJSON), &samples) == nil {
+			w.P50 = stats.Percentile(samples, 50)
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// LatestWindowStart returns the newest 5-minute window in the database.
+func (s *Store) LatestWindowStart() (time.Time, error) {
+	var ws sql.NullInt64
+	if err := s.db.QueryRow(`SELECT MAX(window_start) FROM route_metrics_5m`).Scan(&ws); err != nil {
+		return time.Time{}, err
+	}
+	if !ws.Valid {
+		return time.Time{}, nil
+	}
+	return time.Unix(ws.Int64, 0), nil
+}
+
+// RouteWindowsAt aggregates all routes for one exact 5-minute window.
+// rtt_samples are merged per route before computing p50.
+func (s *Store) RouteWindowsAt(w time.Time) ([]RouteWindow, error) {
+	rows, err := s.db.Query(`SELECT node_id, inbound_id, asn, province, window_start,
+		attempts, handshake_ok, early_drops, rtt_samples
+		FROM route_metrics_5m WHERE window_start=?`, w.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type agg struct {
+		w       RouteWindow
+		samples []float64
+	}
+	m := map[string]*agg{}
+	var order []string
+	for rows.Next() {
+		var rw RouteWindow
+		var ws int64
+		var samplesJSON string
+		if err := rows.Scan(&rw.NodeID, &rw.InboundID, &rw.ASN, &rw.Province, &ws,
+			&rw.Attempts, &rw.OK, &rw.EarlyDrops, &samplesJSON); err != nil {
+			return nil, err
+		}
+		key := fmt.Sprintf("%s|%d|%d|%s", rw.NodeID, rw.InboundID, rw.ASN, rw.Province)
+		a := m[key]
+		if a == nil {
+			a = &agg{w: RouteWindow{
+				NodeID: rw.NodeID, InboundID: rw.InboundID, ASN: rw.ASN, Province: rw.Province,
+				WindowStart: time.Unix(ws, 0),
+			}}
+			m[key] = a
+			order = append(order, key)
+		}
+		a.w.Attempts += rw.Attempts
+		a.w.OK += rw.OK
+		a.w.EarlyDrops += rw.EarlyDrops
+		var ss []float64
+		if json.Unmarshal([]byte(samplesJSON), &ss) == nil {
+			a.samples = append(a.samples, ss...)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]RouteWindow, 0, len(order))
+	for _, k := range order {
+		a := m[k]
+		a.w.P50 = stats.Percentile(a.samples, 50)
+		out = append(out, a.w)
+	}
+	return out, nil
+}
+
+// RouteHistory returns all windows of one route since the given time
+// (used for the time-aware baseline).
+func (s *Store) RouteHistory(nodeID string, inboundID int, asn uint, province string, since time.Time) ([]RouteWindow, error) {
+	rows, err := s.db.Query(`SELECT node_id, inbound_id, asn, province, window_start,
+		attempts, handshake_ok, early_drops, rtt_samples
+		FROM route_metrics_5m WHERE node_id=? AND inbound_id=? AND asn=? AND province=? AND window_start>=?
+		ORDER BY window_start`, nodeID, inboundID, asn, province, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	return s.scanRouteWindows(rows)
+}

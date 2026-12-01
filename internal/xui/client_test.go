@@ -1,0 +1,270 @@
+package xui
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func inboundObj() []map[string]any {
+	return []map[string]any{
+		{"id": 1, "port": 443, "protocol": "vless", "tag": "direct-reality", "remark": "", "enable": true,
+			"streamSettings": `{"network":"tcp","security":"reality"}`},
+		{"id": 2, "port": 8443, "protocol": "vless", "tag": "direct-ws", "remark": "", "enable": true,
+			"streamSettings": `{"network":"ws","security":"tls"}`},
+		{"id": 3, "port": 2087, "protocol": "trojan", "tag": "relay-hop", "remark": "", "enable": true,
+			"streamSettings": `{"network":"grpc","security":"tls"}`},
+		{"id": 4, "port": 9999, "protocol": "vmess", "tag": "disabled", "remark": "", "enable": false,
+			"streamSettings": ``},
+	}
+}
+
+// mockPanel builds a v3.12-style panel. slim=false omits the /slim endpoint
+// (404) to exercise the fallback path.
+func mockPanel(t *testing.T, requireToken string, slim bool) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	authOK := func(r *http.Request) bool {
+		if requireToken != "" {
+			return r.Header.Get("Authorization") == "Bearer "+requireToken
+		}
+		c, err := r.Cookie("3x-ui")
+		return err == nil && c.Value == "session"
+	}
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("username") != "admin" || r.FormValue("password") != "secret" {
+			json.NewEncoder(w).Encode(map[string]any{"success": false, "msg": "bad credentials"})
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: "3x-ui", Value: "session"})
+		json.NewEncoder(w).Encode(map[string]any{"success": true})
+	})
+	listHandler := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !authOK(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inboundObj()})
+	}
+	if slim {
+		mux.HandleFunc("/panel/api/inbounds/list/slim", listHandler)
+	}
+	mux.HandleFunc("/panel/api/inbounds/list", listHandler)
+	nodesHandler := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if !authOK(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": []map[string]any{
+			{"id": 2, "name": "node-2", "address": "203.0.113.10:2053", "online": true},
+		}})
+	}
+	mux.HandleFunc("/panel/api/nodes/list", nodesHandler)
+	mux.HandleFunc("/panel/api/nodes", nodesHandler)
+	mux.HandleFunc("/panel/api/mcp", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}`))
+	})
+	return httptest.NewServer(mux)
+}
+
+func TestSlimEndpointPreferred(t *testing.T) {
+	var hitSlim, hitFull bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/panel/api/inbounds/list/slim", func(w http.ResponseWriter, r *http.Request) {
+		hitSlim = true
+		if r.Method != http.MethodGet {
+			t.Errorf("slim must be GET, got %s", r.Method)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inboundObj()})
+	})
+	mux.HandleFunc("/panel/api/inbounds/list", func(w http.ResponseWriter, r *http.Request) {
+		hitFull = true
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inboundObj()})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "tok", "", "")
+	inbs, err := c.ListInbounds()
+	if err != nil || len(inbs) != 4 {
+		t.Fatalf("inbounds: %v %v", inbs, err)
+	}
+	if !hitSlim || hitFull {
+		t.Fatalf("slim=%v full=%v: slim must be preferred", hitSlim, hitFull)
+	}
+}
+
+func TestSlim404FallsBackToFullList(t *testing.T) {
+	srv := mockPanel(t, "tok123", false) // no /slim route -> 404
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "tok123", "", "")
+	inbs, err := c.ListInbounds()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbs) != 4 {
+		t.Fatalf("fallback must return full list, got %d", len(inbs))
+	}
+	if inbs[0].Transport != "tcp" || inbs[0].Security != "reality" || !inbs[0].Direct {
+		t.Fatalf("inbound 1 wrong: %+v", inbs[0])
+	}
+	if inbs[1].Transport != "ws" || inbs[1].Security != "tls" {
+		t.Fatalf("inbound 2 wrong: %+v", inbs[1])
+	}
+	if inbs[2].Direct || inbs[3].Direct {
+		t.Fatal("relay/disabled inbounds must not be Direct")
+	}
+}
+
+func TestCustomBasepathPreserved(t *testing.T) {
+	var gotPath string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mysecretpath/panel/api/inbounds/list/slim", func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": inboundObj()})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c, _ := NewClient(srv.URL+"/mysecretpath/", "tok", "", "")
+	if _, err := c.ListInbounds(); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/mysecretpath/panel/api/inbounds/list/slim" {
+		t.Fatalf("basepath lost: %s", gotPath)
+	}
+}
+
+func TestSessionLogin(t *testing.T) {
+	srv := mockPanel(t, "", true)
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "", "admin", "secret")
+	if err := c.Login(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ListInbounds(); err != nil {
+		t.Fatalf("session auth failed: %v", err)
+	}
+	bad, _ := NewClient(srv.URL, "", "admin", "wrong")
+	if err := bad.Login(); err == nil {
+		t.Fatal("bad credentials must fail")
+	}
+}
+
+func TestNodesGETAndFallbacks(t *testing.T) {
+	srv := mockPanel(t, "tok123", true)
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "tok123", "", "")
+	nodes, err := c.ListNodes()
+	if err != nil || len(nodes) != 1 || nodes[0].ID != "2" || !nodes[0].Online {
+		t.Fatalf("nodes wrong: %+v %v", nodes, err)
+	}
+
+	// Only legacy /panel/api/nodes exists.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/panel/api/nodes", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": []map[string]any{{"id": 5, "name": "n5"}}})
+	})
+	srv2 := httptest.NewServer(mux)
+	defer srv2.Close()
+	c2, _ := NewClient(srv2.URL, "tok", "", "")
+	nodes2, err := c2.ListNodes()
+	if err != nil || len(nodes2) != 1 || nodes2[0].ID != "5" {
+		t.Fatalf("legacy nodes fallback failed: %+v %v", nodes2, err)
+	}
+
+	// Neither exists -> empty slice.
+	srv3 := httptest.NewServer(http.NewServeMux())
+	defer srv3.Close()
+	c3, _ := NewClient(srv3.URL, "tok", "", "")
+	nodes3, err := c3.ListNodes()
+	if err != nil || len(nodes3) != 0 {
+		t.Fatalf("single-node panel must yield empty list: %+v %v", nodes3, err)
+	}
+}
+
+func TestMCPInitializeRequestAndStatuses(t *testing.T) {
+	var gotMethod, gotAuth, gotCT, gotAccept, gotBody string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/panel/api/mcp", func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotAuth = r.Header.Get("Authorization")
+		gotCT = r.Header.Get("Content-Type")
+		gotAccept = r.Header.Get("Accept")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "tok123", "", "")
+	if st := c.MCPStatus(); st != "enabled" {
+		t.Fatalf("status = %s, want enabled", st)
+	}
+	if gotMethod != "POST" || gotAuth != "Bearer tok123" || gotCT != "application/json" || gotAccept != "application/json, text/event-stream" {
+		t.Fatalf("bad MCP request: %s %s %s %s", gotMethod, gotAuth, gotCT, gotAccept)
+	}
+	var rpc map[string]any
+	if err := json.Unmarshal([]byte(gotBody), &rpc); err != nil {
+		t.Fatalf("body not JSON-RPC: %s", gotBody)
+	}
+	if rpc["method"] != "initialize" || rpc["jsonrpc"] != "2.0" {
+		t.Fatalf("bad initialize body: %s", gotBody)
+	}
+	if !strings.Contains(gotBody, `"protocolVersion":"2025-03-26"`) || !strings.Contains(gotBody, `"name":"xui-insight"`) {
+		t.Fatalf("missing initialize params: %s", gotBody)
+	}
+	if !c.MCPHealth() {
+		t.Fatal("MCPHealth must be true when enabled")
+	}
+}
+
+func TestMCPDisabledAndUnauthorized(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		want string
+	}{
+		{http.StatusNotFound, "disabled"},
+		{http.StatusUnauthorized, "unauthorized"},
+		{http.StatusForbidden, "unauthorized"},
+		{http.StatusInternalServerError, "error"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.code)
+		}))
+		c, _ := NewClient(srv.URL, "tok", "", "")
+		if got := c.MCPStatus(); got != tc.want {
+			t.Errorf("HTTP %d: status = %s, want %s", tc.code, got, tc.want)
+		}
+		srv.Close()
+	}
+}
+
+func TestMCPSSEAccepted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Write([]byte("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n"))
+	}))
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "tok", "", "")
+	if st := c.MCPStatus(); st != "enabled" {
+		t.Fatalf("SSE response must count as enabled, got %s", st)
+	}
+}

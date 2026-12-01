@@ -1,0 +1,212 @@
+// Package notify delivers Persian/English alerts to Telegram and Bale with
+// per-route cooldown deduplication and automatic recovery notifications.
+package notify
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"xui-insight/internal/analyzer"
+)
+
+// ChannelConfig is one bot channel (Telegram or Bale).
+type ChannelConfig struct {
+	BotToken   string `yaml:"bot_token"`
+	ChatID     string `yaml:"chat_id"`
+	ProxyURL   string `yaml:"proxy_url,omitempty"`    // socks5:// or http://
+	APIBaseURL string `yaml:"api_base_url,omitempty"` // e.g. Cloudflare Worker mirror
+}
+
+// Config mirrors the alerts section of config.yaml.
+type Config struct {
+	Telegram        ChannelConfig `yaml:"telegram"`
+	Bale            ChannelConfig `yaml:"bale"`
+	Language        string        `yaml:"language"`         // fa (default) | en
+	CooldownMinutes int           `yaml:"cooldown_minutes"` // default 30
+}
+
+// DeliveryResult reports the exact outcome of one channel delivery.
+type DeliveryResult struct {
+	Channel    string
+	StatusCode int
+	OK         bool
+	Err        error
+}
+
+// Notifier formats and delivers alerts.
+type Notifier struct {
+	cfg      Config
+	mu       sync.Mutex
+	lastSent map[string]time.Time
+	clients  map[string]*http.Client
+}
+
+func New(cfg Config) *Notifier {
+	if cfg.Language == "" {
+		cfg.Language = "fa"
+	}
+	if cfg.CooldownMinutes <= 0 {
+		cfg.CooldownMinutes = 30
+	}
+	if cfg.Telegram.APIBaseURL == "" {
+		cfg.Telegram.APIBaseURL = "https://api.telegram.org"
+	}
+	if cfg.Bale.APIBaseURL == "" {
+		cfg.Bale.APIBaseURL = "https://tapi.bale.ai"
+	}
+	n := &Notifier{cfg: cfg, lastSent: map[string]time.Time{}, clients: map[string]*http.Client{}}
+	for name, ch := range map[string]ChannelConfig{"telegram": cfg.Telegram, "bale": cfg.Bale} {
+		tr := &http.Transport{}
+		if ch.ProxyURL != "" {
+			if u, err := url.Parse(ch.ProxyURL); err == nil {
+				tr.Proxy = http.ProxyURL(u) // supports http:// and socks5://
+			}
+		}
+		n.clients[name] = &http.Client{Timeout: 20 * time.Second, Transport: tr}
+	}
+	return n
+}
+
+// Configured reports whether at least one channel is usable.
+func (n *Notifier) Configured() bool {
+	return (n.cfg.Telegram.BotToken != "" && n.cfg.Telegram.ChatID != "") ||
+		(n.cfg.Bale.BotToken != "" && n.cfg.Bale.ChatID != "")
+}
+
+func cooldownKey(a analyzer.Alert) string {
+	return fmt.Sprintf("%s|%s|%d|%d|%s", a.Kind, a.NodeID, a.InboundID, a.ASN, a.Province)
+}
+
+// Send delivers an alert to all configured channels, honoring the per-route
+// cooldown. RECOVERED alerts bypass the cooldown. Returns nil when skipped.
+func (n *Notifier) Send(a analyzer.Alert) []DeliveryResult {
+	key := cooldownKey(a)
+	n.mu.Lock()
+	if a.Kind != analyzer.KindRecovered {
+		if last, ok := n.lastSent[key]; ok && time.Since(last) < time.Duration(n.cfg.CooldownMinutes)*time.Minute {
+			n.mu.Unlock()
+			return nil
+		}
+	}
+	n.lastSent[key] = time.Now()
+	n.mu.Unlock()
+	return n.deliver(n.Format(a))
+}
+
+// TestAlert sends a test message to every configured channel and reports the
+// exact HTTP status of each.
+func (n *Notifier) TestAlert() []DeliveryResult {
+	msg := "xui-insight test alert"
+	if n.cfg.Language == "fa" {
+		msg = "پیام آزمایشی xui-insight — اتصال اعلان‌ها برقرار است."
+	}
+	return n.deliver(msg)
+}
+
+func (n *Notifier) deliver(text string) []DeliveryResult {
+	var results []DeliveryResult
+	for _, ch := range []struct {
+		name string
+		cfg  ChannelConfig
+	}{{"telegram", n.cfg.Telegram}, {"bale", n.cfg.Bale}} {
+		if ch.cfg.BotToken == "" || ch.cfg.ChatID == "" {
+			continue
+		}
+		endpoint := strings.TrimRight(ch.cfg.APIBaseURL, "/") + "/bot" + ch.cfg.BotToken + "/sendMessage"
+		payload, _ := json.Marshal(map[string]string{"chat_id": ch.cfg.ChatID, "text": text})
+		resp, err := n.clients[ch.name].Post(endpoint, "application/json", bytes.NewReader(payload))
+		r := DeliveryResult{Channel: ch.name}
+		if err != nil {
+			r.Err = err
+		} else {
+			r.StatusCode = resp.StatusCode
+			r.OK = resp.StatusCode == http.StatusOK
+			resp.Body.Close()
+		}
+		results = append(results, r)
+	}
+	return results
+}
+
+// Format renders one alert in the configured language (fa default).
+func (n *Notifier) Format(a analyzer.Alert) string {
+	if n.cfg.Language == "en" {
+		return formatEN(a)
+	}
+	return formatFA(a)
+}
+
+func ispLabel(a analyzer.Alert) string {
+	if a.ISP != "" {
+		return a.ISP
+	}
+	return fmt.Sprintf("AS%d", a.ASN)
+}
+
+func formatFA(a analyzer.Alert) string {
+	var b strings.Builder
+	switch a.Kind {
+	case analyzer.KindRouteDisrupted:
+		fmt.Fprintf(&b, "اختلال مسیر (ROUTE_DISRUPTED)\nنود: %s | اینباند: %d\nISP: %s — استان: %s\nموفقیت: %.0f%% | RTT p50: %.0fms | افت زودهنگام: %.0f%%\n",
+			a.NodeID, a.InboundID, ispLabel(a), a.Province, a.Success, a.P50, a.EarlyDrop)
+		if len(a.Alternatives) > 0 {
+			b.WriteString("جایگزین‌های سالم Direct پیشنهادی:\n")
+			for i, alt := range a.Alternatives {
+				fmt.Fprintf(&b, "  %d. نود %s اینباند %d — امتیاز %.1f، موفقیت %.0f%%، RTT %.0fms\n",
+					i+1, alt.NodeID, alt.InboundID, alt.Score, alt.Success, alt.P50)
+			}
+		}
+	case analyzer.KindNetworkOutage:
+		fmt.Fprintf(&b, "اختلال سراسری شبکه (NETWORK_OUTAGE)\nISP: %s — استان: %s\nهمه مسیرهای فعال روی %d نود به‌طور همزمان دچار اختلال شدند (احتمال قطعی سراسری یا وایت‌لیست).\nتوصیه مهم: IP سرور را تعویض نکنید؛ مشکل از سمت شبکه است.",
+			ispLabel(a), a.Province, a.Nodes)
+	case analyzer.KindTunnelDown:
+		fmt.Fprintf(&b, "قطع لینک تانل (TUNNEL_LINK_DOWN)\nنود: %s | اینباند: %d\nلینک رله/تانل روی همه ISPهای مشاهده‌شده از کار افتاده است؛ مشکل سمت لینک بالادستی است، نه ISPها.",
+			a.NodeID, a.InboundID)
+	case analyzer.KindRecovered:
+		fmt.Fprintf(&b, "بازیابی مسیر (RECOVERED)\nنود: %s | اینباند: %d\nISP: %s — استان: %s\nمسیر پس از 2 پنجره 5دقیقه‌ای سالم متوالی به حالت عادی برگشت.",
+			a.NodeID, a.InboundID, ispLabel(a), a.Province)
+	case analyzer.KindProbingWarning:
+		fmt.Fprintf(&b, "هشدار probing فعال (PROBING_WARNING)\nنود: %s | اینباند: %d\nامتیاز: %.0f از 100\nتوصیه: چرخش پورت/SNI/هدف REALITY را بررسی کنید.",
+			a.NodeID, a.InboundID, a.Success)
+	default:
+		fmt.Fprintf(&b, "%s — نود %s اینباند %d", a.Kind, a.NodeID, a.InboundID)
+	}
+	return b.String()
+}
+
+func formatEN(a analyzer.Alert) string {
+	var b strings.Builder
+	switch a.Kind {
+	case analyzer.KindRouteDisrupted:
+		fmt.Fprintf(&b, "Route disrupted (ROUTE_DISRUPTED)\nNode: %s | Inbound: %d\nISP: %s — Province: %s\nSuccess: %.0f%% | p50 RTT: %.0fms | Early drops: %.0f%%\n",
+			a.NodeID, a.InboundID, ispLabel(a), a.Province, a.Success, a.P50, a.EarlyDrop)
+		if len(a.Alternatives) > 0 {
+			b.WriteString("Healthy Direct alternatives:\n")
+			for i, alt := range a.Alternatives {
+				fmt.Fprintf(&b, "  %d. node %s inbound %d — score %.1f, success %.0f%%, RTT %.0fms\n",
+					i+1, alt.NodeID, alt.InboundID, alt.Score, alt.Success, alt.P50)
+			}
+		}
+	case analyzer.KindNetworkOutage:
+		fmt.Fprintf(&b, "Mass network outage (NETWORK_OUTAGE)\nISP: %s — Province: %s\nAll active routes across %d nodes degraded simultaneously (nationwide outage or whitelist event).\nImportant: do NOT rotate server IPs; the issue is network-side.",
+			ispLabel(a), a.Province, a.Nodes)
+	case analyzer.KindTunnelDown:
+		fmt.Fprintf(&b, "Tunnel link down (TUNNEL_LINK_DOWN)\nNode: %s | Inbound: %d\nThe relay/tunnel link failed across all observed ISPs; the upstream link is the problem, not the ISPs.",
+			a.NodeID, a.InboundID)
+	case analyzer.KindRecovered:
+		fmt.Fprintf(&b, "Route recovered (RECOVERED)\nNode: %s | Inbound: %d\nISP: %s — Province: %s\nThe route returned healthy for 2 consecutive 5-minute windows.",
+			a.NodeID, a.InboundID, ispLabel(a), a.Province)
+	case analyzer.KindProbingWarning:
+		fmt.Fprintf(&b, "Active probing warning (PROBING_WARNING)\nNode: %s | Inbound: %d\nScore: %.0f/100\nRecommendation: consider rotating Port/SNI/REALITY target.",
+			a.NodeID, a.InboundID, a.Success)
+	default:
+		fmt.Fprintf(&b, "%s — node %s inbound %d", a.Kind, a.NodeID, a.InboundID)
+	}
+	return b.String()
+}

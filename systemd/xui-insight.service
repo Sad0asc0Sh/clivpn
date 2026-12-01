@@ -1,0 +1,20 @@
+[Unit]
+Description=xui-insight passive telemetry for 3x-ui
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/xui-insight daemon
+Restart=on-failure
+RestartSec=5
+# Passive AF_PACKET capture needs only CAP_NET_RAW. Runtime does not require
+# full root privileges beyond this capability when configured accordingly.
+User=root
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/xui-insight /etc/xui-insight
+
+[Install]
+WantedBy=multi-user.target
