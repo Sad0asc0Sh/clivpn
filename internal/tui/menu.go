@@ -21,6 +21,9 @@ type MenuHandlers struct {
 	SubProxy     func() string
 	ConfigAlerts func() string
 	Rankings     func() string
+	AI           func() string
+	Remediate    func(action string) string // plan|apply|rollback|history
+	Doctor       func() string
 }
 
 // RunMenu runs the x-ui-style numbered interactive menu.
@@ -42,6 +45,9 @@ func RunMenu(in io.Reader, out io.Writer, h MenuHandlers) {
 10. Smart Sub Proxy Status & Dry-Run Test
 11. Configure Telegram/Bale Alerts
 12. Live ISP Direct Rankings
+13. AI Route & Anti-DPI Analysis
+14. Anti-DPI Remediation (Plan / Apply / Rollback)
+15. System Doctor (Pre-Flight Check)
  0. Exit
 ===========================================
 `+Reset+"Choose an option: ")
@@ -81,6 +87,14 @@ func RunMenu(in io.Reader, out io.Writer, h MenuHandlers) {
 			fmt.Fprintln(out, h.ConfigAlerts())
 		case "12":
 			fmt.Fprintln(out, h.Rankings())
+		case "13":
+			fmt.Fprintln(out, h.AI())
+		case "14":
+			fmt.Fprint(out, "Remediate action (plan / apply <#> / rollback <id> / history): ")
+			a, _ := r.ReadString('\n')
+			fmt.Fprintln(out, h.Remediate(strings.TrimSpace(a)))
+		case "15":
+			fmt.Fprintln(out, h.Doctor())
 		case "0":
 			return
 		default:

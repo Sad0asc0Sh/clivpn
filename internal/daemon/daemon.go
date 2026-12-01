@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"xui-insight/internal/analyzer"
+	"xui-insight/internal/ai"
 	"xui-insight/internal/collector"
 	"xui-insight/internal/config"
 	"xui-insight/internal/geoip"
@@ -187,6 +188,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
 
 	// --- Phase 2: anomaly engine, alerting, smart sub proxy ---
 	notifier := notify.New(cfg.Alerts)
+	notifier.SetCooldownStore(store) // Phase 3: cooldowns survive restarts
 	az := analyzer.New(analyzer.Config{
 		MinSamples:  cfg.Analyzer.MinSamples,
 		HistoryDays: cfg.Analyzer.HistoryDays,
@@ -219,6 +221,8 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	defer pruneTick.Stop()
 	analyzeTick := time.NewTicker(5 * time.Minute)
 	defer analyzeTick.Stop()
+	digestTick := time.NewTicker(24 * time.Hour)
+	defer digestTick.Stop()
 	_ = store.Prune(cfg.Storage.RetentionDays)
 
 	for {
@@ -227,6 +231,10 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
 			return nil
 		case <-analyzeTick.C:
 			RunAnalysis(store, az, notifier)
+		case <-digestTick.C:
+			if cfg.AI.Enabled && cfg.AI.DailyDigest {
+				RunAIDigest(ctx, cfg, store, notifier)
+			}
 		case <-syncTick.C:
 			if msg, err := SyncOnce(cfg, store); err != nil {
 				fmt.Fprintf(os.Stderr, "sync: %v\n", err)
@@ -350,6 +358,52 @@ func toStorageEvents(es []collector.ProbeEvent) []storage.ProbeEvent {
 		out = append(out, storage.ProbeEvent{Time: e.Time, NodeID: e.NodeID, InboundID: e.InboundID, Kind: e.Kind, Score: e.Score})
 	}
 	return out
+}
+
+// BuildAIInput assembles the anonymized aggregated snapshot for the AI advisor
+// from the health matrix, probing watchlist and Direct rankings.
+func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
+	now := time.Now()
+	in := ai.Input{GeneratedAt: now}
+	cells, _ := store.Cells(now.Add(-since))
+	probes := map[string]int{}
+	if sums, err := store.ProbeSummaries(now.Add(-6 * time.Hour)); err == nil {
+		for _, s := range sums {
+			probes[fmt.Sprintf("%s|%d", s.NodeID, s.InboundID)] = s.Score
+		}
+	}
+	for _, c := range cells {
+		if c.Attempts == 0 {
+			continue
+		}
+		in.Routes = append(in.Routes, ai.RouteSummary{
+			ISP: c.ISP, Province: c.Province, NodeID: c.NodeID, InboundID: c.InboundID,
+			Protocol: c.Protocol, Transport: c.Transport,
+			Success:    float64(c.OK) / float64(c.Attempts) * 100,
+			P50:        c.P50,
+			EarlyDrop:  float64(c.EarlyDrops) / float64(c.Attempts) * 100,
+			ProbeScore: probes[fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)],
+		})
+	}
+	return in
+}
+
+// RunAIDigest queries the advisor and delivers the analysis to alert channels.
+func RunAIDigest(ctx context.Context, cfg *config.Config, store *storage.Store, notifier *notify.Notifier) {
+	advisor := ai.New(ai.Config{
+		Enabled: cfg.AI.Enabled, APIBaseURL: cfg.AI.APIBaseURL, APIKey: cfg.AI.APIKey,
+		Model: cfg.AI.Model, Language: cfg.AI.Language, ProxyURL: cfg.AI.ProxyURL,
+	}, nil)
+	text, err := advisor.Analyze(ctx, BuildAIInput(store, time.Hour))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ai digest: %v\n", err)
+		return
+	}
+	for _, r := range notifier.SendText(text) {
+		if !r.OK {
+			fmt.Fprintf(os.Stderr, "ai digest delivery %s: status=%d err=%v\n", r.Channel, r.StatusCode, r.Err)
+		}
+	}
 }
 
 // StatusLine builds a short status summary for the CLI.

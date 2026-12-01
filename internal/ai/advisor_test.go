@@ -1,0 +1,113 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func sampleInput() Input {
+	return Input{
+		GeneratedAt: time.Now(),
+		Routes: []RouteSummary{
+			// ISP/Province deliberately contain a raw IP and a UUID to prove
+			// the redaction guard scrubs them before transmission.
+			{ISP: "Irancell 192.0.2.55", Province: "Tehran", NodeID: "master", InboundID: 1,
+				Protocol: "vless", Transport: "tcp", Success: 55, P50: 120, EarlyDrop: 18, ProbeScore: 60},
+			{ISP: "MCI", Province: "550e8400-e29b-41d4-a716-446655440000", NodeID: "master", InboundID: 2,
+				Protocol: "vless", Transport: "ws", Success: 88, P50: 60, EarlyDrop: 3, ProbeScore: 0},
+		},
+	}
+}
+
+func TestPayloadContainsNoIPsOrSecrets(t *testing.T) {
+	payload, err := BuildPayload(sampleInput())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(payload)
+	for _, leak := range []string{"192.0.2.55", "550e8400-e29b-41d4-a716-446655440000"} {
+		if strings.Contains(s, leak) {
+			t.Errorf("payload leaked %q: %s", leak, s)
+		}
+	}
+	if !strings.Contains(s, "[redacted-ip]") || !strings.Contains(s, "[redacted-id]") {
+		t.Errorf("expected redaction markers in payload: %s", s)
+	}
+	// Aggregated metrics must survive.
+	if !strings.Contains(s, `"success_pct":55`) || !strings.Contains(s, `"probe_score":60`) {
+		t.Errorf("aggregates missing: %s", s)
+	}
+}
+
+func TestAnalyzeAgainstMockOpenAI(t *testing.T) {
+	var gotBody map[string]any
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		// Verify the transmitted user message carries no raw IP/UUID.
+		msgs, _ := gotBody["messages"].([]any)
+		for _, m := range msgs {
+			mm := m.(map[string]any)
+			content, _ := mm["content"].(string)
+			if strings.Contains(content, "192.0.2.55") || strings.Contains(content, "550e8400") {
+				t.Errorf("transmitted message leaked secret: %s", content)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"Use vless+ws for AS197207; rotate port on master/1."}}]}`)
+	}))
+	defer srv.Close()
+
+	a := New(Config{Enabled: true, APIBaseURL: srv.URL, APIKey: "sk-test", Model: "test-model", Language: "en"}, srv.Client())
+	out, err := a.Analyze(context.Background(), sampleInput())
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if !strings.Contains(out, "vless+ws") {
+		t.Errorf("output = %q", out)
+	}
+	if gotAuth != "Bearer sk-test" {
+		t.Errorf("auth = %q", gotAuth)
+	}
+	if gotBody["model"] != "test-model" {
+		t.Errorf("model = %v", gotBody["model"])
+	}
+}
+
+func TestAnalyzeDisabled(t *testing.T) {
+	a := New(Config{Enabled: false}, nil)
+	if _, err := a.Analyze(context.Background(), sampleInput()); err == nil {
+		t.Error("expected error when disabled")
+	}
+}
+
+func TestAnalyzeHTTPError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(w, `{"error":"bad key"}`)
+	}))
+	defer srv.Close()
+	a := New(Config{Enabled: true, APIBaseURL: srv.URL, APIKey: "x"}, srv.Client())
+	if _, err := a.Analyze(context.Background(), sampleInput()); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Errorf("expected HTTP 401 error, got %v", err)
+	}
+}
+
+func TestEndpointSuffixHandling(t *testing.T) {
+	a := New(Config{APIBaseURL: "https://openrouter.ai/api/v1"}, nil)
+	if a.endpoint() != "https://openrouter.ai/api/v1/chat/completions" {
+		t.Errorf("endpoint = %s", a.endpoint())
+	}
+	a = New(Config{APIBaseURL: "http://localhost:11434/v1/chat/completions"}, nil)
+	if a.endpoint() != "http://localhost:11434/v1/chat/completions" {
+		t.Errorf("endpoint = %s", a.endpoint())
+	}
+}

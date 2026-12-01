@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -49,15 +51,23 @@ type PanelAPI struct {
 	Tokens     map[string]string // node token -> node ID
 	Assign     func(nodeID string) []Assignment
 	BinaryPath string            // path of the running binary for /dl/xui-insight
+	BinDir     string            // dir holding per-arch binaries (default /var/lib/xui-insight/bin)
 }
 
 func (p *PanelAPI) auth(r *http.Request) (string, bool) {
 	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
-		return "", false
+	if strings.HasPrefix(h, "Bearer ") {
+		if nodeID, ok := p.Tokens[strings.TrimPrefix(h, "Bearer ")]; ok {
+			return nodeID, true
+		}
 	}
-	nodeID, ok := p.Tokens[strings.TrimPrefix(h, "Bearer ")]
-	return nodeID, ok
+	// Installer downloads may pass the node token as a query parameter.
+	if tok := r.URL.Query().Get("token"); tok != "" {
+		if nodeID, ok := p.Tokens[tok]; ok {
+			return nodeID, true
+		}
+	}
+	return "", false
 }
 
 func (p *PanelAPI) Handler() http.Handler {
@@ -130,7 +140,47 @@ func (p *PanelAPI) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Write(b)
 	})
+	// Per-architecture authenticated downloads for remote nodes.
+	mux.HandleFunc("/dl/xui-insight-amd64", func(w http.ResponseWriter, r *http.Request) {
+		p.serveArchBinary(w, r, "amd64")
+	})
+	mux.HandleFunc("/dl/xui-insight-arm64", func(w http.ResponseWriter, r *http.Request) {
+		p.serveArchBinary(w, r, "arm64")
+	})
 	return mux
+}
+
+// serveArchBinary serves /var/lib/xui-insight/bin/xui-insight-<arch> when
+// present, falling back to the running binary (BinaryPath) or
+// /usr/local/bin/xui-insight for the matching architecture. Requires a valid
+// node token (Bearer header or ?token= query).
+func (p *PanelAPI) serveArchBinary(w http.ResponseWriter, r *http.Request, arch string) {
+	if _, ok := p.auth(r); !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	binDir := p.BinDir
+	if binDir == "" {
+		binDir = "/var/lib/xui-insight/bin"
+	}
+	candidates := []string{filepath.Join(binDir, "xui-insight-"+arch)}
+	if runtime.GOARCH == arch {
+		if p.BinaryPath != "" {
+			candidates = append(candidates, p.BinaryPath)
+		}
+		candidates = append(candidates, "/usr/local/bin/xui-insight")
+	}
+	for _, path := range candidates {
+		b, err := os.ReadFile(path)
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", "attachment; filename=xui-insight-"+arch)
+		w.Write(b)
+		return
+	}
+	http.Error(w, "binary unavailable for "+arch, http.StatusNotFound)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -179,8 +229,13 @@ while [[ $# -gt 0 ]]; do case "$1" in
 esac; done
 [[ $EUID -eq 0 ]] || { echo "run as root"; exit 1; }
 install -d /etc/xui-insight /var/lib/xui-insight/geoip
+case "$(uname -m)" in
+  x86_64|amd64) ARCH=amd64;;
+  aarch64|arm64) ARCH=arm64;;
+  *) echo "unsupported architecture: $(uname -m)"; exit 1;;
+esac
 if [[ -n "$PANEL_URL" ]]; then
-  curl -fsSLk "$PANEL_URL/dl/xui-insight" -o /usr/local/bin/xui-insight
+  curl -fsSLk -H "Authorization: Bearer $TOKEN" "$PANEL_URL/dl/xui-insight-$ARCH" -o /usr/local/bin/xui-insight
 else
   echo "provide --panel-url or install the binary manually"; exit 1
 fi

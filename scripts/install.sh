@@ -26,12 +26,23 @@ done
 [[ -n "$MODE" ]] || { echo "Specify --panel or --node"; exit 1; }
 [[ "$(uname -s)" == "Linux" ]] || { echo "xui-insight is Linux-only."; exit 1; }
 
-install -d /etc/xui-insight /var/lib/xui-insight/geoip
+install -d /etc/xui-insight /var/lib/xui-insight/geoip /var/lib/xui-insight/bin
+
+# Auto-detect architecture for panel binary downloads.
+case "$(uname -m)" in
+  x86_64|amd64) ARCH=amd64;;
+  aarch64|arm64) ARCH=arm64;;
+  *) echo "unsupported architecture: $(uname -m)"; exit 1;;
+esac
 
 if [[ -n "$BINARY" ]]; then
   install -m 0755 "$BINARY" /usr/local/bin/xui-insight
 elif [[ -n "$PANEL_URL" ]]; then
-  curl -fsSLk "$PANEL_URL/dl/xui-insight" -o /usr/local/bin/xui-insight
+  if [[ -n "$TOKEN" ]]; then
+    curl -fsSLk -H "Authorization: Bearer $TOKEN" "$PANEL_URL/dl/xui-insight-$ARCH" -o /usr/local/bin/xui-insight
+  else
+    curl -fsSLk "$PANEL_URL/dl/xui-insight-$ARCH" -o /usr/local/bin/xui-insight
+  fi
   chmod 0755 /usr/local/bin/xui-insight
 else
   echo "Provide --binary PATH or --panel-url URL"; exit 1
@@ -49,6 +60,10 @@ node:
   push_interval_secs: 60
 EOF
   chmod 0600 /etc/xui-insight/config.yaml
+else
+  # Panel: publish this arch binary for remote-node downloads. Drop the other
+  # arch (xui-insight-arm64 / xui-insight-amd64) into /var/lib/xui-insight/bin too.
+  install -m 0755 /usr/local/bin/xui-insight "/var/lib/xui-insight/bin/xui-insight-$ARCH"
 fi
 
 install -m 0644 "$(dirname "$0")/../systemd/xui-insight.service" /etc/systemd/system/xui-insight.service 2>/dev/null || \

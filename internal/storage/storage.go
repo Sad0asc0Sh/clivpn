@@ -100,6 +100,14 @@ CREATE TABLE IF NOT EXISTS alerts_log (
 	message TEXT, alternatives TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts_log (ts);
+CREATE TABLE IF NOT EXISTS alert_cooldowns (
+	key TEXT PRIMARY KEY, last_sent INTEGER
+);
+CREATE TABLE IF NOT EXISTS remediation_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER,
+	node_id TEXT, inbound_id INTEGER, action TEXT,
+	before_json TEXT, after_json TEXT, status TEXT, applied_by TEXT
+);
 `
 
 const maxSamples = 1024
@@ -398,6 +406,9 @@ func (s *Store) Prune(retentionDays int) error {
 	if _, err := s.db.Exec(`DELETE FROM alerts_log WHERE ts<?`, cutoff); err != nil {
 		return err
 	}
+	if _, err := s.db.Exec(`DELETE FROM alert_cooldowns WHERE last_sent<?`, cutoff); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(`DELETE FROM isp_rankings WHERE expires_at<?`, time.Now().Unix())
 	return err
 }
@@ -655,4 +666,105 @@ func (s *Store) RouteHistory(nodeID string, inboundID int, asn uint, province st
 		return nil, err
 	}
 	return s.scanRouteWindows(rows)
+}
+
+// --- Phase 3: persistent alert cooldowns & remediation log ---
+
+// SetCooldown records the last send time for a cooldown key so daemon
+// restarts never re-spam alerts within the configured window.
+func (s *Store) SetCooldown(key string, t time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO alert_cooldowns (key,last_sent) VALUES (?,?)
+		ON CONFLICT(key) DO UPDATE SET last_sent=excluded.last_sent`, key, t.Unix())
+	return err
+}
+
+// Cooldown returns the last send time for a key (ok=false when absent).
+func (s *Store) Cooldown(key string) (time.Time, bool, error) {
+	var ts int64
+	err := s.db.QueryRow(`SELECT last_sent FROM alert_cooldowns WHERE key=?`, key).Scan(&ts)
+	if err == sql.ErrNoRows {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return time.Unix(ts, 0), true, nil
+}
+
+// RemediationEntry is one anti-DPI remediation action with a full
+// before-snapshot for one-command rollback.
+type RemediationEntry struct {
+	ID         int64     `json:"id"`
+	CreatedAt  time.Time `json:"created_at"`
+	NodeID     string    `json:"node_id"`
+	InboundID  int       `json:"inbound_id"`
+	Action     string    `json:"action"`
+	BeforeJSON string    `json:"before_json"`
+	AfterJSON  string    `json:"after_json"`
+	Status     string    `json:"status"` // pending | applied | failed | rolled_back
+	AppliedBy  string    `json:"applied_by"`
+}
+
+// InsertRemediation persists a before-snapshot and returns the new log ID.
+func (s *Store) InsertRemediation(e RemediationEntry) (int64, error) {
+	res, err := s.db.Exec(`INSERT INTO remediation_log
+		(created_at,node_id,inbound_id,action,before_json,after_json,status,applied_by)
+		VALUES (?,?,?,?,?,?,?,?)`,
+		e.CreatedAt.Unix(), e.NodeID, e.InboundID, e.Action, e.BeforeJSON, e.AfterJSON, e.Status, e.AppliedBy)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// UpdateRemediation sets the after-state, status and operator of a log entry.
+func (s *Store) UpdateRemediation(id int64, afterJSON, status, appliedBy string) error {
+	_, err := s.db.Exec(`UPDATE remediation_log SET after_json=?, status=?, applied_by=? WHERE id=?`,
+		afterJSON, status, appliedBy, id)
+	return err
+}
+
+// RemediationByID loads one log entry for rollback.
+func (s *Store) RemediationByID(id int64) (RemediationEntry, error) {
+	var e RemediationEntry
+	var ts int64
+	err := s.db.QueryRow(`SELECT id,created_at,node_id,inbound_id,action,before_json,after_json,status,applied_by
+		FROM remediation_log WHERE id=?`, id).
+		Scan(&e.ID, &ts, &e.NodeID, &e.InboundID, &e.Action, &e.BeforeJSON, &e.AfterJSON, &e.Status, &e.AppliedBy)
+	if err != nil {
+		return RemediationEntry{}, err
+	}
+	e.CreatedAt = time.Unix(ts, 0)
+	return e, nil
+}
+
+// RemediationHistory returns recent remediation log entries, newest first.
+func (s *Store) RemediationHistory(limit int) ([]RemediationEntry, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`SELECT id,created_at,node_id,inbound_id,action,before_json,after_json,status,applied_by
+		FROM remediation_log ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RemediationEntry
+	for rows.Next() {
+		var e RemediationEntry
+		var ts int64
+		if err := rows.Scan(&e.ID, &ts, &e.NodeID, &e.InboundID, &e.Action, &e.BeforeJSON, &e.AfterJSON, &e.Status, &e.AppliedBy); err != nil {
+			return nil, err
+		}
+		e.CreatedAt = time.Unix(ts, 0)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// DBHealth runs PRAGMA integrity_check and returns the result string.
+func (s *Store) DBHealth() (string, error) {
+	var v string
+	err := s.db.QueryRow(`PRAGMA integrity_check`).Scan(&v)
+	return v, err
 }

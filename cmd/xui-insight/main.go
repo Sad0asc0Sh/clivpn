@@ -31,7 +31,7 @@ import (
 	"xui-insight/internal/tui"
 )
 
-const version = "xui-insight v0.2.0 (Phase 2)"
+var version = "v1.0.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -70,6 +70,12 @@ func main() {
 		exitOnErr(printReport(os.Stdout, cfgPath, *demo, *since, "nodes"))
 	case "alerts":
 		exitOnErr(showAlerts(os.Stdout, cfgPath, *demo, *limit))
+	case "ai-analyze":
+		exitOnErr(aiAnalyze(os.Stdout, cfgPath, *demo))
+	case "doctor":
+		exitOnErr(runDoctor(os.Stdout, cfgPath, *demo))
+	case "remediate":
+		exitOnErr(runRemediate(os.Stdout, os.Args[2:], cfgPath))
 	case "subtest":
 		exitOnErr(subTest(os.Stdout, cfgPath, *demo, uint(*asn), *province, *sampleFile))
 	case "test-alert":
@@ -131,7 +137,7 @@ func main() {
 		exitOnErr(config.Save(cfgPath, cfg))
 		fmt.Println("node config written to", cfgPath)
 	case "version":
-		fmt.Println(version)
+		fmt.Println("xui-insight " + version)
 	case "help", "--help", "-h":
 		usage()
 	default:
@@ -151,6 +157,12 @@ Usage:
   xui-insight speed           Direct Speed/RTT ranking
   xui-insight nodes           Connected nodes status
   xui-insight alerts [--limit N]   Recent alerts history
+  xui-insight ai-analyze           AI Direct-route & anti-DPI analysis (opt-in)
+  xui-insight remediate plan       Dry-run anti-DPI remediation plans
+  xui-insight remediate apply <#> [--yes]   Apply a plan via 3x-ui MCP (confirm)
+  xui-insight remediate rollback <id>       Restore a before-snapshot via MCP
+  xui-insight remediate history [--limit N] Remediation log
+  xui-insight doctor               Pre-flight diagnostics (pass/warn/fail)
   xui-insight subtest --asn ASN [--province P] [--sample-uri-file F]
   xui-insight test-alert      Send a test notification (Telegram/Bale)
   xui-insight sync            Pair/Sync with 3x-ui now
@@ -418,6 +430,27 @@ func runMenu() {
 			defer store.Close()
 			rs, _ := store.AllRankings(time.Now())
 			return tui.RankingsTable(rs, time.Now())
+		},
+		AI: func() string {
+			var b strings.Builder
+			if err := aiAnalyze(&b, cfgPath, false); err != nil {
+				return "error: " + err.Error()
+			}
+			return b.String()
+		},
+		Remediate: func(action string) string {
+			var b strings.Builder
+			if err := runRemediate(&b, strings.Fields(action), cfgPath); err != nil {
+				return "error: " + err.Error()
+			}
+			return b.String()
+		},
+		Doctor: func() string {
+			var b strings.Builder
+			if err := runDoctor(&b, cfgPath, false); err != nil {
+				return "error: " + err.Error()
+			}
+			return b.String()
 		},
 	}
 	tui.RunMenu(os.Stdin, os.Stdout, h)

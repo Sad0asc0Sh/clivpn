@@ -39,12 +39,19 @@ type DeliveryResult struct {
 	Err        error
 }
 
+// CooldownStore persists per-route cooldowns across daemon restarts.
+type CooldownStore interface {
+	Cooldown(key string) (time.Time, bool, error)
+	SetCooldown(key string, t time.Time) error
+}
+
 // Notifier formats and delivers alerts.
 type Notifier struct {
 	cfg      Config
 	mu       sync.Mutex
 	lastSent map[string]time.Time
 	clients  map[string]*http.Client
+	store    CooldownStore
 }
 
 func New(cfg Config) *Notifier {
@@ -73,6 +80,14 @@ func New(cfg Config) *Notifier {
 	return n
 }
 
+// SetCooldownStore attaches a persistent cooldown store (SQLite). When set,
+// cooldowns survive daemon restarts.
+func (n *Notifier) SetCooldownStore(s CooldownStore) {
+	n.mu.Lock()
+	n.store = s
+	n.mu.Unlock()
+}
+
 // Configured reports whether at least one channel is usable.
 func (n *Notifier) Configured() bool {
 	return (n.cfg.Telegram.BotToken != "" && n.cfg.Telegram.ChatID != "") ||
@@ -84,19 +99,37 @@ func cooldownKey(a analyzer.Alert) string {
 }
 
 // Send delivers an alert to all configured channels, honoring the per-route
-// cooldown. RECOVERED alerts bypass the cooldown. Returns nil when skipped.
+// cooldown (persisted when a store is attached). RECOVERED alerts bypass the
+// cooldown. Returns nil when skipped.
 func (n *Notifier) Send(a analyzer.Alert) []DeliveryResult {
 	key := cooldownKey(a)
 	n.mu.Lock()
+	store := n.store
 	if a.Kind != analyzer.KindRecovered {
-		if last, ok := n.lastSent[key]; ok && time.Since(last) < time.Duration(n.cfg.CooldownMinutes)*time.Minute {
+		last, ok := n.lastSent[key]
+		if store != nil {
+			if t, found, err := store.Cooldown(key); err == nil && found && (!ok || t.After(last)) {
+				last, ok = t, true
+			}
+		}
+		if ok && time.Since(last) < time.Duration(n.cfg.CooldownMinutes)*time.Minute {
 			n.mu.Unlock()
 			return nil
 		}
 	}
-	n.lastSent[key] = time.Now()
+	now := time.Now()
+	n.lastSent[key] = now
+	if store != nil {
+		_ = store.SetCooldown(key, now)
+	}
 	n.mu.Unlock()
 	return n.deliver(n.Format(a))
+}
+
+// SendText delivers an arbitrary message (e.g. the AI daily digest) to all
+// configured channels without cooldown deduplication.
+func (n *Notifier) SendText(text string) []DeliveryResult {
+	return n.deliver(text)
 }
 
 // TestAlert sends a test message to every configured channel and reports the

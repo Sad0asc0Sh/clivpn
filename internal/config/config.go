@@ -56,15 +56,37 @@ type AnalyzerConfig struct {
 	HistoryDays int `yaml:"history_days"`
 }
 
+// AIConfig is the opt-in OpenAI-compatible route advisor.
+type AIConfig struct {
+	Enabled    bool   `yaml:"enabled"`
+	APIBaseURL string `yaml:"api_base_url"` // OpenAI / OpenRouter / Ollama ...
+	APIKey     string `yaml:"api_key,omitempty"`
+	Model      string `yaml:"model"`
+	Language   string `yaml:"language"` // fa | en
+	DailyDigest bool  `yaml:"daily_digest"`
+	ProxyURL   string `yaml:"proxy_url,omitempty"`
+}
+
+// RemediationConfig controls the human-in-the-loop anti-DPI engine.
+type RemediationConfig struct {
+	AutoApply      bool     `yaml:"auto_apply"` // MUST stay false for safe default
+	RealityTargets []string `yaml:"reality_targets"`
+	PortCandidates []uint16 `yaml:"port_candidates"`
+	MCPGetTool     string   `yaml:"mcp_get_tool"`
+	MCPUpdateTool  string   `yaml:"mcp_update_tool"`
+}
+
 type Config struct {
-	Mode     string          `yaml:"mode"` // "panel" | "node"
-	Panel    PanelConfig     `yaml:"panel"`
-	Node     NodeConfig      `yaml:"node"`
-	GeoIP    GeoIPConfig     `yaml:"geoip"`
-	Storage  StorageConfig   `yaml:"storage"`
-	SubProxy subproxy.Config `yaml:"sub_proxy"`
-	Alerts   notify.Config   `yaml:"alerts"`
-	Analyzer AnalyzerConfig  `yaml:"analyzer"`
+	Mode        string            `yaml:"mode"` // "panel" | "node"
+	Panel       PanelConfig       `yaml:"panel"`
+	Node        NodeConfig        `yaml:"node"`
+	GeoIP       GeoIPConfig       `yaml:"geoip"`
+	Storage     StorageConfig     `yaml:"storage"`
+	SubProxy    subproxy.Config   `yaml:"sub_proxy"`
+	Alerts      notify.Config     `yaml:"alerts"`
+	Analyzer    AnalyzerConfig    `yaml:"analyzer"`
+	AI          AIConfig          `yaml:"ai"`
+	Remediation RemediationConfig `yaml:"remediation"`
 }
 
 // Path resolves the config file location: explicit flag > env > default.
@@ -94,6 +116,14 @@ func Default() *Config {
 		Analyzer: AnalyzerConfig{MinSamples: 10, HistoryDays: 30},
 		SubProxy: subproxy.Config{ListenAddr: ":8080"},
 		Alerts:   notify.Config{Language: "fa", CooldownMinutes: 30},
+		AI:       AIConfig{Language: "fa", Model: "gpt-4o-mini"},
+		Remediation: RemediationConfig{
+			AutoApply:      false,
+			RealityTargets: []string{"www.speedtest.net:443", "www.cloudflare.com:443", "dl.google.com:443"},
+			PortCandidates: []uint16{443, 8443, 2053, 2083, 2087, 2096},
+			MCPGetTool:     "get_inbound",
+			MCPUpdateTool:  "update_inbound",
+		},
 	}
 }
 
@@ -120,6 +150,15 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Analyzer.HistoryDays <= 0 {
 		cfg.Analyzer.HistoryDays = 30
+	}
+	if cfg.AI.Language == "" {
+		cfg.AI.Language = "fa"
+	}
+	if cfg.Remediation.MCPGetTool == "" {
+		cfg.Remediation.MCPGetTool = "get_inbound"
+	}
+	if cfg.Remediation.MCPUpdateTool == "" {
+		cfg.Remediation.MCPUpdateTool = "update_inbound"
 	}
 	return cfg, nil
 }
