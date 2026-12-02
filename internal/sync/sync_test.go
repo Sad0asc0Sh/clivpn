@@ -109,7 +109,7 @@ func TestIngestNodeIDMismatchRejected(t *testing.T) {
 
 func TestJoinCommandFormat(t *testing.T) {
 	cmd := JoinCommand("https://panel.example:8443/", "node-2", "tok123", "abc-pin")
-	want := "curl -fsSLk https://panel.example:8443/install.sh | bash -s -- --node --panel-url https://panel.example:8443 --node-id node-2 --token tok123 --pin abc-pin"
+	want := "curl -fsSL https://raw.githubusercontent.com/Sad0asc0Sh/clivpn/main/scripts/install.sh | bash -s -- --node --panel-url https://panel.example:8443 --node-id node-2 --token tok123 --pin abc-pin"
 	if cmd != want {
 		t.Fatalf("got:  %s\nwant: %s", cmd, want)
 	}

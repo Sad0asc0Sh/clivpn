@@ -79,19 +79,45 @@ func metasFor(inbs []storage.Inbound, nodeID string) []collector.InboundMeta {
 	return out
 }
 
+// loadTokens returns the token -> nodeID map used by PanelAPI authentication.
+// The persisted settings["node_tokens"] map is nodeID -> token (as written by
+// joinCommands/SaveTokens), so it is inverted here cleanly.
 func loadTokens(store *storage.Store) map[string]string {
 	raw, _ := store.Setting("node_tokens")
-	m := map[string]string{}
+	byNode := map[string]string{}
 	if raw != "" {
-		_ = json.Unmarshal([]byte(raw), &m)
+		_ = json.Unmarshal([]byte(raw), &byNode)
 	}
-	return m
+	byToken := make(map[string]string, len(byNode))
+	for nodeID, tok := range byNode {
+		byToken[tok] = nodeID
+	}
+	return byToken
 }
 
-// SaveTokens persists the node token map.
+// SaveTokens persists the nodeID -> token map.
 func SaveTokens(store *storage.Store, m map[string]string) error {
 	b, _ := json.Marshal(m)
 	return store.SetSetting("node_tokens", string(b))
+}
+
+// assignmentsFor returns the inbounds assigned to a node. When none are
+// explicitly tagged with nid (common in 3x-ui multi-node panels that replicate
+// inbounds under "master"), it falls back to all inbounds so remote nodes
+// monitor every port instead of receiving an empty assignment.
+func assignmentsFor(inbs []storage.Inbound, nid string) []xuisync.Assignment {
+	var out []xuisync.Assignment
+	for _, i := range inbs {
+		if i.NodeID == nid {
+			out = append(out, xuisync.Assignment{InboundID: i.ID, Port: i.Port, Protocol: i.Protocol, Transport: i.Transport, Security: i.Security})
+		}
+	}
+	if len(out) == 0 {
+		for _, i := range inbs {
+			out = append(out, xuisync.Assignment{InboundID: i.ID, Port: i.Port, Protocol: i.Protocol, Transport: i.Transport, Security: i.Security})
+		}
+	}
+	return out
 }
 
 // PanelExternalURL guesses the reachable panel URL for join commands.
@@ -134,13 +160,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		Tokens: loadTokens(store),
 		Assign: func(nid string) []xuisync.Assignment {
 			inbs, _ := store.Inbounds()
-			var out []xuisync.Assignment
-			for _, i := range inbs {
-				if i.NodeID == nid {
-					out = append(out, xuisync.Assignment{InboundID: i.ID, Port: i.Port, Protocol: i.Protocol, Transport: i.Transport, Security: i.Security})
-				}
-			}
-			return out
+			return assignmentsFor(inbs, nid)
 		},
 	}
 	if exe, err := os.Executable(); err == nil {
@@ -255,7 +275,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
 				inbs, _ := store.Inbounds()
 				col.UpdateInbounds(metasFor(inbs, nodeID))
 			}
-			api.Tokens = loadTokens(store)
+			api.SetTokens(loadTokens(store))
 		case <-pruneTick.C:
 			_ = store.Prune(cfg.Storage.RetentionDays)
 		}

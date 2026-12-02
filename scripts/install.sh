@@ -50,31 +50,43 @@ fi
 install -d /etc/clivpn /var/lib/clivpn/geoip /var/lib/clivpn/bin
 
 # --- Obtain the binary ---
-if [[ -n "$BINARY" ]]; then
-  install -m 0755 "$BINARY" /usr/local/bin/clivpn
-elif [[ -n "$PANEL_URL" ]]; then
+github_download() {
+  local repo="${REPO:-sad0asc0sh/clivpn}" base expect actual
+  if [[ -n "$VERSION" ]]; then
+    base="https://github.com/$repo/releases/download/$VERSION"
+  else
+    base="https://github.com/$repo/releases/latest/download"
+  fi
+  echo "Downloading clivpn-linux-$ARCH from $base ..."
+  curl -fsSL "$base/clivpn-linux-$ARCH" -o /usr/local/bin/clivpn || return 1
+  if curl -fsSL "$base/SHA256SUMS" -o /tmp/clivpn-SHA256SUMS 2>/dev/null; then
+    expect="$(grep "clivpn-linux-$ARCH" /tmp/clivpn-SHA256SUMS | awk '{print $1}')"
+    actual="$(sha256sum /usr/local/bin/clivpn | awk '{print $1}')"
+    [[ -n "$expect" && "$expect" == "$actual" ]] || { echo "checksum mismatch — aborting"; rm -f /usr/local/bin/clivpn; return 1; }
+    echo "SHA-256 verified."
+  fi
+  chmod 0755 /usr/local/bin/clivpn
+}
+panel_download() {
   if [[ -n "$TOKEN" ]]; then
     curl -fsSLk -H "Authorization: Bearer $TOKEN" "$PANEL_URL/dl/clivpn-$ARCH" -o /usr/local/bin/clivpn
   else
     curl -fsSLk "$PANEL_URL/dl/clivpn-$ARCH" -o /usr/local/bin/clivpn
   fi
   chmod 0755 /usr/local/bin/clivpn
+}
+if [[ -n "$BINARY" ]]; then
+  install -m 0755 "$BINARY" /usr/local/bin/clivpn
+elif [[ -n "$REPO" ]]; then
+  # Explicit --repo wins, even alongside --panel-url.
+  github_download
+elif [[ -n "$PANEL_URL" ]]; then
+  if ! panel_download; then
+    echo "Panel /dl failed — falling back to GitHub Releases..."
+    github_download
+  fi
 else
-  REPO="${REPO:-sad0asc0sh/clivpn}"
-  if [[ -n "$VERSION" ]]; then
-    BASE="https://github.com/$REPO/releases/download/$VERSION"
-  else
-    BASE="https://github.com/$REPO/releases/latest/download"
-  fi
-  echo "Downloading clivpn-linux-$ARCH from $BASE ..."
-  curl -fsSL "$BASE/clivpn-linux-$ARCH" -o /usr/local/bin/clivpn
-  if curl -fsSL "$BASE/SHA256SUMS" -o /tmp/clivpn-SHA256SUMS 2>/dev/null; then
-    EXPECT="$(grep "clivpn-linux-$ARCH" /tmp/clivpn-SHA256SUMS | awk '{print $1}')"
-    ACTUAL="$(sha256sum /usr/local/bin/clivpn | awk '{print $1}')"
-    [[ -n "$EXPECT" && "$EXPECT" == "$ACTUAL" ]] || { echo "checksum mismatch — aborting"; rm -f /usr/local/bin/clivpn; exit 1; }
-    echo "SHA-256 verified."
-  fi
-  chmod 0755 /usr/local/bin/clivpn
+  github_download
 fi
 
 # --- Node config ---

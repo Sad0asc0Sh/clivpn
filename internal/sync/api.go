@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	stdsync "sync"
 	"time"
 
 	"clivpn/internal/storage"
@@ -48,22 +49,37 @@ type IngestPayload struct {
 // PanelAPI serves the node-facing endpoints plus installer/binary download.
 type PanelAPI struct {
 	Store      *storage.Store
-	Tokens     map[string]string // node token -> node ID
+	Tokens     map[string]string // node token -> node ID (guarded by mu)
 	Assign     func(nodeID string) []Assignment
 	BinaryPath string            // path of the running binary for /dl/clivpn
 	BinDir     string            // dir holding per-arch binaries (default /var/lib/clivpn/bin)
+	mu         stdsync.RWMutex
+}
+
+// SetTokens atomically replaces the token map (safe to call while serving).
+func (p *PanelAPI) SetTokens(m map[string]string) {
+	p.mu.Lock()
+	p.Tokens = m
+	p.mu.Unlock()
+}
+
+func (p *PanelAPI) tokenLookup(tok string) (string, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	nodeID, ok := p.Tokens[tok]
+	return nodeID, ok
 }
 
 func (p *PanelAPI) auth(r *http.Request) (string, bool) {
 	h := r.Header.Get("Authorization")
 	if strings.HasPrefix(h, "Bearer ") {
-		if nodeID, ok := p.Tokens[strings.TrimPrefix(h, "Bearer ")]; ok {
+		if nodeID, ok := p.tokenLookup(strings.TrimPrefix(h, "Bearer ")); ok {
 			return nodeID, true
 		}
 	}
 	// Installer downloads may pass the node token as a query parameter.
 	if tok := r.URL.Query().Get("token"); tok != "" {
-		if nodeID, ok := p.Tokens[tok]; ok {
+		if nodeID, ok := p.tokenLookup(tok); ok {
 			return nodeID, true
 		}
 	}
@@ -188,11 +204,16 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// installScriptURL is the public, unauthenticated installer source. Fetching
+// the script from GitHub (rather than the panel's TLS endpoint) means the
+// generated one-liner never fails with 401 before install.sh even starts.
+const installScriptURL = "https://raw.githubusercontent.com/Sad0asc0Sh/clivpn/main/scripts/install.sh"
+
 // JoinCommand builds the one-line copy-paste installer for a node.
 func JoinCommand(panelURL, nodeID, token, pinSHA256 string) string {
 	panelURL = strings.TrimRight(panelURL, "/")
-	cmd := fmt.Sprintf("curl -fsSLk %s/install.sh | bash -s -- --node --panel-url %s --node-id %s --token %s",
-		panelURL, panelURL, nodeID, token)
+	cmd := fmt.Sprintf("curl -fsSL %s | bash -s -- --node --panel-url %s --node-id %s --token %s",
+		installScriptURL, panelURL, nodeID, token)
 	if pinSHA256 != "" {
 		cmd += " --pin " + pinSHA256
 	}
