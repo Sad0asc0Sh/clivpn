@@ -183,7 +183,19 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 		add("Alert Channels", Warn, "no Telegram/Bale channel configured (menu option 12)")
 	}
 
-	// 9. Remote node heartbeat summary.
+	// 9. Interactive Telegram bot configuration and effective whitelist size.
+	if !cfg.TelegramBotEnabled() {
+		add("Telegram Bot", Warn, "disabled")
+	} else {
+		admins := len(cfg.TelegramAdminIDs())
+		status := Pass
+		if admins == 0 {
+			status = Warn
+		}
+		add("Telegram Bot", status, fmt.Sprintf("running, %d admin(s)", admins))
+	}
+
+	// 10. Remote node heartbeat summary.
 	if store != nil {
 		nodes, _ := store.Nodes()
 		online := 0

@@ -165,15 +165,26 @@ func (e *Engine) hasHealthyAlternative(rankings []storage.Ranking, asn uint, nod
 	return false
 }
 
+// Preview fetches the current inbound state and returns a read-only diff.
+// Unlike Prepare it creates no database log, so abandoned previews cannot hide
+// applied entries in remediation history.
+func (e *Engine) Preview(ctx context.Context, p Plan) (before, after map[string]any, err error) {
+	if e.mcp == nil {
+		return nil, nil, fmt.Errorf("MCP client unavailable; cannot preview remediation")
+	}
+	before = e.fetchBefore(ctx, p)
+	after = mergeState(before, p.After)
+	return before, after, nil
+}
+
 // Prepare fetches the current inbound state via MCP, saves a full
 // before-snapshot (status "pending") and returns the merged after-state plus
 // the new log ID. No change is executed here.
 func (e *Engine) Prepare(ctx context.Context, p Plan, operator string) (before, after map[string]any, logID int64, err error) {
-	if e.mcp == nil {
-		return nil, nil, 0, fmt.Errorf("MCP client unavailable; cannot prepare remediation")
+	before, after, err = e.Preview(ctx, p)
+	if err != nil {
+		return nil, nil, 0, err
 	}
-	before = e.fetchBefore(ctx, p)
-	after = mergeState(before, p.After)
 	beforeJSON, _ := json.Marshal(before)
 	afterJSON, _ := json.Marshal(after)
 	logID, err = e.store.InsertRemediation(storage.RemediationEntry{

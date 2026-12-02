@@ -1,0 +1,791 @@
+// Package tgbot implements clivpn's outbound-only interactive Telegram panel.
+package tgbot
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"clivpn/internal/ai"
+	"clivpn/internal/config"
+	"clivpn/internal/doctor"
+	"clivpn/internal/notify"
+	"clivpn/internal/remediate"
+	"clivpn/internal/storage"
+)
+
+const (
+	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
+	MaxMessageBytes   = 4096
+	defaultAPIBase    = "https://api.telegram.org"
+	defaultVersion    = "v1.2.0"
+	planTTL           = 15 * time.Minute
+	defaultPollSecond = 25
+)
+
+// Telegram markup types are shared with actionable push notifications.
+type InlineKeyboardButton = notify.InlineKeyboardButton
+type InlineKeyboardMarkup = notify.InlineKeyboardMarkup
+
+// Chat, Message, CallbackQuery and Update model only the Bot API fields used.
+type Chat struct {
+	ID int64 `json:"id"`
+}
+
+type Message struct {
+	MessageID int    `json:"message_id"`
+	Chat      Chat   `json:"chat"`
+	Text      string `json:"text"`
+}
+
+type CallbackQuery struct {
+	ID      string   `json:"id"`
+	Message *Message `json:"message"`
+	Data    string   `json:"data"`
+}
+
+type Update struct {
+	UpdateID      int64          `json:"update_id"`
+	Message       *Message       `json:"message"`
+	CallbackQuery *CallbackQuery `json:"callback_query"`
+}
+
+// Config contains runtime-only Telegram settings derived from app config.
+type Config struct {
+	Token             string
+	APIBaseURL        string
+	ProxyURL          string
+	AlertChatID       string
+	AdminChatIDs      []int64
+	Language          string
+	Version           string
+	PollTimeoutSecond int
+	HTTPClient        *http.Client
+}
+
+// FromConfig reuses the alert credentials/network settings and computes the
+// effective administrator whitelist without duplicating Telegram secrets.
+func FromConfig(cfg *config.Config) Config {
+	return Config{
+		Token:        cfg.Alerts.Telegram.BotToken,
+		APIBaseURL:   cfg.Alerts.Telegram.APIBaseURL,
+		ProxyURL:     cfg.Alerts.Telegram.ProxyURL,
+		AlertChatID:  cfg.Alerts.Telegram.ChatID,
+		AdminChatIDs: cfg.TelegramAdminIDs(),
+		Language:     cfg.TelegramBot.Language,
+		Version:      defaultVersion,
+	}
+}
+
+// Advisor is implemented by ai.Advisor and test fakes.
+type Advisor interface {
+	Analyze(ctx context.Context, in ai.Input) (string, error)
+}
+
+// Remediator is the safe prepare/execute/rollback subset of remediate.Engine.
+type Remediator interface {
+	Plan(ctx context.Context) ([]remediate.Plan, error)
+	Preview(ctx context.Context, p remediate.Plan) (before, after map[string]any, err error)
+	Prepare(ctx context.Context, p remediate.Plan, operator string) (before, after map[string]any, logID int64, err error)
+	Execute(ctx context.Context, logID int64, after map[string]any, operator string) error
+	Rollback(ctx context.Context, id int64, operator string) error
+}
+
+// Dependencies connects the router to live panel services.
+type Dependencies struct {
+	Store       *storage.Store
+	Remediation Remediator
+	Advisor     Advisor
+	AIInput     func() (ai.Input, error)
+	Doctor      func(ctx context.Context) []doctor.Check
+	Sync        func(ctx context.Context) (string, error)
+	MCPStatus   func(ctx context.Context) string
+}
+
+// Client is a minimal standard-library Telegram Bot API client.
+type Client struct {
+	token   string
+	baseURL string
+	hc      *http.Client
+}
+
+// NewClient constructs a client with optional HTTP/SOCKS5 proxy support.
+func NewClient(cfg notify.ChannelConfig, hc *http.Client) (*Client, error) {
+	base := strings.TrimRight(cfg.APIBaseURL, "/")
+	if base == "" {
+		base = defaultAPIBase
+	}
+	if hc == nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if cfg.ProxyURL != "" {
+			proxy, err := url.Parse(cfg.ProxyURL)
+			if err != nil {
+				return nil, fmt.Errorf("telegram proxy_url: %w", err)
+			}
+			tr.Proxy = http.ProxyURL(proxy)
+		}
+		hc = &http.Client{Timeout: 40 * time.Second, Transport: tr}
+	}
+	return &Client{token: cfg.BotToken, baseURL: base, hc: hc}, nil
+}
+
+type apiEnvelope struct {
+	OK          bool            `json:"ok"`
+	Description string          `json:"description"`
+	Result      json.RawMessage `json:"result"`
+}
+
+func safeError(err error, token string) string {
+	if err == nil {
+		return ""
+	}
+	return strings.ReplaceAll(err.Error(), token, "[redacted-token]")
+}
+
+func (c *Client) call(ctx context.Context, method string, payload, result any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	endpoint := c.baseURL + "/bot" + c.token + "/" + method
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("telegram %s: %s", method, safeError(err, c.token))
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("telegram %s: %s", method, safeError(err, c.token))
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return fmt.Errorf("telegram %s response: %w", method, err)
+	}
+	var envelope apiEnvelope
+	decodeErr := json.Unmarshal(raw, &envelope)
+	if resp.StatusCode != http.StatusOK {
+		if decodeErr == nil && envelope.Description != "" {
+			return fmt.Errorf("telegram %s: %s (HTTP %d)", method, envelope.Description, resp.StatusCode)
+		}
+		return fmt.Errorf("telegram %s: HTTP %d", method, resp.StatusCode)
+	}
+	if decodeErr != nil {
+		return fmt.Errorf("telegram %s response: %w", method, decodeErr)
+	}
+	if !envelope.OK {
+		if envelope.Description == "" {
+			envelope.Description = "unknown Bot API error"
+		}
+		return fmt.Errorf("telegram %s: %s", method, envelope.Description)
+	}
+	if result != nil && len(envelope.Result) > 0 {
+		if err := json.Unmarshal(envelope.Result, result); err != nil {
+			return fmt.Errorf("telegram %s result: %w", method, err)
+		}
+	}
+	return nil
+}
+
+// GetUpdates performs one long-poll request.
+func (c *Client) GetUpdates(ctx context.Context, offset int64, timeout int) ([]Update, error) {
+	var updates []Update
+	err := c.call(ctx, "getUpdates", map[string]any{
+		"offset": offset, "timeout": timeout,
+		"allowed_updates": []string{"message", "callback_query"},
+	}, &updates)
+	return updates, err
+}
+
+// SendMessage sends one HTML-safe message and returns its Telegram message ID.
+func (c *Client) SendMessage(ctx context.Context, chatID int64, text string, keyboard *InlineKeyboardMarkup) (Message, error) {
+	var msg Message
+	payload := map[string]any{
+		"chat_id": chatID, "text": text, "parse_mode": "HTML",
+		"disable_web_page_preview": true,
+	}
+	if keyboard != nil {
+		payload["reply_markup"] = keyboard
+	}
+	err := c.call(ctx, "sendMessage", payload, &msg)
+	return msg, err
+}
+
+// EditMessageText replaces an existing panel message.
+func (c *Client) EditMessageText(ctx context.Context, chatID int64, messageID int, text string, keyboard *InlineKeyboardMarkup) error {
+	payload := map[string]any{
+		"chat_id": chatID, "message_id": messageID, "text": text, "parse_mode": "HTML",
+		"disable_web_page_preview": true,
+	}
+	if keyboard != nil {
+		payload["reply_markup"] = keyboard
+	} else {
+		payload["reply_markup"] = &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{}}
+	}
+	return c.call(ctx, "editMessageText", payload, nil)
+}
+
+// AnswerCallbackQuery clears Telegram's client-side callback spinner.
+func (c *Client) AnswerCallbackQuery(ctx context.Context, id string) error {
+	return c.call(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": id}, nil)
+}
+
+type telegramAPI interface {
+	GetUpdates(ctx context.Context, offset int64, timeout int) ([]Update, error)
+	SendMessage(ctx context.Context, chatID int64, text string, keyboard *InlineKeyboardMarkup) (Message, error)
+	EditMessageText(ctx context.Context, chatID int64, messageID int, text string, keyboard *InlineKeyboardMarkup) error
+	AnswerCallbackQuery(ctx context.Context, id string) error
+}
+
+type plannedAction struct {
+	plan    remediate.Plan
+	expires time.Time
+}
+
+type preparedAction struct {
+	before map[string]any
+	after  map[string]any
+	logID  int64
+}
+
+// Bot routes whitelisted commands and callbacks to live panel operations.
+type Bot struct {
+	cfg    Config
+	api    telegramAPI
+	deps   Dependencies
+	admins map[int64]bool
+
+	stateMu  sync.Mutex
+	plans    map[string]plannedAction
+	prepared map[string]preparedAction
+	actionMu sync.Mutex
+	aiMu     sync.Mutex
+
+	// OnError receives asynchronous handler/polling errors, if configured.
+	OnError func(error)
+}
+
+// New validates runtime settings and constructs a bot. An empty whitelist is
+// valid but intentionally denies every command.
+func New(cfg Config, deps Dependencies) (*Bot, error) {
+	if strings.TrimSpace(cfg.Token) == "" {
+		return nil, fmt.Errorf("telegram bot token is empty")
+	}
+	if cfg.APIBaseURL == "" {
+		cfg.APIBaseURL = defaultAPIBase
+	}
+	if cfg.Language != "en" {
+		cfg.Language = "fa"
+	}
+	if cfg.Version == "" {
+		cfg.Version = defaultVersion
+	}
+	// Keep the server-side poll below the default client's 40s deadline.
+	if cfg.PollTimeoutSecond <= 0 || cfg.PollTimeoutSecond > 30 {
+		cfg.PollTimeoutSecond = defaultPollSecond
+	}
+	client, err := NewClient(notify.ChannelConfig{
+		BotToken: cfg.Token, APIBaseURL: cfg.APIBaseURL, ProxyURL: cfg.ProxyURL,
+	}, cfg.HTTPClient)
+	if err != nil {
+		return nil, err
+	}
+	admins := make(map[int64]bool, len(cfg.AdminChatIDs)+1)
+	for _, id := range cfg.AdminChatIDs {
+		if id != 0 {
+			admins[id] = true
+		}
+	}
+	if id, err := strconv.ParseInt(strings.TrimSpace(cfg.AlertChatID), 10, 64); err == nil && id != 0 {
+		admins[id] = true
+	}
+	return &Bot{
+		cfg: cfg, api: client, deps: deps, admins: admins,
+		plans: map[string]plannedAction{}, prepared: map[string]preparedAction{},
+	}, nil
+}
+
+// NewFromConfig builds a bot directly from application configuration.
+func NewFromConfig(cfg *config.Config, deps Dependencies) (*Bot, error) {
+	return New(FromConfig(cfg), deps)
+}
+
+func (b *Bot) isAdmin(chatID int64) bool { return b.admins[chatID] }
+
+func (b *Bot) report(err error) {
+	if err != nil && b.OnError != nil {
+		b.OnError(err)
+	}
+}
+
+// Run long-polls Telegram until cancellation, backing off on transient errors.
+// It never opens a listener or configures a webhook.
+func (b *Bot) Run(ctx context.Context) error {
+	var offset int64
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		updates, err := b.api.GetUpdates(ctx, offset, b.cfg.PollTimeoutSecond)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			b.report(err)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
+				}
+			}
+			continue
+		}
+		backoff = time.Second
+		for _, update := range updates {
+			if update.UpdateID >= offset {
+				offset = update.UpdateID + 1
+			}
+			b.report(b.HandleUpdate(ctx, update))
+		}
+	}
+}
+
+// HandleUpdate applies the whitelist before any Bot API response. Unauthorized
+// messages and callbacks return nil without answering or sending anything.
+func (b *Bot) HandleUpdate(ctx context.Context, update Update) error {
+	if update.Message != nil {
+		if !b.isAdmin(update.Message.Chat.ID) {
+			return nil
+		}
+		return b.handleMessage(ctx, update.Message)
+	}
+	if update.CallbackQuery != nil {
+		cb := update.CallbackQuery
+		if cb.Message == nil || !b.isAdmin(cb.Message.Chat.ID) {
+			return nil
+		}
+		return b.handleCallback(ctx, cb)
+	}
+	return nil
+}
+
+func commandName(text string) string {
+	fields := strings.Fields(strings.TrimSpace(text))
+	if len(fields) == 0 {
+		return ""
+	}
+	cmd := strings.ToLower(fields[0])
+	if at := strings.IndexByte(cmd, '@'); at >= 0 {
+		cmd = cmd[:at]
+	}
+	return cmd
+}
+
+func (b *Bot) handleMessage(ctx context.Context, msg *Message) error {
+	chatID := msg.Chat.ID
+	switch commandName(msg.Text) {
+	case "/start", "/menu":
+		text, keyboard, err := b.dashboard(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/matrix":
+		text, keyboard, err := b.matrix(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/speed":
+		text, keyboard, err := b.speed(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/probes":
+		text, keyboard, err := b.probes(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/nodes":
+		text, keyboard, err := b.nodes(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/alerts":
+		text, keyboard, err := b.alerts(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/plan":
+		text, keyboard, err := b.plan(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/doctor":
+		text, keyboard, err := b.doctorView(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/ai":
+		return b.runAI(ctx, chatID)
+	case "/sync":
+		return b.runSync(ctx, chatID, 0)
+	default:
+		text, keyboard, err := b.dashboard(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	}
+}
+
+func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
+	// Authorization has already happened. Answer only whitelisted callbacks.
+	_ = b.api.AnswerCallbackQuery(ctx, cb.ID)
+	chatID, messageID := cb.Message.Chat.ID, cb.Message.MessageID
+	switch cb.Data {
+	case "menu", "refresh":
+		text, keyboard, err := b.dashboard(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "matrix":
+		text, keyboard, err := b.matrix(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "speed":
+		text, keyboard, err := b.speed(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "probes":
+		text, keyboard, err := b.probes(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "nodes":
+		text, keyboard, err := b.nodes(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "alerts":
+		text, keyboard, err := b.alerts(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "doctor":
+		text, keyboard, err := b.doctorView(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "plan":
+		text, keyboard, err := b.plan(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "history":
+		text, keyboard, err := b.history(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "ai":
+		return b.runAI(ctx, chatID)
+	case "sync":
+		return b.runSync(ctx, chatID, messageID)
+	}
+	if strings.HasPrefix(cb.Data, "diff:") {
+		return b.diffPlan(ctx, chatID, messageID, strings.TrimPrefix(cb.Data, "diff:"))
+	}
+	if strings.HasPrefix(cb.Data, "apply:") {
+		return b.applyPlan(ctx, chatID, messageID, strings.TrimPrefix(cb.Data, "apply:"))
+	}
+	if strings.HasPrefix(cb.Data, "rollback:") {
+		id, err := strconv.ParseInt(strings.TrimPrefix(cb.Data, "rollback:"), 10, 64)
+		if err != nil {
+			return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("invalid rollback ID"))
+		}
+		return b.rollback(ctx, chatID, messageID, id)
+	}
+	return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("unknown callback"))
+}
+
+func (b *Bot) reply(ctx context.Context, chatID int64, messageID int, text string, keyboard *InlineKeyboardMarkup, viewErr error) error {
+	if viewErr != nil {
+		text = b.errorView(viewErr)
+		keyboard = backKeyboard(b.cfg.Language)
+	}
+	if messageID > 0 {
+		return b.edit(ctx, chatID, messageID, text, keyboard)
+	}
+	return b.send(ctx, chatID, text, keyboard)
+}
+
+func (b *Bot) send(ctx context.Context, chatID int64, text string, keyboard *InlineKeyboardMarkup) error {
+	pages := SplitMessage(text)
+	for i, page := range pages {
+		var markup *InlineKeyboardMarkup
+		if i == len(pages)-1 {
+			markup = keyboard
+		}
+		if _, err := b.api.SendMessage(ctx, chatID, page, markup); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *Bot) edit(ctx context.Context, chatID int64, messageID int, text string, keyboard *InlineKeyboardMarkup) error {
+	// Callback messages are edited in place. Truncate long views instead of
+	// sending untracked continuation messages that would become stale later.
+	page := SplitMessage(text)[0]
+	if err := b.api.EditMessageText(ctx, chatID, messageID, page, keyboard); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "message is not modified") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (b *Bot) runAI(ctx context.Context, chatID int64) error {
+	status, err := b.api.SendMessage(ctx, chatID, b.aiStatusView(), nil)
+	if err != nil {
+		return err
+	}
+	b.aiMu.Lock()
+	defer b.aiMu.Unlock()
+	if b.deps.Advisor == nil {
+		return b.reply(ctx, chatID, status.MessageID, "", nil, fmt.Errorf("AI advisor is unavailable"))
+	}
+	input := ai.Input{GeneratedAt: time.Now()}
+	if b.deps.AIInput != nil {
+		input, err = b.deps.AIInput()
+	} else {
+		input, err = buildAIInput(b.deps.Store, time.Hour)
+	}
+	if err == nil {
+		analysisCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		var report string
+		report, err = b.deps.Advisor.Analyze(analysisCtx, input)
+		cancel()
+		if err == nil {
+			return b.edit(ctx, chatID, status.MessageID, b.aiResultView(report), backKeyboard(b.cfg.Language))
+		}
+	}
+	return b.reply(ctx, chatID, status.MessageID, "", nil, err)
+}
+
+func buildAIInput(store *storage.Store, since time.Duration) (ai.Input, error) {
+	if store == nil {
+		return ai.Input{}, fmt.Errorf("panel store is unavailable")
+	}
+	now := time.Now()
+	in := ai.Input{GeneratedAt: now}
+	inbounds, err := store.Inbounds()
+	if err != nil {
+		return in, err
+	}
+	direct := map[string]bool{}
+	for _, inbound := range inbounds {
+		if inbound.Direct {
+			direct[fmt.Sprintf("%s|%d", inbound.NodeID, inbound.ID)] = true
+		}
+	}
+	cells, err := store.Cells(now.Add(-since))
+	if err != nil {
+		return in, err
+	}
+	probes := map[string]int{}
+	summaries, err := store.ProbeSummaries(now.Add(-6 * time.Hour))
+	if err != nil {
+		return in, err
+	}
+	for _, summary := range summaries {
+		probes[fmt.Sprintf("%s|%d", summary.NodeID, summary.InboundID)] = summary.Score
+	}
+	for _, cell := range cells {
+		key := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
+		if cell.Attempts == 0 || !direct[key] {
+			continue
+		}
+		in.Routes = append(in.Routes, ai.RouteSummary{
+			ISP: cell.ISP, Province: cell.Province, NodeID: cell.NodeID, InboundID: cell.InboundID,
+			Protocol: cell.Protocol, Transport: cell.Transport,
+			Success: float64(cell.OK) / float64(cell.Attempts) * 100,
+			P50:     cell.P50, EarlyDrop: float64(cell.EarlyDrops) / float64(cell.Attempts) * 100,
+			ProbeScore: probes[key],
+		})
+	}
+	return in, nil
+}
+
+func (b *Bot) runSync(ctx context.Context, chatID int64, messageID int) error {
+	if messageID == 0 {
+		msg, err := b.api.SendMessage(ctx, chatID, b.syncStatusView(), nil)
+		if err != nil {
+			return err
+		}
+		messageID = msg.MessageID
+	} else if err := b.edit(ctx, chatID, messageID, b.syncStatusView(), nil); err != nil {
+		return err
+	}
+	if b.deps.Sync == nil {
+		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("3x-ui sync is unavailable"))
+	}
+	result, err := b.deps.Sync(ctx)
+	if err != nil {
+		return b.reply(ctx, chatID, messageID, "", nil, err)
+	}
+	return b.edit(ctx, chatID, messageID, b.syncResultView(result), backKeyboard(b.cfg.Language))
+}
+
+func (b *Bot) plan(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
+	if b.deps.Remediation == nil {
+		return "", nil, fmt.Errorf("anti-DPI remediation is unavailable")
+	}
+	b.stateMu.Lock()
+	b.prunePlansLocked()
+	pendingApply := len(b.prepared) > 0
+	b.stateMu.Unlock()
+	if pendingApply {
+		return "", nil, fmt.Errorf("an apply outcome is uncertain; retry it before creating new plans")
+	}
+	plans, err := b.deps.Remediation.Plan(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	tokens := make([]string, len(plans))
+	b.stateMu.Lock()
+	b.prunePlansLocked()
+	for i, plan := range plans {
+		tokenBytes := make([]byte, 8)
+		if _, err := rand.Read(tokenBytes); err != nil {
+			b.stateMu.Unlock()
+			return "", nil, fmt.Errorf("create callback token: %w", err)
+		}
+		tokens[i] = hex.EncodeToString(tokenBytes)
+		b.plans[tokens[i]] = plannedAction{plan: plan, expires: time.Now().Add(planTTL)}
+	}
+	b.stateMu.Unlock()
+	return remediationPlansView(b.cfg.Language, plans, tokens)
+}
+
+func (b *Bot) prunePlansLocked() {
+	now := time.Now()
+	for token, action := range b.plans {
+		_, uncertain := b.prepared[token]
+		if !uncertain && now.After(action.expires) {
+			delete(b.plans, token)
+		}
+	}
+}
+
+func (b *Bot) planned(token string) (plannedAction, bool) {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	action, ok := b.plans[token]
+	_, uncertain := b.prepared[token]
+	if !ok || (!uncertain && time.Now().After(action.expires)) {
+		delete(b.plans, token)
+		delete(b.prepared, token)
+		return plannedAction{}, false
+	}
+	return action, true
+}
+
+func (b *Bot) prepare(ctx context.Context, token string, action plannedAction, operator string) (preparedAction, error) {
+	b.stateMu.Lock()
+	prepared, ok := b.prepared[token]
+	b.stateMu.Unlock()
+	if ok {
+		return prepared, nil
+	}
+	before, after, logID, err := b.deps.Remediation.Prepare(ctx, action.plan, operator)
+	if err != nil {
+		return preparedAction{}, err
+	}
+	prepared = preparedAction{before: before, after: after, logID: logID}
+	b.stateMu.Lock()
+	b.prepared[token] = prepared
+	action.expires = time.Now().Add(planTTL)
+	b.plans[token] = action
+	b.stateMu.Unlock()
+	return prepared, nil
+}
+
+func (b *Bot) diffPlan(ctx context.Context, chatID int64, messageID int, token string) error {
+	b.actionMu.Lock()
+	defer b.actionMu.Unlock()
+	action, ok := b.planned(token)
+	if !ok {
+		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("plan expired; open /plan again"))
+	}
+	before, after, err := b.deps.Remediation.Preview(ctx, action.plan)
+	if err != nil {
+		return b.reply(ctx, chatID, messageID, "", nil, err)
+	}
+	text, keyboard := remediationDiffView(b.cfg.Language, action.plan, token, before, after)
+	return b.edit(ctx, chatID, messageID, text, keyboard)
+}
+
+func (b *Bot) applyPlan(ctx context.Context, chatID int64, messageID int, token string) error {
+	b.actionMu.Lock()
+	defer b.actionMu.Unlock()
+	action, ok := b.planned(token)
+	if !ok {
+		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("plan expired; open /plan again"))
+	}
+	b.stateMu.Lock()
+	_, retry := b.prepared[token]
+	conflict := len(b.prepared) > 0 && !retry
+	b.stateMu.Unlock()
+	if conflict {
+		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("another apply outcome is uncertain; retry it first"))
+	}
+	operator := fmt.Sprintf("telegram:%d", chatID)
+	prepared, err := b.prepare(ctx, token, action, operator)
+	if err != nil {
+		return b.reply(ctx, chatID, messageID, "", nil, err)
+	}
+	if err = b.deps.Remediation.Execute(ctx, prepared.logID, prepared.after, operator); err != nil {
+		// Keep this exact snapshot and callback for an idempotent status
+		// reconciliation retry. Invalidate every competing plan.
+		b.stateMu.Lock()
+		for key := range b.plans {
+			if key != token {
+				delete(b.plans, key)
+			}
+		}
+		b.stateMu.Unlock()
+		text, keyboard := remediationApplyErrorView(b.cfg.Language, action.plan, prepared.logID, token, err)
+		return b.edit(ctx, chatID, messageID, text, keyboard)
+	}
+	// Any successful mutation invalidates all other plan previews.
+	b.stateMu.Lock()
+	b.plans = map[string]plannedAction{}
+	b.prepared = map[string]preparedAction{}
+	b.stateMu.Unlock()
+	text, keyboard := remediationAppliedView(b.cfg.Language, action.plan, prepared.logID)
+	return b.edit(ctx, chatID, messageID, text, keyboard)
+}
+
+func (b *Bot) history(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
+	if b.deps.Store == nil {
+		return "", nil, fmt.Errorf("panel store is unavailable")
+	}
+	entries, err := b.deps.Store.RemediationHistory(20)
+	if err != nil {
+		return "", nil, err
+	}
+	return remediationHistoryView(b.cfg.Language, entries)
+}
+
+func (b *Bot) rollback(ctx context.Context, chatID int64, messageID int, id int64) error {
+	if b.deps.Remediation == nil {
+		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("anti-DPI remediation is unavailable"))
+	}
+	b.actionMu.Lock()
+	defer b.actionMu.Unlock()
+	b.stateMu.Lock()
+	uncertain := len(b.prepared) > 0
+	b.stateMu.Unlock()
+	if uncertain {
+		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("an apply outcome is uncertain; retry it before rollback"))
+	}
+	if err := b.deps.Remediation.Rollback(ctx, id, fmt.Sprintf("telegram:%d", chatID)); err != nil {
+		return b.reply(ctx, chatID, messageID, "", nil, err)
+	}
+	b.stateMu.Lock()
+	b.plans = map[string]plannedAction{}
+	b.stateMu.Unlock()
+	text, keyboard := remediationRolledBackView(b.cfg.Language, id)
+	return b.edit(ctx, chatID, messageID, text, keyboard)
+}
+
+func (b *Bot) aiResultView(report string) string {
+	if b.cfg.Language == "en" {
+		return "<b>🤖 AI route &amp; anti-DPI analysis</b>\n\n" + html.EscapeString(strings.TrimSpace(report))
+	}
+	return "<b>🤖 تحلیل هوش مصنوعی مسیرها و ضد-DPI</b>\n\n" + html.EscapeString(strings.TrimSpace(report))
+}

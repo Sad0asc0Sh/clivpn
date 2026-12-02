@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,7 +32,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.1.4"
+var version = "v1.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -133,7 +134,7 @@ func main() {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		if cfg.Mode == "panel" {
-			exitOnErr(daemon.RunPanel(ctx, cfg, cfgPath))
+			exitOnErr(daemon.RunPanel(ctx, cfg, cfgPath, version))
 		} else {
 			exitOnErr(daemon.RunNode(ctx, cfg))
 		}
@@ -353,10 +354,10 @@ func runMenu() {
 	}
 
 	h := tui.MenuHandlers{
-		Matrix:  func() string { return report("matrix") },
-		Probes:  func() string { return report("probes") },
-		Speed:   func() string { return report("speed") },
-		Nodes:   func() string { return report("nodes") },
+		Matrix: func() string { return report("matrix") },
+		Probes: func() string { return report("probes") },
+		Speed:  func() string { return report("speed") },
+		Nodes:  func() string { return report("nodes") },
 		Sync: func() string {
 			store, err := storage.Open(cfg.Storage.DBPath)
 			if err != nil {
@@ -433,15 +434,46 @@ func runMenu() {
 				}
 				return line
 			}
-			cfg.Alerts.Telegram.BotToken = ask("Telegram bot token", cfg.Alerts.Telegram.BotToken)
-			cfg.Alerts.Telegram.ChatID = ask("Telegram chat ID", cfg.Alerts.Telegram.ChatID)
-			cfg.Alerts.Bale.BotToken = ask("Bale bot token", cfg.Alerts.Bale.BotToken)
-			cfg.Alerts.Bale.ChatID = ask("Bale chat ID", cfg.Alerts.Bale.ChatID)
-			cfg.Alerts.Language = ask("Language (fa/en)", cfg.Alerts.Language)
-			if err := config.Save(cfgPath, cfg); err != nil {
+			updated := *cfg
+			updated.Alerts.Telegram.BotToken = ask("Telegram bot token", cfg.Alerts.Telegram.BotToken)
+			updated.Alerts.Telegram.ChatID = ask("Telegram chat ID", cfg.Alerts.Telegram.ChatID)
+			updated.Alerts.Telegram.ProxyURL = ask("Telegram proxy URL (optional)", cfg.Alerts.Telegram.ProxyURL)
+			updated.Alerts.Telegram.APIBaseURL = ask("Telegram API base URL / mirror (optional)", cfg.Alerts.Telegram.APIBaseURL)
+			enabledText := ask("Interactive Telegram bot (true/false)", strconv.FormatBool(cfg.TelegramBot.Enabled))
+			enabled, err := strconv.ParseBool(enabledText)
+			if err != nil {
+				return "invalid interactive bot enabled value; config not saved"
+			}
+			adminText := make([]string, 0, len(cfg.TelegramBot.AdminChatIDs))
+			for _, id := range cfg.TelegramBot.AdminChatIDs {
+				adminText = append(adminText, strconv.FormatInt(id, 10))
+			}
+			adminValue := ask("Telegram bot admin chat IDs (comma-separated, '-'=alert chat only)", strings.Join(adminText, ","))
+			var adminIDs []int64
+			if adminValue != "" && adminValue != "-" {
+				for _, raw := range strings.Split(adminValue, ",") {
+					id, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+					if parseErr != nil || id == 0 {
+						return "invalid Telegram admin chat ID; config not saved"
+					}
+					adminIDs = append(adminIDs, id)
+				}
+			}
+			updated.TelegramBot.Enabled = enabled
+			updated.TelegramBot.AdminChatIDs = adminIDs
+			updated.Alerts.Bale.BotToken = ask("Bale bot token", cfg.Alerts.Bale.BotToken)
+			updated.Alerts.Bale.ChatID = ask("Bale chat ID", cfg.Alerts.Bale.ChatID)
+			language := ask("Language (fa/en)", cfg.TelegramBot.Language)
+			if language != "fa" && language != "en" {
+				return "language must be fa or en; config not saved"
+			}
+			updated.Alerts.Language = language
+			updated.TelegramBot.Language = language
+			if err := config.Save(cfgPath, &updated); err != nil {
 				return "save failed: " + err.Error()
 			}
-			return "alerts config saved. Run 'clivpn test-alert' to verify."
+			*cfg = updated
+			return "Telegram/Bale alerts and interactive bot saved. Restart clivpn service, then run 'clivpn test-alert' and open /start in Telegram."
 		},
 		Rankings: func() string {
 			store, err := storage.Open(cfg.Storage.DBPath)

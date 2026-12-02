@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -33,13 +34,13 @@ type PanelConfig struct {
 }
 
 type NodeConfig struct {
-	PanelURL   string `yaml:"panel_url"`
-	NodeID     string `yaml:"node_id"`
-	Token      string `yaml:"token"`
-	PinSHA256  string `yaml:"pin_sha256,omitempty"`
-	PushSecs   int    `yaml:"push_interval_secs"`
-	XUIURL     string `yaml:"xui_url,omitempty"` // optional local 3x-ui for metadata
-	APIToken   string `yaml:"api_token,omitempty"`
+	PanelURL  string `yaml:"panel_url"`
+	NodeID    string `yaml:"node_id"`
+	Token     string `yaml:"token"`
+	PinSHA256 string `yaml:"pin_sha256,omitempty"`
+	PushSecs  int    `yaml:"push_interval_secs"`
+	XUIURL    string `yaml:"xui_url,omitempty"` // optional local 3x-ui for metadata
+	APIToken  string `yaml:"api_token,omitempty"`
 }
 
 type GeoIPConfig struct {
@@ -59,13 +60,21 @@ type AnalyzerConfig struct {
 
 // AIConfig is the opt-in OpenAI-compatible route advisor.
 type AIConfig struct {
-	Enabled    bool   `yaml:"enabled"`
-	APIBaseURL string `yaml:"api_base_url"` // OpenAI / OpenRouter / Ollama ...
-	APIKey     string `yaml:"api_key,omitempty"`
-	Model      string `yaml:"model"`
-	Language   string `yaml:"language"` // fa | en
-	DailyDigest bool  `yaml:"daily_digest"`
-	ProxyURL   string `yaml:"proxy_url,omitempty"`
+	Enabled     bool   `yaml:"enabled"`
+	APIBaseURL  string `yaml:"api_base_url"` // OpenAI / OpenRouter / Ollama ...
+	APIKey      string `yaml:"api_key,omitempty"`
+	Model       string `yaml:"model"`
+	Language    string `yaml:"language"` // fa | en
+	DailyDigest bool   `yaml:"daily_digest"`
+	ProxyURL    string `yaml:"proxy_url,omitempty"`
+}
+
+// TelegramBotConfig controls the outbound-only interactive Telegram panel.
+// Credentials and network settings are reused from Alerts.Telegram.
+type TelegramBotConfig struct {
+	Enabled      bool    `yaml:"enabled"`
+	AdminChatIDs []int64 `yaml:"admin_chat_ids"`
+	Language     string  `yaml:"language"` // fa (default) | en
 }
 
 // RemediationConfig controls the human-in-the-loop anti-DPI engine.
@@ -92,6 +101,7 @@ type Config struct {
 	Storage     StorageConfig     `yaml:"storage"`
 	SubProxy    subproxy.Config   `yaml:"sub_proxy"`
 	Alerts      notify.Config     `yaml:"alerts"`
+	TelegramBot TelegramBotConfig `yaml:"telegram_bot"`
 	Analyzer    AnalyzerConfig    `yaml:"analyzer"`
 	AI          AIConfig          `yaml:"ai"`
 	Remediation RemediationConfig `yaml:"remediation"`
@@ -140,11 +150,12 @@ func Default() *Config {
 			ASNPath:  filepath.Join(DefaultGeoIPDir, "GeoLite2-ASN.mmdb"),
 			CityPath: filepath.Join(DefaultGeoIPDir, "GeoLite2-City.mmdb"),
 		},
-		Storage: StorageConfig{DBPath: DefaultDBPath, RetentionDays: 30},
-		Analyzer: AnalyzerConfig{MinSamples: 10, HistoryDays: 30},
-		SubProxy: subproxy.Config{ListenAddr: ":8080"},
-		Alerts:   notify.Config{Language: "fa", CooldownMinutes: 30},
-		AI:       AIConfig{Language: "fa", Model: "gpt-4o-mini"},
+		Storage:     StorageConfig{DBPath: DefaultDBPath, RetentionDays: 30},
+		Analyzer:    AnalyzerConfig{MinSamples: 10, HistoryDays: 30},
+		SubProxy:    subproxy.Config{ListenAddr: ":8080"},
+		Alerts:      notify.Config{Language: "fa", CooldownMinutes: 30},
+		TelegramBot: TelegramBotConfig{Enabled: true, Language: "fa"},
+		AI:          AIConfig{Language: "fa", Model: "gpt-4o-mini"},
 		Remediation: RemediationConfig{
 			AutoApply:      false,
 			RealityTargets: []string{"www.speedtest.net:443", "www.cloudflare.com:443", "dl.google.com:443"},
@@ -154,6 +165,29 @@ func Default() *Config {
 		},
 		Update: UpdateConfig{Repo: "sad0asc0sh/clivpn", AutoCheck: true},
 	}
+}
+
+// TelegramAdminIDs returns the explicit bot whitelist plus the Telegram alert
+// chat ID. The alert ID is computed rather than persisted so changing chat_id
+// cannot accidentally leave a stale administrator behind.
+func (c *Config) TelegramAdminIDs() []int64 {
+	seen := make(map[int64]bool, len(c.TelegramBot.AdminChatIDs)+1)
+	out := make([]int64, 0, len(c.TelegramBot.AdminChatIDs)+1)
+	for _, id := range c.TelegramBot.AdminChatIDs {
+		if id != 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if id, err := strconv.ParseInt(strings.TrimSpace(c.Alerts.Telegram.ChatID), 10, 64); err == nil && id != 0 && !seen[id] {
+		out = append(out, id)
+	}
+	return out
+}
+
+// TelegramBotEnabled reports whether the panel should start long polling.
+func (c *Config) TelegramBotEnabled() bool {
+	return c.TelegramBot.Enabled && strings.TrimSpace(c.Alerts.Telegram.BotToken) != ""
 }
 
 func Load(path string) (*Config, error) {
@@ -179,6 +213,9 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Analyzer.HistoryDays <= 0 {
 		cfg.Analyzer.HistoryDays = 30
+	}
+	if cfg.TelegramBot.Language != "en" {
+		cfg.TelegramBot.Language = "fa"
 	}
 	if cfg.AI.Language == "" {
 		cfg.AI.Language = "fa"

@@ -97,7 +97,7 @@ const menuBody = `
  [ AI, Anti-DPI & Alerts ]
   10. AI Route & Anti-DPI Analysis
   11. Anti-DPI Remediation (Plan / Apply / Rollback)
-  12. Configure Telegram / Bale Alerts
+  12. Configure Telegram / Bale Alerts & Bot
 
  [ System & Maintenance ]
   13. System Doctor (Pre-Flight Check)

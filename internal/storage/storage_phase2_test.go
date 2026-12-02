@@ -70,6 +70,20 @@ func TestAlertsLog(t *testing.T) {
 	}
 }
 
+func TestAlertCountSince(t *testing.T) {
+	s := openTest2(t)
+	now := time.Now()
+	for _, at := range []time.Time{now.Add(-25 * time.Hour), now.Add(-2 * time.Hour), now.Add(-time.Hour)} {
+		if err := s.InsertAlert(AlertRecord{Time: at, Kind: "ROUTE_DISRUPTED"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count, err := s.AlertCountSince(now.Add(-24 * time.Hour))
+	if err != nil || count != 2 {
+		t.Fatalf("24h alert count = %d, err=%v; want 2", count, err)
+	}
+}
+
 func TestRouteWindowsAndHistory(t *testing.T) {
 	s := openTest2(t)
 	w := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)

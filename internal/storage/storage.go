@@ -554,6 +554,13 @@ func (s *Store) Alerts(limit int) ([]AlertRecord, error) {
 	return out, rows.Err()
 }
 
+// AlertCountSince returns the exact number of persisted alerts in a window.
+func (s *Store) AlertCountSince(since time.Time) (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM alerts_log WHERE ts>=?`, since.Unix()).Scan(&count)
+	return count, err
+}
+
 // RouteWindow is one (NodeID, InboundID, ASN, Province) aggregate for a
 // single 5-minute window — the analyzer's input unit.
 type RouteWindow struct {

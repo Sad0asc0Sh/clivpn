@@ -104,3 +104,37 @@ func TestLoadNormalizesBarePorts(t *testing.T) {
 		t.Fatalf("Load did not normalize bare ports: listen=%q sub=%q", cfg.Panel.Listen, cfg.SubProxy.ListenAddr)
 	}
 }
+
+func TestTelegramBotDefaultsAndAdminWhitelist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	yaml := "mode: panel\nalerts:\n  telegram:\n    bot_token: token\n    chat_id: \"123\"\ntelegram_bot:\n  admin_chat_ids: [456, 123, 456]\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.TelegramBotEnabled() || cfg.TelegramBot.Language != "fa" {
+		t.Fatalf("Telegram defaults wrong: %+v", cfg.TelegramBot)
+	}
+	ids := cfg.TelegramAdminIDs()
+	if len(ids) != 2 || ids[0] != 456 || ids[1] != 123 {
+		t.Fatalf("effective whitelist = %v, want [456 123]", ids)
+	}
+}
+
+func TestTelegramBotExplicitlyDisabled(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	yaml := "mode: panel\nalerts:\n  telegram:\n    bot_token: token\n    chat_id: \"123\"\ntelegram_bot:\n  enabled: false\n  language: en\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TelegramBotEnabled() || cfg.TelegramBot.Language != "en" {
+		t.Fatalf("explicit bot settings not preserved: %+v", cfg.TelegramBot)
+	}
+}

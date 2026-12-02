@@ -14,16 +14,20 @@ import (
 	"sync"
 	"time"
 
-	"clivpn/internal/analyzer"
 	"clivpn/internal/ai"
+	"clivpn/internal/analyzer"
 	"clivpn/internal/collector"
 	"clivpn/internal/config"
+	"clivpn/internal/doctor"
 	"clivpn/internal/geoip"
+	"clivpn/internal/mcp"
 	"clivpn/internal/notify"
+	"clivpn/internal/remediate"
 	"clivpn/internal/storage"
 	"clivpn/internal/subproxy"
-	"clivpn/internal/updater"
 	xuisync "clivpn/internal/sync"
+	"clivpn/internal/tgbot"
+	"clivpn/internal/updater"
 	"clivpn/internal/xui"
 )
 
@@ -134,8 +138,13 @@ func PanelExternalURL(cfg *config.Config) string {
 	return "https://" + net.JoinHostPort(host, port)
 }
 
-// RunPanel runs the master-panel daemon.
-func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
+// RunPanel runs the master-panel daemon. The optional version is displayed in
+// the Telegram dashboard and defaults to the Phase 5 release.
+func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
+	panelVersion := "v1.2.0"
+	if len(versions) > 0 && versions[0] != "" {
+		panelVersion = versions[0]
+	}
 	store, err := storage.Open(cfg.Storage.DBPath)
 	if err != nil {
 		return err
@@ -144,7 +153,13 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	resolver, _ := geoip.NewResolver(cfg.GeoIP.ASNPath, cfg.GeoIP.CityPath)
 	defer resolver.Close()
 
-	msg, err := SyncOnce(cfg, store)
+	var syncMu sync.Mutex
+	syncNow := func(context.Context) (string, error) {
+		syncMu.Lock()
+		defer syncMu.Unlock()
+		return SyncOnce(cfg, store)
+	}
+	msg, err := syncNow(ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: initial 3x-ui sync failed: %v\n", err)
 	} else {
@@ -236,6 +251,46 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		fmt.Println("smart sub proxy listening on", cfg.SubProxy.ListenAddr)
 	}
 
+	// --- Phase 5: outbound-only interactive Telegram control panel ---
+	if cfg.TelegramBotEnabled() {
+		mc := mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
+		engine := remediate.New(store, mc, cfg.Remediation)
+		advisor := ai.New(ai.Config{
+			Enabled: cfg.AI.Enabled, APIBaseURL: cfg.AI.APIBaseURL, APIKey: cfg.AI.APIKey,
+			Model: cfg.AI.Model, Language: cfg.AI.Language, ProxyURL: cfg.AI.ProxyURL,
+		}, nil)
+		botCfg := tgbot.FromConfig(cfg)
+		botCfg.Version = panelVersion
+		bot, botErr := tgbot.New(botCfg, tgbot.Dependencies{
+			Store: store, Remediation: engine, Advisor: advisor,
+			Doctor: func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
+			Sync:   syncNow,
+			MCPStatus: func(ctx context.Context) string {
+				statusClient := mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
+				if _, err := statusClient.Initialize(ctx); err != nil {
+					return "disabled"
+				}
+				return "enabled"
+			},
+		})
+		if botErr != nil {
+			fmt.Fprintf(os.Stderr, "telegram bot: %v\n", botErr)
+		} else {
+			botCtx, stopBot := context.WithCancel(ctx)
+			botDone := make(chan struct{})
+			bot.OnError = func(err error) { fmt.Fprintf(os.Stderr, "telegram bot: %v\n", err) }
+			go func() {
+				defer close(botDone)
+				_ = bot.Run(botCtx)
+			}()
+			defer func() {
+				stopBot()
+				<-botDone
+			}()
+			fmt.Printf("telegram bot running, %d admin(s)\n", len(cfg.TelegramAdminIDs()))
+		}
+	}
+
 	syncTick := time.NewTicker(5 * time.Minute)
 	defer syncTick.Stop()
 	pruneTick := time.NewTicker(time.Hour)
@@ -266,7 +321,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
 				refreshUpdateCache(cfg)
 			}
 		case <-syncTick.C:
-			if msg, err := SyncOnce(cfg, store); err != nil {
+			if msg, err := syncNow(ctx); err != nil {
 				fmt.Fprintf(os.Stderr, "sync: %v\n", err)
 			} else {
 				fmt.Println(msg)

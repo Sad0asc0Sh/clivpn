@@ -31,6 +31,17 @@ type Config struct {
 	CooldownMinutes int           `yaml:"cooldown_minutes"` // default 30
 }
 
+// InlineKeyboardButton is one Telegram callback button.
+type InlineKeyboardButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data"`
+}
+
+// InlineKeyboardMarkup is attached to Telegram alerts and bot responses.
+type InlineKeyboardMarkup struct {
+	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
+}
+
 // DeliveryResult reports the exact outcome of one channel delivery.
 type DeliveryResult struct {
 	Channel    string
@@ -123,13 +134,35 @@ func (n *Notifier) Send(a analyzer.Alert) []DeliveryResult {
 		_ = store.SetCooldown(key, now)
 	}
 	n.mu.Unlock()
-	return n.deliver(n.Format(a))
+	var keyboard *InlineKeyboardMarkup
+	if a.Kind == analyzer.KindRouteDisrupted || a.Kind == analyzer.KindProbingWarning {
+		keyboard = AlertKeyboard(n.cfg.Language)
+	}
+	return n.deliver(n.Format(a), keyboard)
+}
+
+// AlertKeyboard connects actionable push alerts to the interactive bot.
+func AlertKeyboard(language string) *InlineKeyboardMarkup {
+	labels := [3]string{"📊 ماتریس الان", "🔧 پلن ضد-DPI", "🤖 تحلیل AI"}
+	if language == "en" {
+		labels = [3]string{"📊 Matrix now", "🔧 Anti-DPI plan", "🤖 AI analysis"}
+	}
+	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{
+		{Text: labels[0], CallbackData: "matrix"},
+		{Text: labels[1], CallbackData: "plan"},
+		{Text: labels[2], CallbackData: "ai"},
+	}}}
 }
 
 // SendText delivers an arbitrary message (e.g. the AI daily digest) to all
 // configured channels without cooldown deduplication.
 func (n *Notifier) SendText(text string) []DeliveryResult {
-	return n.deliver(text)
+	return n.deliver(text, nil)
+}
+
+// SendTextWithKeyboard delivers text with an optional Telegram inline keyboard.
+func (n *Notifier) SendTextWithKeyboard(text string, keyboard *InlineKeyboardMarkup) []DeliveryResult {
+	return n.deliver(text, keyboard)
 }
 
 // TestAlert sends a test message to every configured channel and reports the
@@ -139,10 +172,10 @@ func (n *Notifier) TestAlert() []DeliveryResult {
 	if n.cfg.Language == "fa" {
 		msg = "پیام آزمایشی clivpn — اتصال اعلان‌ها برقرار است."
 	}
-	return n.deliver(msg)
+	return n.deliver(msg, nil)
 }
 
-func (n *Notifier) deliver(text string) []DeliveryResult {
+func (n *Notifier) deliver(text string, keyboard *InlineKeyboardMarkup) []DeliveryResult {
 	var results []DeliveryResult
 	for _, ch := range []struct {
 		name string
@@ -152,7 +185,11 @@ func (n *Notifier) deliver(text string) []DeliveryResult {
 			continue
 		}
 		endpoint := strings.TrimRight(ch.cfg.APIBaseURL, "/") + "/bot" + ch.cfg.BotToken + "/sendMessage"
-		payload, _ := json.Marshal(map[string]string{"chat_id": ch.cfg.ChatID, "text": text})
+		body := map[string]any{"chat_id": ch.cfg.ChatID, "text": text}
+		if ch.name == "telegram" && keyboard != nil {
+			body["reply_markup"] = keyboard
+		}
+		payload, _ := json.Marshal(body)
 		resp, err := n.clients[ch.name].Post(endpoint, "application/json", bytes.NewReader(payload))
 		r := DeliveryResult{Channel: ch.name}
 		if err != nil {

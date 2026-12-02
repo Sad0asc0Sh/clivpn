@@ -119,6 +119,37 @@ func TestTelegramAndBaleDelivery(t *testing.T) {
 	}
 }
 
+func TestActionableTelegramAlertKeyboard(t *testing.T) {
+	for _, kind := range []string{analyzer.KindRouteDisrupted, analyzer.KindProbingWarning} {
+		t.Run(kind, func(t *testing.T) {
+			var body map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			defer srv.Close()
+			n := New(Config{Telegram: ChannelConfig{BotToken: "T", ChatID: "42", APIBaseURL: srv.URL}})
+			alert := disruptedAlert()
+			alert.Kind = kind
+			if results := n.Send(alert); len(results) != 1 || !results[0].OK {
+				t.Fatalf("delivery = %+v", results)
+			}
+			markup, ok := body["reply_markup"]
+			if !ok {
+				t.Fatal("actionable alert has no inline keyboard")
+			}
+			raw, _ := json.Marshal(markup)
+			for _, callback := range []string{"matrix", "plan", "ai"} {
+				if !strings.Contains(string(raw), `"callback_data":"`+callback+`"`) {
+					t.Fatalf("keyboard %s lacks callback %s", raw, callback)
+				}
+			}
+		})
+	}
+}
+
 func TestBaleDefaultBaseURL(t *testing.T) {
 	n := New(Config{Bale: ChannelConfig{BotToken: "x", ChatID: "y"}})
 	if n.cfg.Bale.APIBaseURL != "https://tapi.bale.ai" {
