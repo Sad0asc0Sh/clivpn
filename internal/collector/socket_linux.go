@@ -4,7 +4,6 @@ package collector
 
 import (
 	"fmt"
-	"unsafe"
 
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
@@ -62,11 +61,27 @@ func (s *afPacket) SetPorts(ports []uint16) error {
 	if err != nil {
 		return fmt.Errorf("bpf assemble: %w", err)
 	}
+	filters := toSockFilters(raw)
 	fprog := unix.SockFprog{
-		Len:    uint16(len(raw)),
-		Filter: (*unix.SockFilter)(unsafe.Pointer(&raw[0])),
+		Len:    uint16(len(filters)),
+		Filter: &filters[0],
 	}
-	return unix.SetsockoptSockFprog(s.fd, unix.SOL_SOCKET, unix.SO_ATTACH_BPF, &fprog)
+	// SO_ATTACH_FILTER attaches a classic BPF program (SockFprog).
+	// SO_ATTACH_BPF expects an eBPF fd and returns EINVAL for SockFprog.
+	if err := unix.SetsockoptSockFprog(s.fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &fprog); err != nil {
+		return fmt.Errorf("attach classic BPF filter: %w", err)
+	}
+	return nil
+}
+
+// toSockFilters converts assembled classic BPF instructions into the kernel's
+// sock_filter layout explicitly (no unsafe pointer casting).
+func toSockFilters(raw []bpf.RawInstruction) []unix.SockFilter {
+	filters := make([]unix.SockFilter, len(raw))
+	for i, r := range raw {
+		filters[i] = unix.SockFilter{Code: r.Op, Jt: r.Jt, Jf: r.Jf, K: r.K}
+	}
+	return filters
 }
 
 // buildFilter lives in bpf_filter.go (platform-independent, unit-tested on
