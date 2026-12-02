@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -97,6 +98,25 @@ type Config struct {
 	Update      UpdateConfig      `yaml:"update"`
 }
 
+// normalizeListenAddr turns a bare numeric port ("7777") into ":7777" so
+// users can enter just a port for listen addresses. Anything already
+// containing a colon (host:port, :port, [ipv6]:port) is left unchanged.
+func normalizeListenAddr(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return s
+	}
+	if strings.Contains(s, ":") {
+		return s
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return s
+		}
+	}
+	return ":" + s
+}
+
 // Path resolves the config file location: explicit flag > env > default.
 func Path(flagVal string) string {
 	if flagVal != "" {
@@ -169,6 +189,8 @@ func Load(path string) (*Config, error) {
 	if cfg.Remediation.MCPUpdateTool == "" {
 		cfg.Remediation.MCPUpdateTool = "update_inbound"
 	}
+	cfg.Panel.Listen = normalizeListenAddr(cfg.Panel.Listen)
+	cfg.SubProxy.ListenAddr = normalizeListenAddr(cfg.SubProxy.ListenAddr)
 	return cfg, nil
 }
 

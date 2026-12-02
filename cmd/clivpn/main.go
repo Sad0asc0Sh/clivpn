@@ -31,7 +31,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.1.0"
+var version = "v1.1.1"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -98,7 +98,7 @@ func main() {
 		cfg := mustConfig(cfgPath)
 		n := notify.New(cfg.Alerts)
 		if !n.Configured() {
-			exitOnErr(fmt.Errorf("no Telegram/Bale channel configured (menu option 11)"))
+			exitOnErr(fmt.Errorf("no Telegram/Bale channel configured (menu option 12)"))
 		}
 		for _, r := range n.TestAlert() {
 			if r.Err != nil {

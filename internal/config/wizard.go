@@ -41,7 +41,7 @@ func Wizard(in io.Reader, out io.Writer) (*Config, error) {
 		} else {
 			cfg.Panel.APIToken = ask("3x-ui API token (Bearer)", "")
 		}
-		cfg.Panel.Listen = ask("Telemetry listen address (TLS)", DefaultListen)
+		cfg.Panel.Listen = normalizeListenAddr(ask("Telemetry listen address (TLS)", DefaultListen))
 		cfg.Panel.LocalCollect = ask("Collect locally on this server too? (y/n)", "y") == "y"
 	} else {
 		cfg.Node.PanelURL = ask("clivpn panel URL (https://host:8443)", "")

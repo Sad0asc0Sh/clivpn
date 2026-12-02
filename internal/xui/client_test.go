@@ -268,3 +268,71 @@ func TestMCPSSEAccepted(t *testing.T) {
 		t.Fatalf("SSE response must count as enabled, got %s", st)
 	}
 }
+
+// TestStreamSettingsObjectForm covers live 3x-ui v3.12.0 /slim, which returns
+// streamSettings as a nested JSON object (not a stringified string).
+func TestStreamSettingsObjectForm(t *testing.T) {
+	obj := []map[string]any{
+		{"id": 1, "port": 443, "protocol": "vless", "tag": "direct-reality", "enable": true,
+			"streamSettings": map[string]any{"network": "tcp", "security": "reality"}},
+		{"id": 2, "port": 8443, "protocol": "vless", "tag": "direct-ws", "enable": true,
+			"streamSettings": map[string]any{"network": "ws", "security": "tls"}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": obj})
+	}))
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "tok", "", "")
+	inbs, err := c.ListInbounds()
+	if err != nil || len(inbs) != 2 {
+		t.Fatalf("object form: %v %v", inbs, err)
+	}
+	if inbs[0].Transport != "tcp" || inbs[0].Security != "reality" {
+		t.Errorf("inbound 1 object form wrong: %+v", inbs[0])
+	}
+	if inbs[1].Transport != "ws" || inbs[1].Security != "tls" {
+		t.Errorf("inbound 2 object form wrong: %+v", inbs[1])
+	}
+}
+
+// TestStreamSettingsStringForm covers the older /list stringified JSON form.
+func TestStreamSettingsStringForm(t *testing.T) {
+	obj := []map[string]any{
+		{"id": 1, "port": 443, "protocol": "vless", "tag": "d", "enable": true,
+			"streamSettings": `{"network":"grpc","security":"tls"}`},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": obj})
+	}))
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "tok", "", "")
+	inbs, err := c.ListInbounds()
+	if err != nil || len(inbs) != 1 {
+		t.Fatalf("string form: %v %v", inbs, err)
+	}
+	if inbs[0].Transport != "grpc" || inbs[0].Security != "tls" {
+		t.Errorf("string form wrong: %+v", inbs[0])
+	}
+}
+
+func TestParseStreamSettingsBothForms(t *testing.T) {
+	cases := []struct {
+		name           string
+		raw            string
+		network, security string
+	}{
+		{"object", `{"network":"ws","security":"tls"}`, "ws", "tls"},
+		{"string", `"{\"network\":\"tcp\",\"security\":\"reality\"}"`, "tcp", "reality"},
+		{"empty", ``, "", ""},
+		{"null", `null`, "", ""},
+		{"empty string", `""`, "", ""},
+		{"garbage", `12345`, "", ""},
+		{"partial object", `{"network":"xhttp"}`, "xhttp", ""},
+	}
+	for _, c := range cases {
+		n, s := parseStreamSettings(json.RawMessage(c.raw))
+		if n != c.network || s != c.security {
+			t.Errorf("%s: got (%q,%q) want (%q,%q)", c.name, n, s, c.network, c.security)
+		}
+	}
+}

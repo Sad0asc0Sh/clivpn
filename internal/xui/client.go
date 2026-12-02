@@ -126,13 +126,13 @@ func (c *Client) ListInbounds() ([]Inbound, error) {
 		return nil, fmt.Errorf("inbounds api: %s", env.Msg)
 	}
 	var raw []struct {
-		ID             int    `json:"id"`
-		Port           uint16 `json:"port"`
-		Protocol       string `json:"protocol"`
-		StreamSettings string `json:"streamSettings"`
-		Tag            string `json:"tag"`
-		Remark         string `json:"remark"`
-		Enable         bool   `json:"enable"`
+		ID             int             `json:"id"`
+		Port           uint16          `json:"port"`
+		Protocol       string          `json:"protocol"`
+		StreamSettings json.RawMessage `json:"streamSettings"`
+		Tag            string          `json:"tag"`
+		Remark         string          `json:"remark"`
+		Enable         bool            `json:"enable"`
 	}
 	if err := json.Unmarshal(env.Obj, &raw); err != nil {
 		return nil, fmt.Errorf("inbounds obj: %w", err)
@@ -144,24 +144,50 @@ func (c *Client) ListInbounds() ([]Inbound, error) {
 			Tag: r.Tag, Remark: r.Remark, Enable: r.Enable,
 			Transport: "tcp", Security: "none",
 		}
-		if r.StreamSettings != "" {
-			var ss struct {
-				Network  string `json:"network"`
-				Security string `json:"security"`
-			}
-			if json.Unmarshal([]byte(r.StreamSettings), &ss) == nil {
-				if ss.Network != "" {
-					i.Transport = strings.ToLower(ss.Network)
-				}
-				if ss.Security != "" {
-					i.Security = strings.ToLower(ss.Security)
-				}
-			}
+		network, security := parseStreamSettings(r.StreamSettings)
+		if network != "" {
+			i.Transport = strings.ToLower(network)
+		}
+		if security != "" {
+			i.Security = strings.ToLower(security)
 		}
 		i.Direct = isDirect(i)
 		out = append(out, i)
 	}
 	return out, nil
+}
+
+// parseStreamSettings handles both forms returned by 3x-ui:
+//   - v3.12.0 /slim: a JSON object {"network":"...","security":"..."}
+//   - older /list:   a stringified JSON string "{\"network\":...}"
+//
+// It returns empty strings when absent or unparseable.
+func parseStreamSettings(raw json.RawMessage) (network, security string) {
+	raw = json.RawMessage(strings.TrimSpace(string(raw)))
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", ""
+	}
+	var ss struct {
+		Network  string `json:"network"`
+		Security string `json:"security"`
+	}
+	switch raw[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			return "", ""
+		}
+		if json.Unmarshal([]byte(s), &ss) != nil {
+			return "", ""
+		}
+	case '{':
+		if json.Unmarshal(raw, &ss) != nil {
+			return "", ""
+		}
+	default:
+		return "", ""
+	}
+	return ss.Network, ss.Security
 }
 
 // isDirect tags an inbound as a Direct connection endpoint. Phase 1

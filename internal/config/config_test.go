@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,5 +57,50 @@ func TestLoadInvalidMode(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("invalid mode must fail")
+	}
+}
+
+func TestNormalizeListenAddr(t *testing.T) {
+	cases := map[string]string{
+		"7777":         ":7777",
+		"8443":         ":8443",
+		":9443":        ":9443",
+		"0.0.0.0:8443": "0.0.0.0:8443",
+		"[::]:8443":    "[::]:8443",
+		"":             "",
+		"  2087  ":     ":2087",
+		"localhost":    "localhost",
+	}
+	for in, want := range cases {
+		if got := normalizeListenAddr(in); got != want {
+			t.Errorf("normalizeListenAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestWizardBarePortNormalized(t *testing.T) {
+	in := strings.NewReader("panel\nhttp://127.0.0.1:2053\ntoken\nTOK\n7777\ny\n")
+	var out bytes.Buffer
+	cfg, err := Wizard(in, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Panel.Listen != ":7777" {
+		t.Fatalf("bare port not normalized: %q", cfg.Panel.Listen)
+	}
+}
+
+func TestLoadNormalizesBarePorts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	yaml := "mode: panel\npanel:\n  listen: \"7777\"\nsub_proxy:\n  listen_addr: \"8080\"\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Panel.Listen != ":7777" || cfg.SubProxy.ListenAddr != ":8080" {
+		t.Fatalf("Load did not normalize bare ports: listen=%q sub=%q", cfg.Panel.Listen, cfg.SubProxy.ListenAddr)
 	}
 }

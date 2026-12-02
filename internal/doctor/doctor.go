@@ -180,7 +180,7 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 		add("Alert Channels", Pass, fmt.Sprintf("telegram=%v bale=%v lang=%s",
 			cfg.Alerts.Telegram.BotToken != "", cfg.Alerts.Bale.BotToken != "", cfg.Alerts.Language))
 	} else {
-		add("Alert Channels", Warn, "no Telegram/Bale channel configured (menu option 11)")
+		add("Alert Channels", Warn, "no Telegram/Bale channel configured (menu option 12)")
 	}
 
 	// 9. Remote node heartbeat summary.
