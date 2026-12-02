@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"xui-insight/internal/geoip"
+	"clivpn/internal/geoip"
 )
 
 var testGeo = geoip.Info{ASN: 197207, ISP: "MCI", Country: "IR", Province: "Tehran"}

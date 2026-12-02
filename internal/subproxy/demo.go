@@ -3,10 +3,10 @@ package subproxy
 import (
 	"time"
 
-	"xui-insight/internal/storage"
+	"clivpn/internal/storage"
 )
 
-// Demo fixtures for `xui-insight subtest --demo` and tests.
+// Demo fixtures for `clivpn subtest --demo` and tests.
 
 func DemoSample() string {
 	return "STATUS=Traffic: 12.4GB / 100GB\n" +

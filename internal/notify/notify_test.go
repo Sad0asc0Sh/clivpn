@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"xui-insight/internal/analyzer"
+	"clivpn/internal/analyzer"
 )
 
 func disruptedAlert() analyzer.Alert {

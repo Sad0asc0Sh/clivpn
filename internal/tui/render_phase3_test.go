@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"xui-insight/internal/doctor"
-	"xui-insight/internal/remediate"
+	"clivpn/internal/doctor"
+	"clivpn/internal/remediate"
 )
 
 func TestRenderDoctor(t *testing.T) {

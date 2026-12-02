@@ -186,7 +186,7 @@ func (a *Advisor) Analyze(ctx context.Context, in Input) (string, error) {
 	return strings.TrimSpace(out.Choices[0].Message.Content), nil
 }
 
-// DemoAnalysis is a canned fixture for `xui-insight ai-analyze --demo`.
+// DemoAnalysis is a canned fixture for `clivpn ai-analyze --demo`.
 func DemoAnalysis() string {
 	return `تحلیل مسیرها (نمونه):
 • برای AS197207 (Tehran) بهترین عملکرد: vless+ws روی master/2 (موفقیت 88%، RTT 60ms).

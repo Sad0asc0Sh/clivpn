@@ -3,7 +3,7 @@ package tui
 import (
 	"time"
 
-	"xui-insight/internal/storage"
+	"clivpn/internal/storage"
 )
 
 // Demo fixtures shared by unit tests and the --demo CLI flag.

@@ -4,8 +4,8 @@ import (
 	"sync"
 	"time"
 
-	"xui-insight/internal/geoip"
-	"xui-insight/internal/stats"
+	"clivpn/internal/geoip"
+	"clivpn/internal/stats"
 )
 
 // Tunables (Phase 1 heuristics).

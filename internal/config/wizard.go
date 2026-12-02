@@ -25,7 +25,7 @@ func Wizard(in io.Reader, out io.Writer) (*Config, error) {
 		return line
 	}
 
-	fmt.Fprintln(out, "=== xui-insight first-run setup ===")
+	fmt.Fprintln(out, "=== clivpn first-run setup ===")
 	mode := ask("Mode (panel/node)", "panel")
 	for mode != "panel" && mode != "node" {
 		mode = ask("Mode must be panel or node", "panel")
@@ -44,7 +44,7 @@ func Wizard(in io.Reader, out io.Writer) (*Config, error) {
 		cfg.Panel.Listen = ask("Telemetry listen address (TLS)", DefaultListen)
 		cfg.Panel.LocalCollect = ask("Collect locally on this server too? (y/n)", "y") == "y"
 	} else {
-		cfg.Node.PanelURL = ask("xui-insight panel URL (https://host:8443)", "")
+		cfg.Node.PanelURL = ask("clivpn panel URL (https://host:8443)", "")
 		cfg.Node.NodeID = ask("Node ID (assigned by panel)", "")
 		cfg.Node.Token = ask("Node token (from panel join command)", "")
 		cfg.Node.PinSHA256 = ask("Panel TLS cert SHA-256 pin (optional)", "")

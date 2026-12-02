@@ -10,7 +10,7 @@ import (
 	"net"
 	"time"
 
-	"xui-insight/internal/geoip"
+	"clivpn/internal/geoip"
 )
 
 type L4Proto uint8

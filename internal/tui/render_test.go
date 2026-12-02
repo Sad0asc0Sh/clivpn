@@ -8,7 +8,7 @@ import (
 
 func TestMatrixRendering(t *testing.T) {
 	out := Matrix(DemoCells())
-	t.Logf("sample `xui-insight matrix` output:\n%s", out)
+	t.Logf("sample `clivpn matrix` output:\n%s", out)
 	for _, want := range []string{
 		"MCI (Tehran)", "Irancell (Tehran)",
 		"master/1 (vless+tcp)", "master/2 (vless+ws)", "node-2/3 (trojan+tcp)",
@@ -32,7 +32,7 @@ func TestMatrixEmpty(t *testing.T) {
 func TestSpeedRankingPicksBestDirectPerISP(t *testing.T) {
 	rows := BuildSpeedRows(DemoCells(), DemoInbounds())
 	out := SpeedRanking(rows)
-	t.Logf("sample `xui-insight speed` output:\n%s", out)
+	t.Logf("sample `clivpn speed` output:\n%s", out)
 	if len(rows) != 2 {
 		t.Fatalf("want 2 ISP rows, got %d", len(rows))
 	}
@@ -52,7 +52,7 @@ func TestSpeedRankingPicksBestDirectPerISP(t *testing.T) {
 
 func TestProbesWatchlist(t *testing.T) {
 	out := Probes(DemoProbes(), DemoInbounds())
-	t.Logf("sample `xui-insight probes` output:\n%s", out)
+	t.Logf("sample `clivpn probes` output:\n%s", out)
 	for _, want := range []string{
 		"master/1 (vless+tcp)", "60", "WARN: rotate Port/SNI/REALITY target",
 		"master/2 (vless+ws)", "20", "watch",
@@ -66,7 +66,7 @@ func TestProbesWatchlist(t *testing.T) {
 func TestNodesOverview(t *testing.T) {
 	now := time.Now()
 	out := Nodes(DemoNodes(), now.Unix())
-	t.Logf("sample `xui-insight nodes` output:\n%s", out)
+	t.Logf("sample `clivpn nodes` output:\n%s", out)
 	if !strings.Contains(out, "online") || !strings.Contains(out, "node-2") || !strings.Contains(out, "14.2") {
 		t.Fatal("nodes overview incomplete")
 	}

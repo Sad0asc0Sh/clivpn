@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"time"
 
-	"xui-insight/internal/storage"
+	"clivpn/internal/storage"
 )
 
 // AlertsTable renders recent alerts (alerts_log) as an ANSI table.
@@ -72,7 +72,7 @@ func RankingsTable(rs []storage.Ranking, now time.Time) string {
 	return Bold + "Live ISP Direct Rankings (6h TTL)" + Reset + "\n" + t.String()
 }
 
-// DemoAlerts is the fixture for `xui-insight alerts --demo`.
+// DemoAlerts is the fixture for `clivpn alerts --demo`.
 func DemoAlerts() []storage.AlertRecord {
 	now := time.Now()
 	return []storage.AlertRecord{

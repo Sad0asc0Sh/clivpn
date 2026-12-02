@@ -212,7 +212,7 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 	params := map[string]any{
 		"protocolVersion": "2025-03-26",
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "xui-insight", "version": "1.0.0"},
+		"clientInfo":      map[string]any{"name": "clivpn", "version": "1.0.0"},
 	}
 	raw, err := c.call(ctx, "initialize", params, false)
 	if err != nil {

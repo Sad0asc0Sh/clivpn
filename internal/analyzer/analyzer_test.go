@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"xui-insight/internal/storage"
+	"clivpn/internal/storage"
 )
 
 var t0 = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)

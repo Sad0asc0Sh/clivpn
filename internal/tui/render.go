@@ -4,11 +4,32 @@ package tui
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
-	"xui-insight/internal/storage"
+	"clivpn/internal/storage"
 )
+
+// ansiRe matches CSI color escape sequences so display width ignores them.
+var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+// displayWidth returns the terminal column width of s, ignoring ANSI escape
+// codes and counting Unicode runes (not bytes) so Persian/CJK text and colored
+// cells align cleanly inside box borders.
+func displayWidth(s string) int {
+	return utf8.RuneCountInString(ansiRe.ReplaceAllString(s, ""))
+}
+
+// padRight pads s with spaces to reach column width w (ANSI-aware).
+func padRight(s string, w int) string {
+	gap := w - displayWidth(s)
+	if gap <= 0 {
+		return s
+	}
+	return s + strings.Repeat(" ", gap)
+}
 
 // ANSI colors.
 const (
@@ -47,12 +68,12 @@ type table struct {
 func (t table) String() string {
 	widths := make([]int, len(t.headers))
 	for i, h := range t.headers {
-		widths[i] = len(h)
+		widths[i] = displayWidth(h)
 	}
 	for _, r := range t.rows {
 		for i, c := range r {
-			if i < len(widths) && len(c) > widths[i] {
-				widths[i] = len(c)
+			if i < len(widths) && displayWidth(c) > widths[i] {
+				widths[i] = displayWidth(c)
 			}
 		}
 	}
@@ -64,7 +85,10 @@ func (t table) String() string {
 	line := func(cells []string, colors []string, header bool) {
 		b.WriteString("|")
 		for i, c := range cells {
-			pad := widths[i] - len(c)
+			pad := widths[i] - displayWidth(c)
+			if pad < 0 {
+				pad = 0
+			}
 			col := ""
 			if colors != nil && i < len(colors) {
 				col = colors[i]
@@ -102,7 +126,7 @@ func inboundLabel(nodeID string, id int, protocol, transport string) string {
 // Node/Inbound (Protocol+Transport), cells = Success% | p50 RTT | EarlyDrop%.
 func Matrix(cells []storage.Cell) string {
 	if len(cells) == 0 {
-		return "No telemetry yet. Wait for the first 60s flush or run: xui-insight sync\n"
+		return "No telemetry yet. Wait for the first 60s flush or run: clivpn sync\n"
 	}
 	colSet := map[string]bool{}
 	rowSet := map[string]bool{}

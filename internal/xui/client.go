@@ -218,7 +218,7 @@ func (c *Client) ListNodes() ([]Node, error) {
 //   - unauthorized: HTTP 401/403 (token lacks admin scope)
 //   - error:        anything else
 func (c *Client) MCPStatus() string {
-	payload := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"xui-insight","version":"0.2.0"}}}`
+	payload := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"clivpn","version":"0.2.0"}}}`
 	req, err := http.NewRequest("POST", c.baseURL+"/panel/api/mcp", strings.NewReader(payload))
 	if err != nil {
 		return "error"

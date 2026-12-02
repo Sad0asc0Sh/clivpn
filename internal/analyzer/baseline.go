@@ -3,7 +3,7 @@ package analyzer
 import (
 	"time"
 
-	"xui-insight/internal/storage"
+	"clivpn/internal/storage"
 )
 
 // StorageBaseline builds a time-aware BaselineFunc backed by route_metrics_5m:

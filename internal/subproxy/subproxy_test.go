@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"xui-insight/internal/geoip"
-	"xui-insight/internal/storage"
+	"clivpn/internal/geoip"
+	"clivpn/internal/storage"
 )
 
 func portMatcher(scores map[uint16]float64) MatchFunc {

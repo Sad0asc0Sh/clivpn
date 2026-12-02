@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"xui-insight/internal/storage"
+	"clivpn/internal/storage"
 )
 
 // Alert kinds.

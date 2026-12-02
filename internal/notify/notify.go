@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"xui-insight/internal/analyzer"
+	"clivpn/internal/analyzer"
 )
 
 // ChannelConfig is one bot channel (Telegram or Bale).
@@ -135,9 +135,9 @@ func (n *Notifier) SendText(text string) []DeliveryResult {
 // TestAlert sends a test message to every configured channel and reports the
 // exact HTTP status of each.
 func (n *Notifier) TestAlert() []DeliveryResult {
-	msg := "xui-insight test alert"
+	msg := "clivpn test alert"
 	if n.cfg.Language == "fa" {
-		msg = "پیام آزمایشی xui-insight — اتصال اعلان‌ها برقرار است."
+		msg = "پیام آزمایشی clivpn — اتصال اعلان‌ها برقرار است."
 	}
 	return n.deliver(msg)
 }

@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"xui-insight/internal/analyzer"
-	"xui-insight/internal/storage"
+	"clivpn/internal/analyzer"
+	"clivpn/internal/storage"
 )
 
 // TestCooldownSurvivesRestart verifies that a second Notifier sharing the same

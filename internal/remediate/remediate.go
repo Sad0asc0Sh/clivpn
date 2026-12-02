@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"xui-insight/internal/config"
-	"xui-insight/internal/mcp"
-	"xui-insight/internal/storage"
+	"clivpn/internal/config"
+	"clivpn/internal/mcp"
+	"clivpn/internal/storage"
 )
 
 // Actions.

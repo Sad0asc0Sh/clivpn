@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"xui-insight/internal/geoip"
+	"clivpn/internal/geoip"
 )
 
 // Stats describes collector liveness for node heartbeats.

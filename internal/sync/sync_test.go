@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"xui-insight/internal/storage"
+	"clivpn/internal/storage"
 )
 
 func testStore(t *testing.T) *storage.Store {

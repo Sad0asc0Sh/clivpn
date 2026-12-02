@@ -4,7 +4,7 @@ import "net"
 
 // MaskIP returns a copy of ip truncated to /24 (IPv4) or /48 (IPv6).
 // It MUST be applied before any IP-derived data leaves the parser; raw
-// addresses are never persisted or logged anywhere in xui-insight.
+// addresses are never persisted or logged anywhere in clivpn.
 func MaskIP(ip net.IP) net.IP {
 	if v4 := ip.To4(); v4 != nil {
 		out := make(net.IP, 4)

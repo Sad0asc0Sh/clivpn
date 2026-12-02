@@ -10,14 +10,14 @@ import (
 	"strings"
 	"time"
 
-	"xui-insight/internal/ai"
-	"xui-insight/internal/config"
-	"xui-insight/internal/daemon"
-	"xui-insight/internal/doctor"
-	"xui-insight/internal/mcp"
-	"xui-insight/internal/remediate"
-	"xui-insight/internal/storage"
-	"xui-insight/internal/tui"
+	"clivpn/internal/ai"
+	"clivpn/internal/config"
+	"clivpn/internal/daemon"
+	"clivpn/internal/doctor"
+	"clivpn/internal/mcp"
+	"clivpn/internal/remediate"
+	"clivpn/internal/storage"
+	"clivpn/internal/tui"
 )
 
 func aiAnalyze(out io.Writer, cfgPath string, demo bool) error {
@@ -185,7 +185,7 @@ func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
 		if err := e.Execute(ctx, logID, after, operator); err != nil {
 			return fmt.Errorf("apply failed (logged id=%d): %w", logID, err)
 		}
-		fmt.Fprintf(out, "Applied. remediation_log id=%d status=applied. Rollback: xui-insight remediate rollback %d\n", logID, logID)
+		fmt.Fprintf(out, "Applied. remediation_log id=%d status=applied. Rollback: clivpn remediate rollback %d\n", logID, logID)
 		return nil
 
 	case "rollback":

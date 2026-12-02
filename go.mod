@@ -1,4 +1,4 @@
-module xui-insight
+module clivpn
 
 go 1.26.0
 

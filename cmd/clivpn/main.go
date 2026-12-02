@@ -1,4 +1,4 @@
-﻿// xui-insight: standalone Linux-only passive telemetry companion for 3x-ui.
+// clivpn: standalone Linux-only passive telemetry companion for 3x-ui.
 package main
 
 import (
@@ -21,17 +21,17 @@ import (
 	"syscall"
 	"time"
 
-	"xui-insight/internal/config"
-	"xui-insight/internal/daemon"
-	"xui-insight/internal/geoip"
-	"xui-insight/internal/notify"
-	"xui-insight/internal/storage"
-	"xui-insight/internal/subproxy"
-	xuisync "xui-insight/internal/sync"
-	"xui-insight/internal/tui"
+	"clivpn/internal/config"
+	"clivpn/internal/daemon"
+	"clivpn/internal/geoip"
+	"clivpn/internal/notify"
+	"clivpn/internal/storage"
+	"clivpn/internal/subproxy"
+	xuisync "clivpn/internal/sync"
+	"clivpn/internal/tui"
 )
 
-var version = "v1.0.0"
+var version = "v1.1.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -55,6 +55,12 @@ func main() {
 	asn := fs.Uint("asn", 0, "ASN for subtest")
 	province := fs.String("province", "", "province for subtest")
 	sampleFile := fs.String("sample-uri-file", "", "sample subscription file for subtest")
+	check := fs.Bool("check", false, "update: only check for a newer release")
+	verTag := fs.String("version", "", "update: pin a specific release tag (vX.Y.Z)")
+	repo := fs.String("repo", "", "update: GitHub owner/repo override")
+	proxy := fs.String("proxy", "", "update: HTTP/SOCKS5 proxy URL")
+	yes := fs.Bool("yes", false, "skip confirmation prompts")
+	purge := fs.Bool("purge", false, "uninstall: also remove config & database")
 	_ = fs.Parse(os.Args[2:])
 
 	cfgPath := config.Path(*cfgFlag)
@@ -76,6 +82,16 @@ func main() {
 		exitOnErr(runDoctor(os.Stdout, cfgPath, *demo))
 	case "remediate":
 		exitOnErr(runRemediate(os.Stdout, os.Args[2:], cfgPath))
+	case "update":
+		exitOnErr(runUpdate(os.Stdout, cfgPath, *check, *verTag, *repo, *proxy, *yes))
+	case "uninstall":
+		exitOnErr(runUninstall(os.Stdout, *purge, *yes))
+	case "menu":
+		if *demo {
+			fmt.Print(tui.MenuScreen(tui.DemoStatus()))
+		} else {
+			runMenu()
+		}
 	case "subtest":
 		exitOnErr(subTest(os.Stdout, cfgPath, *demo, uint(*asn), *province, *sampleFile))
 	case "test-alert":
@@ -137,7 +153,7 @@ func main() {
 		exitOnErr(config.Save(cfgPath, cfg))
 		fmt.Println("node config written to", cfgPath)
 	case "version":
-		fmt.Println("xui-insight " + version)
+		fmt.Println("clivpn " + version)
 	case "help", "--help", "-h":
 		usage()
 	default:
@@ -148,28 +164,31 @@ func main() {
 }
 
 func usage() {
-	fmt.Print(`xui-insight â€” passive network telemetry for 3x-ui (Linux)
+	fmt.Print(`clivpn — passive network telemetry for 3x-ui (Linux)
 
 Usage:
-  xui-insight                 interactive x-ui-style menu
-  xui-insight matrix          Live Health Matrix
-  xui-insight probes          Active Probing watchlist
-  xui-insight speed           Direct Speed/RTT ranking
-  xui-insight nodes           Connected nodes status
-  xui-insight alerts [--limit N]   Recent alerts history
-  xui-insight ai-analyze           AI Direct-route & anti-DPI analysis (opt-in)
-  xui-insight remediate plan       Dry-run anti-DPI remediation plans
-  xui-insight remediate apply <#> [--yes]   Apply a plan via 3x-ui MCP (confirm)
-  xui-insight remediate rollback <id>       Restore a before-snapshot via MCP
-  xui-insight remediate history [--limit N] Remediation log
-  xui-insight doctor               Pre-flight diagnostics (pass/warn/fail)
-  xui-insight subtest --asn ASN [--province P] [--sample-uri-file F]
-  xui-insight test-alert      Send a test notification (Telegram/Bale)
-  xui-insight sync            Pair/Sync with 3x-ui now
-  xui-insight status          Service/config status
-  xui-insight daemon [--mode=panel|node]
-  xui-insight geoip-update [--license-key K | --asn-url U --city-url U]
-  xui-insight join --panel-url U --node-id ID --token T [--pin SHA256]
+  clivpn                 interactive terminal dashboard
+  clivpn menu [--demo]   dashboard (or render demo fixture)
+  clivpn matrix          Live Health Matrix
+  clivpn probes          Active Probing watchlist
+  clivpn speed           Direct Speed/RTT ranking
+  clivpn nodes           Connected nodes status
+  clivpn alerts [--limit N]   Recent alerts history
+  clivpn ai-analyze           AI Direct-route & anti-DPI analysis (opt-in)
+  clivpn remediate plan       Dry-run anti-DPI remediation plans
+  clivpn remediate apply <#> [--yes]   Apply a plan via 3x-ui MCP (confirm)
+  clivpn remediate rollback <id>       Restore a before-snapshot via MCP
+  clivpn remediate history [--limit N] Remediation log
+  clivpn doctor               Pre-flight diagnostics (pass/warn/fail)
+  clivpn update [--check] [--version vX.Y.Z] [--repo owner/repo] [--proxy URL] [--yes]
+  clivpn uninstall [--purge] [--yes]   Clean removal (never touches 3x-ui/Xray)
+  clivpn subtest --asn ASN [--province P] [--sample-uri-file F]
+  clivpn test-alert      Send a test notification (Telegram/Bale)
+  clivpn sync            Pair/Sync with 3x-ui now
+  clivpn status          Service/config status
+  clivpn daemon [--mode=panel|node]
+  clivpn geoip-update [--license-key K | --asn-url U --city-url U]
+  clivpn join --panel-url U --node-id ID --token T [--pin SHA256]
 
 Flags: --config PATH  --demo  --since 1h
 `)
@@ -185,7 +204,7 @@ func exitOnErr(err error) {
 func mustConfig(path string) *config.Config {
 	cfg, err := config.Load(path)
 	if err != nil {
-		exitOnErr(fmt.Errorf("config %s: %w (run xui-insight interactively for first-run setup)", path, err))
+		exitOnErr(fmt.Errorf("config %s: %w (run clivpn interactively for first-run setup)", path, err))
 	}
 	return cfg
 }
@@ -354,7 +373,7 @@ func runMenu() {
 		Service: func(action string) string {
 			switch action {
 			case "start", "stop", "restart", "status":
-				out, err := exec.Command("systemctl", action, "xui-insight").CombinedOutput()
+				out, err := exec.Command("systemctl", action, "clivpn").CombinedOutput()
 				if err != nil {
 					return string(out) + "\n" + err.Error()
 				}
@@ -363,27 +382,29 @@ func runMenu() {
 				}
 				return string(out)
 			case "logs":
-				out, _ := exec.Command("journalctl", "-u", "xui-insight", "-n", "50", "--no-pager").CombinedOutput()
+				out, _ := exec.Command("journalctl", "-u", "clivpn", "-n", "50", "--no-pager").CombinedOutput()
 				return string(out)
 			default:
 				return "unknown action"
 			}
 		},
-		Uninstall: func(confirm string) string {
+		Uninstall: func(purge bool, confirm string) string {
 			if confirm != "yes" {
 				return "uninstall cancelled"
 			}
-			_ = exec.Command("systemctl", "disable", "--now", "xui-insight").Run()
-			for _, p := range []string{
-				"/usr/local/bin/xui-insight",
-				"/etc/systemd/system/xui-insight.service",
-				"/etc/xui-insight",
-				"/var/lib/xui-insight",
-			} {
-				_ = os.RemoveAll(p)
+			var b strings.Builder
+			if err := runUninstall(&b, purge, true); err != nil {
+				return "error: " + err.Error()
 			}
-			_ = exec.Command("systemctl", "daemon-reload").Run()
-			return "xui-insight uninstalled"
+			return b.String()
+		},
+		Status: func() tui.StatusInfo { return gatherStatus(cfg) },
+		Update: func() string {
+			var b strings.Builder
+			if err := runUpdate(&b, cfgPath, false, "", "", "", false); err != nil {
+				return "error: " + err.Error()
+			}
+			return b.String()
 		},
 		Alerts: func() string {
 			var b strings.Builder
@@ -420,7 +441,7 @@ func runMenu() {
 			if err := config.Save(cfgPath, cfg); err != nil {
 				return "save failed: " + err.Error()
 			}
-			return "alerts config saved. Run 'xui-insight test-alert' to verify."
+			return "alerts config saved. Run 'clivpn test-alert' to verify."
 		},
 		Rankings: func() string {
 			store, err := storage.Open(cfg.Storage.DBPath)
@@ -486,7 +507,7 @@ func joinCommands(cfg *config.Config) string {
 		count++
 	}
 	if count == 0 {
-		return "no remote nodes known yet â€” run 'xui-insight sync' first"
+		return "no remote nodes known yet â€” run 'clivpn sync' first"
 	}
 	_ = daemon.SaveTokens(store, tokens)
 	return b.String()
@@ -538,8 +559,8 @@ func geoipUpdate(cfg *config.Config, licenseKey, asnURL, cityURL string) error {
 		}
 	default:
 		fmt.Println("GeoLite2 MMDB files not configured. Options:")
-		fmt.Println("  xui-insight geoip-update --license-key YOUR_MAXMIND_KEY")
-		fmt.Println("  xui-insight geoip-update --asn-url URL --city-url URL")
+		fmt.Println("  clivpn geoip-update --license-key YOUR_MAXMIND_KEY")
+		fmt.Println("  clivpn geoip-update --asn-url URL --city-url URL")
 		fmt.Println("Until then the collector runs in fallback mode (ISP=unknown).")
 		return nil
 	}

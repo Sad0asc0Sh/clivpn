@@ -1,4 +1,4 @@
-// Package config loads /etc/xui-insight/config.yaml and provides the
+// Package config loads /etc/clivpn/config.yaml and provides the
 // interactive first-run pairing wizard for panel and node modes.
 package config
 
@@ -9,15 +9,15 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"xui-insight/internal/notify"
-	"xui-insight/internal/subproxy"
+	"clivpn/internal/notify"
+	"clivpn/internal/subproxy"
 )
 
 // Default paths (overridable via config or XUI_INSIGHT_CONFIG env).
 const (
-	DefaultConfigPath = "/etc/xui-insight/config.yaml"
-	DefaultDBPath     = "/var/lib/xui-insight/insight.db"
-	DefaultGeoIPDir   = "/var/lib/xui-insight/geoip"
+	DefaultConfigPath = "/etc/clivpn/config.yaml"
+	DefaultDBPath     = "/var/lib/clivpn/clivpn.db"
+	DefaultGeoIPDir   = "/var/lib/clivpn/geoip"
 	DefaultListen     = ":8443"
 )
 
@@ -76,6 +76,13 @@ type RemediationConfig struct {
 	MCPUpdateTool  string   `yaml:"mcp_update_tool"`
 }
 
+// UpdateConfig controls the GitHub-release self-updater.
+type UpdateConfig struct {
+	Repo      string `yaml:"repo"` // owner/repo, default sad0asc0sh/clivpn
+	ProxyURL  string `yaml:"proxy_url,omitempty"`
+	AutoCheck bool   `yaml:"auto_check"`
+}
+
 type Config struct {
 	Mode        string            `yaml:"mode"` // "panel" | "node"
 	Panel       PanelConfig       `yaml:"panel"`
@@ -87,6 +94,7 @@ type Config struct {
 	Analyzer    AnalyzerConfig    `yaml:"analyzer"`
 	AI          AIConfig          `yaml:"ai"`
 	Remediation RemediationConfig `yaml:"remediation"`
+	Update      UpdateConfig      `yaml:"update"`
 }
 
 // Path resolves the config file location: explicit flag > env > default.
@@ -124,6 +132,7 @@ func Default() *Config {
 			MCPGetTool:     "get_inbound",
 			MCPUpdateTool:  "update_inbound",
 		},
+		Update: UpdateConfig{Repo: "sad0asc0sh/clivpn", AutoCheck: true},
 	}
 }
 

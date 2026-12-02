@@ -228,7 +228,7 @@ func TestMCPInitializeRequestAndStatuses(t *testing.T) {
 	if rpc["method"] != "initialize" || rpc["jsonrpc"] != "2.0" {
 		t.Fatalf("bad initialize body: %s", gotBody)
 	}
-	if !strings.Contains(gotBody, `"protocolVersion":"2025-03-26"`) || !strings.Contains(gotBody, `"name":"xui-insight"`) {
+	if !strings.Contains(gotBody, `"protocolVersion":"2025-03-26"`) || !strings.Contains(gotBody, `"name":"clivpn"`) {
 		t.Fatalf("missing initialize params: %s", gotBody)
 	}
 	if !c.MCPHealth() {

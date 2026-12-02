@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"xui-insight/internal/geoip"
-	"xui-insight/internal/storage"
+	"clivpn/internal/geoip"
+	"clivpn/internal/storage"
 )
 
 // Config mirrors the sub_proxy section of config.yaml.

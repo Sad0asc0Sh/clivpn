@@ -9,7 +9,7 @@ import (
 
 // SelfTest builds the filter for the given ports and executes it against a
 // synthetic matching IPv4 TCP frame using bpf.NewVM. It is used by
-// `xui-insight doctor` to validate the BPF program on any OS.
+// `clivpn doctor` to validate the BPF program on any OS.
 func SelfTest(ports []uint16) error {
 	prog, err := buildFilter(ports)
 	if err != nil {

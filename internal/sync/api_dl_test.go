@@ -11,7 +11,7 @@ import (
 
 func TestArchBinaryDownloadAuthAndFallback(t *testing.T) {
 	binDir := t.TempDir()
-	amd64Path := filepath.Join(binDir, "xui-insight-amd64")
+	amd64Path := filepath.Join(binDir, "clivpn-amd64")
 	if err := os.WriteFile(amd64Path, []byte("AMD64-BINARY"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -35,14 +35,14 @@ func TestArchBinaryDownloadAuthAndFallback(t *testing.T) {
 	}
 
 	// Unauthorized without token.
-	resp := get("/dl/xui-insight-amd64", "")
+	resp := get("/dl/clivpn-amd64", "")
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("no token: status = %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 
 	// Bearer token serves the per-arch binary.
-	resp = get("/dl/xui-insight-amd64", "tok-1")
+	resp = get("/dl/clivpn-amd64", "tok-1")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("bearer: status = %d", resp.StatusCode)
 	}
@@ -54,14 +54,14 @@ func TestArchBinaryDownloadAuthAndFallback(t *testing.T) {
 	}
 
 	// Query token also works (installer convenience).
-	resp = get("/dl/xui-insight-amd64?token=tok-1", "")
+	resp = get("/dl/clivpn-amd64?token=tok-1", "")
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("query token: status = %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 
 	// Wrong token rejected.
-	resp = get("/dl/xui-insight-arm64", "bad")
+	resp = get("/dl/clivpn-arm64", "bad")
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("bad token: status = %d", resp.StatusCode)
 	}
@@ -69,7 +69,7 @@ func TestArchBinaryDownloadAuthAndFallback(t *testing.T) {
 
 	// arm64 absent and (on amd64 hosts) no matching fallback -> 404.
 	if runtime.GOARCH == "amd64" {
-		resp = get("/dl/xui-insight-arm64", "tok-1")
+		resp = get("/dl/clivpn-arm64", "tok-1")
 		if resp.StatusCode != http.StatusNotFound {
 			t.Errorf("missing arm64: status = %d", resp.StatusCode)
 		}
@@ -92,7 +92,7 @@ func TestArchBinaryFallbackToRunningBinary(t *testing.T) {
 	}
 	srv := httptest.NewServer(api.Handler())
 	defer srv.Close()
-	req, _ := http.NewRequest("GET", srv.URL+"/dl/xui-insight-amd64", nil)
+	req, _ := http.NewRequest("GET", srv.URL+"/dl/clivpn-amd64", nil)
 	req.Header.Set("Authorization", "Bearer tok")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

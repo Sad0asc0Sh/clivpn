@@ -12,7 +12,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"xui-insight/internal/stats"
+	"clivpn/internal/stats"
 )
 
 // Bucket is the storage-side 1-minute bucket received from a collector
@@ -508,7 +508,7 @@ func (s *Store) AllRankings(now time.Time) ([]Ranking, error) {
 	return out, rows.Err()
 }
 
-// AlertRecord is one persisted alert (inspectable via `xui-insight alerts`).
+// AlertRecord is one persisted alert (inspectable via `clivpn alerts`).
 type AlertRecord struct {
 	ID           int64     `json:"id"`
 	Time         time.Time `json:"time"`

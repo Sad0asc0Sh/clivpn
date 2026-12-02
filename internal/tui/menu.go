@@ -9,92 +9,94 @@ import (
 
 // MenuHandlers wires menu entries to actions.
 type MenuHandlers struct {
+	Status       func() StatusInfo
 	Matrix       func() string
-	Probes       func() string
 	Speed        func() string
-	Nodes        func() string
-	Sync         func() string
-	JoinCmd      func() string
-	Service      func(action string) string // start|stop|restart|status|logs
-	Uninstall    func(confirm string) string
+	Probes       func() string
 	Alerts       func() string
+	Sync         func() string
+	Nodes        func() string
+	JoinCmd      func() string
 	SubProxy     func() string
-	ConfigAlerts func() string
 	Rankings     func() string
 	AI           func() string
-	Remediate    func(action string) string // plan|apply|rollback|history
+	Remediate    func(action string) string // plan|apply <#>|rollback <id>|history
+	ConfigAlerts func() string
 	Doctor       func() string
+	Service      func(action string) string // start|stop|restart|status|logs
+	Update       func() string
+	Uninstall    func(purge bool, confirm string) string
 }
 
-// RunMenu runs the x-ui-style numbered interactive menu.
+// RunMenu runs the flagship categorized interactive dashboard. After each
+// report it pauses so output never scrolls away instantly over SSH.
 func RunMenu(in io.Reader, out io.Writer, h MenuHandlers) {
 	r := bufio.NewReader(in)
+	pause := func() {
+		fmt.Fprint(out, "\n"+Bold+"Press Enter to return to menu..."+Reset)
+		_, _ = r.ReadString('\n')
+	}
+	show := func(s string) {
+		fmt.Fprintln(out, s)
+		pause()
+	}
 	for {
-		fmt.Fprint(out, Bold+`
- xui-insight — passive telemetry for 3x-ui
-===========================================
- 1. Live Health Matrix
- 2. Active Probing Alerts
- 3. Direct Speed/RTT Ranking
- 4. Connected Nodes Status
- 5. Pair/Sync with 3x-ui
- 6. Generate Node Install Command
- 7. Service Start/Stop/Restart/Logs
- 8. Uninstall
- 9. Alerts History
-10. Smart Sub Proxy Status & Dry-Run Test
-11. Configure Telegram/Bale Alerts
-12. Live ISP Direct Rankings
-13. AI Route & Anti-DPI Analysis
-14. Anti-DPI Remediation (Plan / Apply / Rollback)
-15. System Doctor (Pre-Flight Check)
- 0. Exit
-===========================================
-`+Reset+"Choose an option: ")
+		if h.Status != nil {
+			fmt.Fprint(out, MenuScreen(h.Status()))
+		} else {
+			fmt.Fprint(out, Bold+menuBody+Reset)
+		}
+		fmt.Fprint(out, "Choose an option: ")
 		line, err := r.ReadString('\n')
 		if err != nil {
 			return
 		}
 		switch strings.TrimSpace(line) {
 		case "1":
-			fmt.Fprintln(out, h.Matrix())
+			show(h.Matrix())
 		case "2":
-			fmt.Fprintln(out, h.Probes())
+			show(h.Speed())
 		case "3":
-			fmt.Fprintln(out, h.Speed())
+			show(h.Probes())
 		case "4":
-			fmt.Fprintln(out, h.Nodes())
+			show(h.Alerts())
 		case "5":
-			fmt.Fprintln(out, h.Sync())
+			show(h.Sync())
 		case "6":
-			fmt.Fprintln(out, h.JoinCmd())
+			show(h.Nodes())
 		case "7":
+			show(h.JoinCmd())
+		case "8":
+			show(h.SubProxy())
+		case "9":
+			show(h.Rankings())
+		case "10":
+			show(h.AI())
+		case "11":
+			fmt.Fprint(out, "Remediate action (plan / apply <#> / rollback <id> / history): ")
+			a, _ := r.ReadString('\n')
+			show(h.Remediate(strings.TrimSpace(a)))
+		case "12":
+			show(h.ConfigAlerts())
+		case "13":
+			show(h.Doctor())
+		case "14":
 			fmt.Fprint(out, "Action (start/stop/restart/status/logs): ")
 			a, _ := r.ReadString('\n')
-			fmt.Fprintln(out, h.Service(strings.TrimSpace(a)))
-		case "8":
+			show(h.Service(strings.TrimSpace(a)))
+		case "15":
+			show(h.Update())
+		case "16":
+			fmt.Fprint(out, "Also delete config & database (/etc/clivpn, /var/lib/clivpn)? [y/N]: ")
+			p, _ := r.ReadString('\n')
+			purge := strings.ToLower(strings.TrimSpace(p)) == "y"
 			fmt.Fprint(out, "Type 'yes' to confirm uninstall: ")
 			c, _ := r.ReadString('\n')
-			fmt.Fprintln(out, h.Uninstall(strings.TrimSpace(c)))
+			fmt.Fprintln(out, h.Uninstall(purge, strings.TrimSpace(c)))
 			if strings.TrimSpace(c) == "yes" {
 				return
 			}
-		case "9":
-			fmt.Fprintln(out, h.Alerts())
-		case "10":
-			fmt.Fprintln(out, h.SubProxy())
-		case "11":
-			fmt.Fprintln(out, h.ConfigAlerts())
-		case "12":
-			fmt.Fprintln(out, h.Rankings())
-		case "13":
-			fmt.Fprintln(out, h.AI())
-		case "14":
-			fmt.Fprint(out, "Remediate action (plan / apply <#> / rollback <id> / history): ")
-			a, _ := r.ReadString('\n')
-			fmt.Fprintln(out, h.Remediate(strings.TrimSpace(a)))
-		case "15":
-			fmt.Fprintln(out, h.Doctor())
+			pause()
 		case "0":
 			return
 		default:

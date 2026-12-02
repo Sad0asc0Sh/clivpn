@@ -1,4 +1,4 @@
-// Package doctor runs instant pre-flight diagnostics for xui-insight.
+// Package doctor runs instant pre-flight diagnostics for clivpn.
 package doctor
 
 import (
@@ -11,13 +11,13 @@ import (
 	"strings"
 	"time"
 
-	"xui-insight/internal/collector"
-	"xui-insight/internal/config"
-	"xui-insight/internal/geoip"
-	"xui-insight/internal/mcp"
-	"xui-insight/internal/notify"
-	"xui-insight/internal/storage"
-	"xui-insight/internal/xui"
+	"clivpn/internal/collector"
+	"clivpn/internal/config"
+	"clivpn/internal/geoip"
+	"clivpn/internal/mcp"
+	"clivpn/internal/notify"
+	"clivpn/internal/storage"
+	"clivpn/internal/xui"
 )
 
 // Status is a check outcome.
@@ -224,7 +224,7 @@ func capCheck() (Status, string) {
 	return Warn, "CapEff not found"
 }
 
-// DemoChecks is the fixture for `xui-insight doctor --demo`.
+// DemoChecks is the fixture for `clivpn doctor --demo`.
 func DemoChecks() []Check {
 	return []Check{
 		{"OS & Kernel", Pass, "Linux 6.8.0-31-generic"},

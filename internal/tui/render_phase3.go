@@ -5,15 +5,15 @@ import (
 	"strings"
 	"time"
 
-	"xui-insight/internal/doctor"
-	"xui-insight/internal/remediate"
-	"xui-insight/internal/storage"
+	"clivpn/internal/doctor"
+	"clivpn/internal/remediate"
+	"clivpn/internal/storage"
 )
 
 // RenderDoctor renders pre-flight checks as clean ANSI pass/warn/fail lines.
 func RenderDoctor(checks []doctor.Check) string {
 	var b strings.Builder
-	b.WriteString(Bold + "xui-insight doctor — pre-flight check" + Reset + "\n")
+	b.WriteString(Bold + "clivpn doctor — pre-flight check" + Reset + "\n")
 	pass, warn, fail := 0, 0, 0
 	for _, c := range checks {
 		var col, tag string
@@ -51,7 +51,7 @@ func RemediationPlans(plans []remediate.Plan) string {
 		t.colors = append(t.colors, []string{"", "", Yellow, "", ""})
 	}
 	return Bold + "Anti-DPI Remediation Plan (dry-run — nothing applied)" + Reset + "\n" + t.String() +
-		"Apply with: xui-insight remediate apply <#>   (add --yes to skip confirmation)\n"
+		"Apply with: clivpn remediate apply <#>   (add --yes to skip confirmation)\n"
 }
 
 func changeSummary(after map[string]any) string {
@@ -87,5 +87,5 @@ func RemediationHistory(entries []storage.RemediationEntry, now time.Time) strin
 		t.colors = append(t.colors, []string{"", "", "", "", col, ""})
 	}
 	return Bold + "Remediation History (remediation_log)" + Reset + "\n" + t.String() +
-		"Rollback with: xui-insight remediate rollback <id>\n"
+		"Rollback with: clivpn remediate rollback <id>\n"
 }

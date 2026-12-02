@@ -8,7 +8,7 @@ import (
 
 func TestAlertsTable(t *testing.T) {
 	out := AlertsTable(DemoAlerts(), time.Now())
-	t.Logf("sample `xui-insight alerts` output:\n%s", out)
+	t.Logf("sample `clivpn alerts` output:\n%s", out)
 	for _, want := range []string{"ROUTE_DISRUPTED", "NETWORK_OUTAGE", "PROBING_WARNING", "RECOVERED", "AS44244 (Tehran)", "1 alternatives", Red, Green} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("alerts table missing %q", want)

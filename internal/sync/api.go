@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"xui-insight/internal/storage"
+	"clivpn/internal/storage"
 )
 
 // Assignment is one inbound port assigned to a node.
@@ -50,8 +50,8 @@ type PanelAPI struct {
 	Store      *storage.Store
 	Tokens     map[string]string // node token -> node ID
 	Assign     func(nodeID string) []Assignment
-	BinaryPath string            // path of the running binary for /dl/xui-insight
-	BinDir     string            // dir holding per-arch binaries (default /var/lib/xui-insight/bin)
+	BinaryPath string            // path of the running binary for /dl/clivpn
+	BinDir     string            // dir holding per-arch binaries (default /var/lib/clivpn/bin)
 }
 
 func (p *PanelAPI) auth(r *http.Request) (string, bool) {
@@ -127,7 +127,7 @@ func (p *PanelAPI) Handler() http.Handler {
 		w.Header().Set("Content-Type", "text/x-shellscript")
 		fmt.Fprint(w, nodeInstallScript)
 	})
-	mux.HandleFunc("/dl/xui-insight", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/dl/clivpn", func(w http.ResponseWriter, r *http.Request) {
 		if p.BinaryPath == "" {
 			http.Error(w, "binary unavailable", http.StatusNotFound)
 			return
@@ -141,18 +141,18 @@ func (p *PanelAPI) Handler() http.Handler {
 		w.Write(b)
 	})
 	// Per-architecture authenticated downloads for remote nodes.
-	mux.HandleFunc("/dl/xui-insight-amd64", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/dl/clivpn-amd64", func(w http.ResponseWriter, r *http.Request) {
 		p.serveArchBinary(w, r, "amd64")
 	})
-	mux.HandleFunc("/dl/xui-insight-arm64", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/dl/clivpn-arm64", func(w http.ResponseWriter, r *http.Request) {
 		p.serveArchBinary(w, r, "arm64")
 	})
 	return mux
 }
 
-// serveArchBinary serves /var/lib/xui-insight/bin/xui-insight-<arch> when
+// serveArchBinary serves /var/lib/clivpn/bin/clivpn-<arch> when
 // present, falling back to the running binary (BinaryPath) or
-// /usr/local/bin/xui-insight for the matching architecture. Requires a valid
+// /usr/local/bin/clivpn for the matching architecture. Requires a valid
 // node token (Bearer header or ?token= query).
 func (p *PanelAPI) serveArchBinary(w http.ResponseWriter, r *http.Request, arch string) {
 	if _, ok := p.auth(r); !ok {
@@ -161,14 +161,14 @@ func (p *PanelAPI) serveArchBinary(w http.ResponseWriter, r *http.Request, arch 
 	}
 	binDir := p.BinDir
 	if binDir == "" {
-		binDir = "/var/lib/xui-insight/bin"
+		binDir = "/var/lib/clivpn/bin"
 	}
-	candidates := []string{filepath.Join(binDir, "xui-insight-"+arch)}
+	candidates := []string{filepath.Join(binDir, "clivpn-"+arch)}
 	if runtime.GOARCH == arch {
 		if p.BinaryPath != "" {
 			candidates = append(candidates, p.BinaryPath)
 		}
-		candidates = append(candidates, "/usr/local/bin/xui-insight")
+		candidates = append(candidates, "/usr/local/bin/clivpn")
 	}
 	for _, path := range candidates {
 		b, err := os.ReadFile(path)
@@ -176,7 +176,7 @@ func (p *PanelAPI) serveArchBinary(w http.ResponseWriter, r *http.Request, arch 
 			continue
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", "attachment; filename=xui-insight-"+arch)
+		w.Header().Set("Content-Disposition", "attachment; filename=clivpn-"+arch)
 		w.Write(b)
 		return
 	}
@@ -228,20 +228,20 @@ while [[ $# -gt 0 ]]; do case "$1" in
   *) echo "unknown arg $1"; exit 1;;
 esac; done
 [[ $EUID -eq 0 ]] || { echo "run as root"; exit 1; }
-install -d /etc/xui-insight /var/lib/xui-insight/geoip
+install -d /etc/clivpn /var/lib/clivpn/geoip
 case "$(uname -m)" in
   x86_64|amd64) ARCH=amd64;;
   aarch64|arm64) ARCH=arm64;;
   *) echo "unsupported architecture: $(uname -m)"; exit 1;;
 esac
 if [[ -n "$PANEL_URL" ]]; then
-  curl -fsSLk -H "Authorization: Bearer $TOKEN" "$PANEL_URL/dl/xui-insight-$ARCH" -o /usr/local/bin/xui-insight
+  curl -fsSLk -H "Authorization: Bearer $TOKEN" "$PANEL_URL/dl/clivpn-$ARCH" -o /usr/local/bin/clivpn
 else
   echo "provide --panel-url or install the binary manually"; exit 1
 fi
-chmod 0755 /usr/local/bin/xui-insight
+chmod 0755 /usr/local/bin/clivpn
 if [[ "$MODE" == node ]]; then
-  cat > /etc/xui-insight/config.yaml <<EOF
+  cat > /etc/clivpn/config.yaml <<EOF
 mode: node
 node:
   panel_url: "$PANEL_URL"
@@ -250,16 +250,16 @@ node:
   pin_sha256: "$PIN"
   push_interval_secs: 60
 EOF
-  chmod 0600 /etc/xui-insight/config.yaml
+  chmod 0600 /etc/clivpn/config.yaml
 fi
-cat > /etc/systemd/system/xui-insight.service <<'EOF'
+cat > /etc/systemd/system/clivpn.service <<'EOF'
 [Unit]
-Description=xui-insight passive telemetry
+Description=clivpn passive telemetry
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/xui-insight daemon
+ExecStart=/usr/local/bin/clivpn daemon
 Restart=on-failure
 RestartSec=5
 User=root
@@ -267,12 +267,12 @@ CapabilityBoundingSet=CAP_NET_RAW
 AmbientCapabilities=CAP_NET_RAW
 NoNewPrivileges=true
 ProtectSystem=full
-ReadWritePaths=/var/lib/xui-insight /etc/xui-insight
+ReadWritePaths=/var/lib/clivpn /etc/clivpn
 
 [Install]
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable --now xui-insight.service
-echo "xui-insight installed. Next: xui-insight status"
+systemctl enable --now clivpn.service
+echo "clivpn installed. Next: clivpn status"
 `

@@ -3,10 +3,10 @@ package remediate
 import (
 	"time"
 
-	"xui-insight/internal/storage"
+	"clivpn/internal/storage"
 )
 
-// DemoPlans is the fixture for `xui-insight remediate plan --demo`.
+// DemoPlans is the fixture for `clivpn remediate plan --demo`.
 func DemoPlans() []Plan {
 	return []Plan{
 		{Index: 1, NodeID: "master", InboundID: 1, Action: ActionRotatePort,
@@ -21,7 +21,7 @@ func DemoPlans() []Plan {
 	}
 }
 
-// DemoHistory is the fixture for `xui-insight remediate history --demo`.
+// DemoHistory is the fixture for `clivpn remediate history --demo`.
 func DemoHistory() []storage.RemediationEntry {
 	now := time.Now()
 	return []storage.RemediationEntry{

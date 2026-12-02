@@ -14,16 +14,17 @@ import (
 	"sync"
 	"time"
 
-	"xui-insight/internal/analyzer"
-	"xui-insight/internal/ai"
-	"xui-insight/internal/collector"
-	"xui-insight/internal/config"
-	"xui-insight/internal/geoip"
-	"xui-insight/internal/notify"
-	"xui-insight/internal/storage"
-	"xui-insight/internal/subproxy"
-	xuisync "xui-insight/internal/sync"
-	"xui-insight/internal/xui"
+	"clivpn/internal/analyzer"
+	"clivpn/internal/ai"
+	"clivpn/internal/collector"
+	"clivpn/internal/config"
+	"clivpn/internal/geoip"
+	"clivpn/internal/notify"
+	"clivpn/internal/storage"
+	"clivpn/internal/subproxy"
+	"clivpn/internal/updater"
+	xuisync "clivpn/internal/sync"
+	"clivpn/internal/xui"
 )
 
 // SyncOnce pulls inbounds and nodes from 3x-ui into the local store.
@@ -223,6 +224,11 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
 	defer analyzeTick.Stop()
 	digestTick := time.NewTicker(24 * time.Hour)
 	defer digestTick.Stop()
+	updateTick := time.NewTicker(24 * time.Hour)
+	defer updateTick.Stop()
+	if cfg.Update.AutoCheck {
+		go refreshUpdateCache(cfg)
+	}
 	_ = store.Prune(cfg.Storage.RetentionDays)
 
 	for {
@@ -234,6 +240,10 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string) error {
 		case <-digestTick.C:
 			if cfg.AI.Enabled && cfg.AI.DailyDigest {
 				RunAIDigest(ctx, cfg, store, notifier)
+			}
+		case <-updateTick.C:
+			if cfg.Update.AutoCheck {
+				refreshUpdateCache(cfg)
 			}
 		case <-syncTick.C:
 			if msg, err := SyncOnce(cfg, store); err != nil {
@@ -404,6 +414,21 @@ func RunAIDigest(ctx context.Context, cfg *config.Config, store *storage.Store, 
 			fmt.Fprintf(os.Stderr, "ai digest delivery %s: status=%d err=%v\n", r.Channel, r.StatusCode, r.Err)
 		}
 	}
+}
+
+// refreshUpdateCache queries the latest GitHub release (best effort) and
+// caches it for the menu's update badge. It never installs anything.
+func refreshUpdateCache(cfg *config.Config) {
+	u := updater.New(updater.Config{Repo: cfg.Update.Repo, ProxyURL: cfg.Update.ProxyURL, AutoCheck: cfg.Update.AutoCheck}, updater.Options{})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rel, err := u.LatestRelease(ctx)
+	if err != nil {
+		return
+	}
+	_ = updater.SaveCache(updater.DefaultCachePath, updater.Cache{
+		TagName: rel.TagName, HTMLURL: rel.HTMLURL, CheckedAt: time.Now(),
+	})
 }
 
 // StatusLine builds a short status summary for the CLI.
