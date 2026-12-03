@@ -48,6 +48,12 @@ type GeoIPConfig struct {
 	CityPath string `yaml:"city_path"`
 }
 
+// CollectorConfig controls passive traffic filtering.
+type CollectorConfig struct {
+	TargetCountries     []string `yaml:"target_countries"`
+	IncludeAllCountries bool     `yaml:"include_all_countries,omitempty"`
+}
+
 type StorageConfig struct {
 	DBPath        string `yaml:"db_path"`
 	RetentionDays int    `yaml:"retention_days"`
@@ -98,6 +104,7 @@ type Config struct {
 	Panel       PanelConfig       `yaml:"panel"`
 	Node        NodeConfig        `yaml:"node"`
 	GeoIP       GeoIPConfig       `yaml:"geoip"`
+	Collector   CollectorConfig   `yaml:"collector"`
 	Storage     StorageConfig     `yaml:"storage"`
 	SubProxy    subproxy.Config   `yaml:"sub_proxy"`
 	Alerts      notify.Config     `yaml:"alerts"`
@@ -149,6 +156,10 @@ func Default() *Config {
 		GeoIP: GeoIPConfig{
 			ASNPath:  filepath.Join(DefaultGeoIPDir, "GeoLite2-ASN.mmdb"),
 			CityPath: filepath.Join(DefaultGeoIPDir, "GeoLite2-City.mmdb"),
+		},
+		Collector: CollectorConfig{
+			TargetCountries:     []string{"IR"},
+			IncludeAllCountries: false,
 		},
 		Storage:     StorageConfig{DBPath: DefaultDBPath, RetentionDays: 30},
 		Analyzer:    AnalyzerConfig{MinSamples: 10, HistoryDays: 30},
@@ -228,6 +239,15 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.Panel.Listen = normalizeListenAddr(cfg.Panel.Listen)
 	cfg.SubProxy.ListenAddr = normalizeListenAddr(cfg.SubProxy.ListenAddr)
+	if len(cfg.Collector.TargetCountries) > 0 {
+		clean := make([]string, 0, len(cfg.Collector.TargetCountries))
+		for _, tc := range cfg.Collector.TargetCountries {
+			if c := strings.ToUpper(strings.TrimSpace(tc)); c != "" {
+				clean = append(clean, c)
+			}
+		}
+		cfg.Collector.TargetCountries = clean
+	}
 	return cfg, nil
 }
 

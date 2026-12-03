@@ -181,3 +181,42 @@ func TestUnconfiguredNotifier(t *testing.T) {
 		t.Fatalf("no channels configured: %+v", res)
 	}
 }
+
+func TestDPIThrottlingFormattingAndKeyboard(t *testing.T) {
+	alert := analyzer.Alert{
+		Time: time.Now(), Kind: analyzer.KindDPIThrottling,
+		NodeID: "master", InboundID: 1, Protocol: "vless", Transport: "tcp", Security: "reality",
+		ASN: 58224, ISP: "TCI (مخابرات)", Province: "unknown",
+		Success: 100, P50: 48, RetransPct: 11.5, ThrottlePct: 50, GoodputKBps: 24,
+		Alternatives: []analyzer.Alternative{
+			{NodeID: "master", InboundID: 44, Protocol: "vless", Transport: "xhttp", Security: "reality", Score: 95.2, RetransPct: 0.4, GoodputKBps: 480, P50: 42},
+		},
+	}
+	faMsg := New(Config{Language: "fa"}).Format(alert)
+	if strings.Contains(faMsg, "unknown") {
+		t.Fatalf("FA message must not contain unknown province: %s", faMsg)
+	}
+	for _, want := range []string{"DPI_THROTTLING", "master/1 (vless+tcp+reality)", "TCI (مخابرات)", "100%", "Retrans: 11.5%", "Throttle: 50%", "24 KB/s", "master/44 (vless+xhttp+reality)"} {
+		if !strings.Contains(faMsg, want) {
+			t.Fatalf("FA DPI_THROTTLING missing %q:\n%s", want, faMsg)
+		}
+	}
+
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	n := New(Config{Language: "en", Telegram: ChannelConfig{BotToken: "T", ChatID: "42", APIBaseURL: srv.URL}})
+	if res := n.Send(alert); len(res) != 1 || !res[0].OK {
+		t.Fatalf("send failed: %+v", res)
+	}
+	enText, _ := body["text"].(string)
+	if !strings.Contains(enText, "DPI throttling detected") || !strings.Contains(enText, "Healthy non-throttled Direct alternatives") {
+		t.Fatalf("EN DPI_THROTTLING text wrong:\n%s", enText)
+	}
+	if _, ok := body["reply_markup"]; !ok {
+		t.Fatal("DPI_THROTTLING alert must attach actionable inline keyboard")
+	}
+}

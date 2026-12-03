@@ -18,10 +18,11 @@ func win(node string, ib int, asn uint, prov string, attempts, ok, early int, p5
 
 func testInbounds() []InboundInfo {
 	return []InboundInfo{
-		{NodeID: "master", InboundID: 1, Direct: true, Tag: "direct-reality"},
-		{NodeID: "master", InboundID: 2, Direct: true, Tag: "direct-ws"},
-		{NodeID: "node-2", InboundID: 3, Direct: true, Tag: "direct-trojan"},
-		{NodeID: "node-2", InboundID: 4, Direct: false, Tag: "relay-tunnel"},
+		{NodeID: "master", InboundID: 1, Direct: true, Tag: "direct-reality", Protocol: "vless", Transport: "tcp", Security: "reality"},
+		{NodeID: "master", InboundID: 2, Direct: true, Tag: "direct-ws", Protocol: "vless", Transport: "ws", Security: "tls"},
+		{NodeID: "master", InboundID: 44, Direct: true, Tag: "direct-xhttp", Protocol: "vless", Transport: "xhttp", Security: "reality"},
+		{NodeID: "node-2", InboundID: 3, Direct: true, Tag: "direct-trojan", Protocol: "trojan", Transport: "tcp", Security: "tls"},
+		{NodeID: "node-2", InboundID: 4, Direct: false, Tag: "relay-tunnel", Protocol: "vless", Transport: "tcp", Security: "tls"},
 	}
 }
 
@@ -206,17 +207,79 @@ func TestRankingsPublicationAndTTL(t *testing.T) {
 	}
 }
 
-func TestQualityScoreProbePenalty(t *testing.T) {
-	clean := QualityScore(90, 2, 40, 0)
-	probed := QualityScore(90, 2, 40, 40)
+func TestQualityScoreProbeAndPhase6Penalties(t *testing.T) {
+	clean := QualityScore(90, 2, 0, 0, 40, 40, 0)
+	probed := QualityScore(90, 2, 0, 0, 40, 40, 40)
 	if clean-probed != 25 {
 		t.Fatalf("probe score >= 40 must penalize 25 points: %v vs %v", clean, probed)
 	}
-	if QualityScore(0, 100, 5000, 80) != 0 {
+	if QualityScore(0, 100, 20, 50, 5000, 6000, 80) != 0 {
 		t.Fatal("score must clamp at 0")
 	}
-	if QualityScore(100, 0, 0, 0) != 100 {
+	if QualityScore(100, 0, 0, 0, 0, 0, 0) != 100 {
 		t.Fatal("perfect route must score 100")
+	}
+	// Check exact penalties: 100 - 3*5 - 1.5*20 - 2*1 - 0.08*50 - 0.05*(150-50) = 100 - 15 - 30 - 2 - 4 - 5 = 44.
+	got := QualityScore(100, 1, 5, 20, 50, 150, 0)
+	if got < 43.99 || got > 44.01 {
+		t.Fatalf("QualityScore = %v, want 44.0", got)
+	}
+}
+
+func TestDPIThrottlingTwoWindowAlertAndRecovery(t *testing.T) {
+	a := New(DefaultConfig(), zeroBaseline)
+	mk := func(ws time.Time, retrans, throttled int) []storage.RouteWindow {
+		return []storage.RouteWindow{
+			{
+				NodeID: "master", InboundID: 1, ASN: 44244, ISP: "Irancell (ایرانسل)", Province: "Tehran",
+				Security: "reality", WindowStart: ws, Attempts: 20, OK: 20, EarlyDrops: 0, P50: 48, P95: 180,
+				DataPkts: 100, RetransPkts: retrans, ActiveFlows: 10, ThrottledFlows: throttled, GoodputKBps: 24,
+			},
+			{
+				NodeID: "master", InboundID: 2, ASN: 44244, ISP: "Irancell (ایرانسل)", Province: "Tehran",
+				Security: "tls", WindowStart: ws, Attempts: 20, OK: 20, EarlyDrops: 0, P50: 60, P95: 100,
+				DataPkts: 50, RetransPkts: 1, ActiveFlows: 5, ThrottledFlows: throttled, GoodputKBps: 35,
+			},
+			{
+				NodeID: "master", InboundID: 44, ASN: 44244, ISP: "Irancell (ایرانسل)", Province: "Tehran",
+				Security: "reality", WindowStart: ws, Attempts: 20, OK: 20, EarlyDrops: 0, P50: 42, P95: 70,
+				DataPkts: 200, RetransPkts: 1, ActiveFlows: 10, ThrottledFlows: 0, GoodputKBps: 480,
+			},
+		}
+	}
+
+	// Window 1: 100% handshake success, 12% retransmission + 40% throttle -> must wait for 2nd consecutive window.
+	alerts, _ := a.Evaluate(mk(t0, 12, 4), testInbounds(), nil, t0)
+	if countKind(alerts, KindDPIThrottling) != 0 {
+		t.Fatalf("1 throttled window must not alert: %+v", alerts)
+	}
+
+	// Window 2: 2nd consecutive throttled window -> DPI_THROTTLING fires even though handshake is 100%!
+	alerts, _ = a.Evaluate(mk(t0.Add(5*time.Minute), 12, 4), testInbounds(), nil, t0.Add(5*time.Minute))
+	if countKind(alerts, KindRouteDisrupted) != 0 {
+		t.Fatalf("100%% handshake success must not emit ROUTE_DISRUPTED: %+v", alerts)
+	}
+	if countKind(alerts, KindDPIThrottling) != 2 {
+		t.Fatalf("want 2 DPI_THROTTLING alerts (master/1 and master/2), got %+v", alerts)
+	}
+	var m1Alert Alert
+	for _, al := range alerts {
+		if al.Kind == KindDPIThrottling && al.InboundID == 1 {
+			m1Alert = al
+		}
+	}
+	if m1Alert.Success != 100 || m1Alert.RetransPct != 12 || m1Alert.ThrottlePct != 40 || m1Alert.Security != "reality" {
+		t.Fatalf("DPI_THROTTLING alert fields wrong: %+v", m1Alert)
+	}
+	if len(m1Alert.Alternatives) != 1 || m1Alert.Alternatives[0].InboundID != 44 || m1Alert.Alternatives[0].Security != "reality" {
+		t.Fatalf("alternatives must include only healthy non-throttled master/44: %+v", m1Alert.Alternatives)
+	}
+
+	// Windows 3 & 4 clean -> RECOVERED.
+	a.Evaluate(mk(t0.Add(10*time.Minute), 1, 0), testInbounds(), nil, t0.Add(10*time.Minute))
+	alerts, _ = a.Evaluate(mk(t0.Add(15*time.Minute), 1, 0), testInbounds(), nil, t0.Add(15*time.Minute))
+	if countKind(alerts, KindRecovered) != 2 {
+		t.Fatalf("want 2 RECOVERED alerts after throttling clears: %+v", alerts)
 	}
 }
 

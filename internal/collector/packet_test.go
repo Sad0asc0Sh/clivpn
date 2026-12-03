@@ -27,9 +27,14 @@ func ipv4Header(src, dst string, proto byte, payloadLen int) []byte {
 }
 
 func tcpSeg(sport, dport uint16, flags uint8, payload []byte) []byte {
+	return tcpSegSeq(sport, dport, 0, flags, payload)
+}
+
+func tcpSegSeq(sport, dport uint16, seq uint32, flags uint8, payload []byte) []byte {
 	h := make([]byte, 20)
 	binary.BigEndian.PutUint16(h[0:2], sport)
 	binary.BigEndian.PutUint16(h[2:4], dport)
+	binary.BigEndian.PutUint32(h[4:8], seq)
 	h[12] = 5 << 4
 	h[13] = flags
 	binary.BigEndian.PutUint16(h[14:16], 65535)
@@ -45,7 +50,11 @@ func udpDatagram(sport, dport uint16, payload []byte) []byte {
 }
 
 func buildTCPFrame(src, dst string, sport, dport uint16, flags uint8, payload []byte) []byte {
-	seg := tcpSeg(sport, dport, flags, payload)
+	return buildTCPFrameSeq(src, dst, sport, dport, 0, flags, payload)
+}
+
+func buildTCPFrameSeq(src, dst string, sport, dport uint16, seq uint32, flags uint8, payload []byte) []byte {
+	seg := tcpSegSeq(sport, dport, seq, flags, payload)
 	f := ethHeader(0x0800)
 	f = append(f, ipv4Header(src, dst, 6, len(seg))...)
 	return append(f, seg...)
@@ -174,5 +183,27 @@ func TestParseQUICAndWireGuard(t *testing.T) {
 	p2, ok := Parse(buildUDPFrame("203.0.113.77", "198.51.100.10", 50000, 51820, wg), time.Now())
 	if !ok || p2.WGType != 1 {
 		t.Fatalf("WireGuard initiation not detected: %+v", p2)
+	}
+}
+
+func TestParseTCPSeqAndPayloadLenStripsEthPadding(t *testing.T) {
+	// Pure TCP ACK (IP totalLen=40) padded with 6 trailing Ethernet zero bytes to 60 bytes.
+	frame := buildTCPFrameSeq("198.51.100.10", "203.0.113.77", 443, 50000, 0xABCDEF01, ACK, nil)
+	frame = append(frame, make([]byte, 6)...) // Ethernet minimum frame padding
+	p, ok := Parse(frame, time.Now())
+	if !ok {
+		t.Fatal("parse padded ACK failed")
+	}
+	if p.Seq != 0xABCDEF01 {
+		t.Fatalf("Seq = 0x%x, want 0xabcdef01", p.Seq)
+	}
+	if p.PayloadLen != 0 {
+		t.Fatalf("padded ACK PayloadLen = %d, want 0", p.PayloadLen)
+	}
+
+	payload := make([]byte, 1200)
+	p2, ok := Parse(buildTCPFrameSeq("198.51.100.10", "203.0.113.77", 443, 50000, 42, ACK|PSH, payload), time.Now())
+	if !ok || p2.Seq != 42 || p2.PayloadLen != 1200 {
+		t.Fatalf("data segment parse wrong: %+v", p2)
 	}
 }

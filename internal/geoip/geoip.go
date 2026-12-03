@@ -108,6 +108,11 @@ func (r *Resolver) Resolve(prefix string) Info {
 			delete(r.entries, oldest.Value.(*cacheEntry).key)
 		}
 	}
+	if r.asnDB != nil || r.cityDB != nil {
+		if info.ASN != 0 || info.ISP != "unknown" || info.Country != "??" {
+			return NormalizeInfo(info)
+		}
+	}
 	return info
 }
 
@@ -143,6 +148,11 @@ func (r *Resolver) lookup(masked net.IP) Info {
 					info.Province = n
 				}
 			}
+		}
+	}
+	if r.asnDB != nil || r.cityDB != nil {
+		if info.ASN != 0 || info.ISP != "unknown" || info.Country != "??" {
+			return NormalizeInfo(info)
 		}
 	}
 	return info

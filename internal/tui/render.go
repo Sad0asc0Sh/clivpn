@@ -9,6 +9,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"clivpn/internal/analyzer"
+	"clivpn/internal/geoip"
 	"clivpn/internal/storage"
 )
 
@@ -50,6 +52,23 @@ func successColor(pct float64) string {
 	default:
 		return Red
 	}
+}
+
+func statusBadge(success, earlyDrop, retrans, throttle, score float64) (string, string) {
+	if success < 60 || earlyDrop >= 25 || score < 50 {
+		return "🔴 مختل", Red
+	}
+	if retrans >= 8 || throttle >= 30 || score < 75 {
+		return "🟡 تروتل", Yellow
+	}
+	return "🟢 عالی", Green
+}
+
+func formatGoodput(activeFlows int, kbps float64) string {
+	if activeFlows == 0 && kbps <= 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.0f KB/s", kbps)
 }
 
 func pct(n, d int) float64 {
@@ -118,46 +137,85 @@ func (t table) String() string {
 	return b.String()
 }
 
-func inboundLabel(nodeID string, id int, protocol, transport string) string {
-	return fmt.Sprintf("%s/%d (%s+%s)", nodeID, id, protocol, transport)
+func inboundLabel(nodeID string, id int, protocol, transport, security string) string {
+	parts := make([]string, 0, 3)
+	for _, p := range []string{protocol, transport, security} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	stack := strings.Join(parts, "+")
+	if stack == "" {
+		stack = "?"
+	}
+	return fmt.Sprintf("%s/%d (%s)", nodeID, id, stack)
 }
 
-// Matrix renders the Health Matrix: rows = ISP (Province), columns =
-// Node/Inbound (Protocol+Transport), cells = Success% | p50 RTT | EarlyDrop%.
+func cleanISPLabel(asn uint, isp, province string) string {
+	return geoip.FormatISPLabel(geoip.NormalizeISP(asn, isp, ""), province)
+}
+
+// Matrix renders the Health Matrix with clean Iranian ISP labels, security tags,
+// Retrans%, Throttle%, Goodput KB/s, composite Score, and traffic-light badges.
 func Matrix(cells []storage.Cell) string {
 	if len(cells) == 0 {
 		return "No telemetry yet. Wait for the first 60s flush or run: clivpn sync\n"
 	}
-	colSet := map[string]bool{}
-	rowSet := map[string]bool{}
-	for _, c := range cells {
-		colSet[inboundLabel(c.NodeID, c.InboundID, c.Protocol, c.Transport)] = true
-		rowSet[fmt.Sprintf("%s (%s)", c.ISP, c.Province)] = true
+	type matrixRow struct {
+		ispLabel                                 string
+		route                                    string
+		badge, color                             string
+		success, p50, retrans, throttle, score   float64
+		goodput                                  string
 	}
-	cols := sortedKeys(colSet)
-	rows := sortedKeys(rowSet)
-	byKey := map[string]storage.Cell{}
+	rows := make([]matrixRow, 0, len(cells))
 	for _, c := range cells {
-		byKey[fmt.Sprintf("%s (%s)|%s", c.ISP, c.Province, inboundLabel(c.NodeID, c.InboundID, c.Protocol, c.Transport))] = c
-	}
-	t := table{headers: append([]string{"ISP (Province)"}, cols...)}
-	for _, r := range rows {
-		row := []string{r}
-		colors := []string{""}
-		for _, col := range cols {
-			c, ok := byKey[r+"|"+col]
-			if !ok || c.Attempts == 0 {
-				row = append(row, "-")
-				colors = append(colors, "")
-				continue
-			}
-			s := pct(c.OK, c.Attempts)
-			e := pct(c.EarlyDrops, c.Attempts)
-			row = append(row, fmt.Sprintf("%.0f%%|%.0fms|%.0f%%", s, c.P50, e))
-			colors = append(colors, successColor(s))
+		if c.Attempts == 0 && c.DataPkts == 0 && c.ActiveFlows == 0 {
+			continue
 		}
-		t.rows = append(t.rows, row)
-		t.colors = append(t.colors, colors)
+		s := pct(c.OK, c.Attempts)
+		e := pct(c.EarlyDrops, c.Attempts)
+		r := pct(c.RetransPkts, c.DataPkts)
+		th := pct(c.ThrottledFlows, c.ActiveFlows)
+		sc := analyzer.ScoreRoute(analyzer.QualityInput{
+			SuccessPct: s, EarlyDropPct: e, RetransPct: r, ThrottlePct: th,
+			P50RTT: c.P50, P95RTT: c.P95,
+		})
+		badge, col := statusBadge(s, e, r, th, sc)
+		rows = append(rows, matrixRow{
+			ispLabel: cleanISPLabel(c.ASN, c.ISP, c.Province),
+			route:    inboundLabel(c.NodeID, c.InboundID, c.Protocol, c.Transport, c.Security),
+			badge:    badge, color: col,
+			success: s, p50: c.P50, retrans: r, throttle: th, score: sc,
+			goodput: formatGoodput(c.ActiveFlows, c.GoodputKBps),
+		})
+	}
+	if len(rows) == 0 {
+		return "No telemetry yet. Wait for the first 60s flush or run: clivpn sync\n"
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].ispLabel != rows[j].ispLabel {
+			return rows[i].ispLabel < rows[j].ispLabel
+		}
+		if rows[i].score != rows[j].score {
+			return rows[i].score > rows[j].score
+		}
+		return rows[i].route < rows[j].route
+	})
+	t := table{headers: []string{"ISP", "Route", "Status", "Success%", "p50 RTT", "Retrans%", "Throttle%", "Goodput", "Score"}}
+	for _, r := range rows {
+		t.rows = append(t.rows, []string{
+			r.ispLabel,
+			r.route,
+			r.badge,
+			fmt.Sprintf("%.0f%%", r.success),
+			fmt.Sprintf("%.0fms", r.p50),
+			fmt.Sprintf("%.1f%%", r.retrans),
+			fmt.Sprintf("%.0f%%", r.throttle),
+			r.goodput,
+			fmt.Sprintf("%.1f", r.score),
+		})
+		t.colors = append(t.colors, []string{"", "", r.color, successColor(r.success), "", "", "", "", r.color})
 	}
 	return Bold + "Health Matrix (last window)" + Reset + "\n" + t.String()
 }
@@ -165,70 +223,109 @@ func Matrix(cells []storage.Cell) string {
 // SpeedRow is one ISP's best Direct inbound.
 type SpeedRow struct {
 	ISP, Province string
+	ISPLabel      string
 	NodeID        string
 	InboundID     int
 	Protocol      string
 	Transport     string
+	Security      string
+	ActiveFlows   int
 	Success       float64
 	P50           float64
+	P95           float64
 	EarlyDrop     float64
+	RetransPct    float64
+	ThrottlePct   float64
+	GoodputKBps   float64
 	Score         float64
 }
 
-// BuildSpeedRows picks the best Direct inbound per ISP by composite score:
-// Success% - 0.1*p50ms - 2*EarlyDrop%.
+// BuildSpeedRows picks the best Direct inbound per ISP using the Phase 6
+// anti-DPI composite score.
 func BuildSpeedRows(cells []storage.Cell, inbounds []storage.Inbound) []SpeedRow {
 	direct := map[string]bool{}
+	secByKey := map[string]string{}
 	for _, i := range inbounds {
+		k := fmt.Sprintf("%s|%d", i.NodeID, i.ID)
+		secByKey[k] = i.Security
 		if i.Direct {
-			direct[fmt.Sprintf("%s|%d", i.NodeID, i.ID)] = true
+			direct[k] = true
 		}
 	}
 	best := map[string]SpeedRow{}
 	for _, c := range cells {
-		if !direct[fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)] || c.Attempts == 0 {
+		k := fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)
+		if !direct[k] || (c.Attempts == 0 && c.DataPkts == 0 && c.ActiveFlows == 0) {
 			continue
+		}
+		sec := c.Security
+		if sec == "" {
+			sec = secByKey[k]
 		}
 		s := pct(c.OK, c.Attempts)
 		e := pct(c.EarlyDrops, c.Attempts)
+		r := pct(c.RetransPkts, c.DataPkts)
+		th := pct(c.ThrottledFlows, c.ActiveFlows)
+		sc := analyzer.ScoreRoute(analyzer.QualityInput{
+			SuccessPct: s, EarlyDropPct: e, RetransPct: r, ThrottlePct: th,
+			P50RTT: c.P50, P95RTT: c.P95,
+		})
+		normISP := geoip.NormalizeISP(c.ASN, c.ISP, "")
+		cleanProv := geoip.CleanProvince(c.Province)
+		label := geoip.FormatISPLabel(normISP, cleanProv)
 		row := SpeedRow{
-			ISP: c.ISP, Province: c.Province, NodeID: c.NodeID, InboundID: c.InboundID,
-			Protocol: c.Protocol, Transport: c.Transport,
-			Success: s, P50: c.P50, EarlyDrop: e,
-			Score: s - 0.1*c.P50 - 2*e,
+			ISP: normISP, Province: cleanProv, ISPLabel: label,
+			NodeID: c.NodeID, InboundID: c.InboundID,
+			Protocol: c.Protocol, Transport: c.Transport, Security: sec,
+			ActiveFlows: c.ActiveFlows,
+			Success: s, P50: c.P50, P95: c.P95, EarlyDrop: e,
+			RetransPct: r, ThrottlePct: th, GoodputKBps: c.GoodputKBps,
+			Score: sc,
 		}
-		key := c.ISP + " (" + c.Province + ")"
-		if cur, ok := best[key]; !ok || row.Score > cur.Score {
-			best[key] = row
+		if cur, ok := best[label]; !ok || row.Score > cur.Score {
+			best[label] = row
 		}
 	}
 	out := make([]SpeedRow, 0, len(best))
 	for _, r := range best {
 		out = append(out, r)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].ISPLabel < out[j].ISPLabel
+	})
 	return out
 }
 
-// SpeedRanking renders the Direct Speed/RTT ranking table.
+// SpeedRanking renders the Direct Speed/RTT/Anti-DPI ranking table.
 func SpeedRanking(rows []SpeedRow) string {
 	if len(rows) == 0 {
 		return "No Direct-inbound telemetry yet.\n"
 	}
-	t := table{headers: []string{"#", "ISP (Province)", "Best Direct Inbound", "Success%", "p50 RTT", "EarlyDrop%", "Score"}}
+	t := table{headers: []string{"#", "ISP", "Best Direct Route", "Status", "Success%", "p50 RTT", "Retrans%", "Throttle%", "Goodput", "Score"}}
 	for i, r := range rows {
+		label := r.ISPLabel
+		if label == "" {
+			label = geoip.FormatISPLabel(r.ISP, r.Province)
+		}
+		badge, col := statusBadge(r.Success, r.EarlyDrop, r.RetransPct, r.ThrottlePct, r.Score)
 		t.rows = append(t.rows, []string{
 			fmt.Sprint(i + 1),
-			fmt.Sprintf("%s (%s)", r.ISP, r.Province),
-			inboundLabel(r.NodeID, r.InboundID, r.Protocol, r.Transport),
+			label,
+			inboundLabel(r.NodeID, r.InboundID, r.Protocol, r.Transport, r.Security),
+			badge,
 			fmt.Sprintf("%.0f%%", r.Success),
 			fmt.Sprintf("%.0fms", r.P50),
-			fmt.Sprintf("%.0f%%", r.EarlyDrop),
+			fmt.Sprintf("%.1f%%", r.RetransPct),
+			fmt.Sprintf("%.0f%%", r.ThrottlePct),
+			formatGoodput(r.ActiveFlows, r.GoodputKBps),
 			fmt.Sprintf("%.1f", r.Score),
 		})
-		t.colors = append(t.colors, []string{"", "", "", successColor(r.Success), "", "", ""})
+		t.colors = append(t.colors, []string{"", "", "", col, successColor(r.Success), "", "", "", "", col})
 	}
-	return Bold + "Direct Speed Ranking (composite: Success% - 0.1*p50 - 2*EarlyDrop%)" + Reset + "\n" + t.String()
+	return Bold + "Direct Speed Ranking (anti-DPI score: Success%, Retrans%, Throttle%, RTT, Jitter)" + Reset + "\n" + t.String()
 }
 
 // Probes renders the Probing Watchlist.
@@ -238,13 +335,13 @@ func Probes(summaries []storage.ProbeSummary, inbounds []storage.Inbound) string
 	}
 	labels := map[string]string{}
 	for _, i := range inbounds {
-		labels[fmt.Sprintf("%s|%d", i.NodeID, i.ID)] = inboundLabel(i.NodeID, i.ID, i.Protocol, i.Transport)
+		labels[fmt.Sprintf("%s|%d", i.NodeID, i.ID)] = inboundLabel(i.NodeID, i.ID, i.Protocol, i.Transport, i.Security)
 	}
 	t := table{headers: []string{"Inbound", "Score", "Replays", "Bursts", "Status / Recommendation"}}
 	for _, s := range summaries {
 		label := labels[fmt.Sprintf("%s|%d", s.NodeID, s.InboundID)]
 		if label == "" {
-			label = inboundLabel(s.NodeID, s.InboundID, "?", "?")
+			label = inboundLabel(s.NodeID, s.InboundID, "?", "?", "")
 		}
 		status := "ok"
 		color := Green
@@ -268,7 +365,7 @@ func Nodes(nodes []storage.Node, nowUnix int64) string {
 	if len(nodes) == 0 {
 		return "No nodes registered.\n"
 	}
-	t := table{headers: []string{"Node", "Address", "Last Heartbeat", "Status", "Ports", "Packets/s", "Collector"}}
+	t := table{headers: []string{"Node", "Address", "Last Heartbeat", "Status", "Ports", "Packets/s", "Filtered", "Collector"}}
 	for _, n := range nodes {
 		status := "offline"
 		color := Red
@@ -282,18 +379,10 @@ func Nodes(nodes []storage.Node, nowUnix int64) string {
 			hb = fmt.Sprintf("%ds ago", age)
 		}
 		t.rows = append(t.rows, []string{
-			n.ID, n.Addr, hb, status, fmt.Sprint(n.PortsObserved), fmt.Sprintf("%.1f", n.PPS), n.CollectorStatus,
+			n.ID, n.Addr, hb, status, fmt.Sprint(n.PortsObserved), fmt.Sprintf("%.1f", n.PPS),
+			fmt.Sprint(n.ScannerPacketsFiltered), n.CollectorStatus,
 		})
-		t.colors = append(t.colors, []string{"", "", "", color, "", "", ""})
+		t.colors = append(t.colors, []string{"", "", "", color, "", "", "", ""})
 	}
 	return Bold + "Connected Nodes" + Reset + "\n" + t.String()
-}
-
-func sortedKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }

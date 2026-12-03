@@ -38,12 +38,13 @@ type ConfigResp struct {
 
 // IngestPayload is the 60-second batch pushed by a node.
 type IngestPayload struct {
-	NodeID          string               `json:"node_id"`
-	Buckets         []storage.Bucket     `json:"buckets"`
-	Probes          []storage.ProbeEvent `json:"probes"`
-	PPS             float64              `json:"pps"`
-	PortsObserved   int                  `json:"ports_observed"`
-	CollectorStatus string               `json:"collector_status"`
+	NodeID                 string               `json:"node_id"`
+	Buckets                []storage.Bucket     `json:"buckets"`
+	Probes                 []storage.ProbeEvent `json:"probes"`
+	PPS                    float64              `json:"pps"`
+	PortsObserved          int                  `json:"ports_observed"`
+	CollectorStatus        string               `json:"collector_status"`
+	ScannerPacketsFiltered uint64               `json:"scanner_packets_filtered,omitempty"`
 }
 
 // PanelAPI serves the node-facing endpoints plus installer/binary download.
@@ -135,7 +136,8 @@ func (p *PanelAPI) Handler() http.Handler {
 			ID: nodeID, Name: nodeID, Addr: r.RemoteAddr,
 			LastHeartbeat: time.Now(), Online: true,
 			PortsObserved: payload.PortsObserved, PPS: payload.PPS,
-			CollectorStatus: payload.CollectorStatus,
+			CollectorStatus:        payload.CollectorStatus,
+			ScannerPacketsFiltered: payload.ScannerPacketsFiltered,
 		})
 		writeJSON(w, map[string]any{"ok": true})
 	})

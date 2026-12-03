@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"clivpn/internal/geoip"
 	"clivpn/internal/storage"
 )
 
@@ -18,12 +19,18 @@ func AlertsTable(records []storage.AlertRecord, now time.Time) string {
 		switch a.Kind {
 		case "ROUTE_DISRUPTED", "NETWORK_OUTAGE", "TUNNEL_LINK_DOWN":
 			color = Red
+		case "DPI_THROTTLING":
+			color = Yellow
 		case "RECOVERED":
 			color = Green
 		}
 		route := fmt.Sprintf("%s/%d", a.NodeID, a.InboundID)
 		if a.ASN != 0 {
-			route = fmt.Sprintf("AS%d (%s)", a.ASN, a.Province)
+			isp := geoip.NormalizeISP(a.ASN, "", "")
+			if isp == "unknown" {
+				isp = fmt.Sprintf("AS%d", a.ASN)
+			}
+			route = geoip.FormatISPLabel(isp, a.Province)
 		}
 		summary := firstLine(a.Message)
 		if len(a.Alternatives) > 0 {

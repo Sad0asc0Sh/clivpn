@@ -18,9 +18,11 @@ func sampleInput() Input {
 			// ISP/Province deliberately contain a raw IP and a UUID to prove
 			// the redaction guard scrubs them before transmission.
 			{ISP: "Irancell 192.0.2.55", Province: "Tehran", NodeID: "master", InboundID: 1,
-				Protocol: "vless", Transport: "tcp", Success: 55, P50: 120, EarlyDrop: 18, ProbeScore: 60},
-			{ISP: "MCI", Province: "550e8400-e29b-41d4-a716-446655440000", NodeID: "master", InboundID: 2,
-				Protocol: "vless", Transport: "ws", Success: 88, P50: 60, EarlyDrop: 3, ProbeScore: 0},
+				Protocol: "vless", Transport: "tcp", Security: "reality", Success: 100, P50: 48, P95: 190,
+				EarlyDrop: 0, RetransPct: 11.5, ThrottlePct: 50, GoodputKBps: 24, ProbeScore: 60},
+			{ISP: "MCI", Province: "550e8400-e29b-41d4-a716-446655440000", NodeID: "master", InboundID: 44,
+				Protocol: "vless", Transport: "xhttp", Security: "reality", Success: 100, P50: 42, P95: 70,
+				EarlyDrop: 0, RetransPct: 0.4, ThrottlePct: 0, GoodputKBps: 480, ProbeScore: 0},
 		},
 	}
 }
@@ -39,9 +41,14 @@ func TestPayloadContainsNoIPsOrSecrets(t *testing.T) {
 	if !strings.Contains(s, "[redacted-ip]") || !strings.Contains(s, "[redacted-id]") {
 		t.Errorf("expected redaction markers in payload: %s", s)
 	}
-	// Aggregated metrics must survive.
-	if !strings.Contains(s, `"success_pct":55`) || !strings.Contains(s, `"probe_score":60`) {
-		t.Errorf("aggregates missing: %s", s)
+	// Aggregated Phase 6 metrics must survive.
+	for _, want := range []string{`"success_pct":100`, `"probe_score":60`, `"security":"reality"`, `"retrans_pct":11.5`, `"throttle_pct":50`, `"goodput_kbps":24`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("aggregates missing %s in payload: %s", want, s)
+		}
+	}
+	if !strings.Contains(systemPrompt("en"), "retrans_pct") || !strings.Contains(systemPrompt("fa"), "retrans_pct") {
+		t.Error("system prompts must document Phase 6 throttling metrics")
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"clivpn/internal/ai"
 	"clivpn/internal/config"
 	"clivpn/internal/doctor"
+	"clivpn/internal/geoip"
 	"clivpn/internal/notify"
 	"clivpn/internal/remediate"
 	"clivpn/internal/storage"
@@ -29,7 +30,7 @@ const (
 	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
 	MaxMessageBytes   = 4096
 	defaultAPIBase    = "https://api.telegram.org"
-	defaultVersion    = "v1.2.0"
+	defaultVersion    = "v1.1.6"
 	planTTL           = 15 * time.Minute
 	defaultPollSecond = 25
 )
@@ -567,9 +568,12 @@ func buildAIInput(store *storage.Store, since time.Duration) (ai.Input, error) {
 		return in, err
 	}
 	direct := map[string]bool{}
+	secByKey := map[string]string{}
 	for _, inbound := range inbounds {
+		k := fmt.Sprintf("%s|%d", inbound.NodeID, inbound.ID)
+		secByKey[k] = inbound.Security
 		if inbound.Direct {
-			direct[fmt.Sprintf("%s|%d", inbound.NodeID, inbound.ID)] = true
+			direct[k] = true
 		}
 	}
 	cells, err := store.Cells(now.Add(-since))
@@ -586,15 +590,42 @@ func buildAIInput(store *storage.Store, since time.Duration) (ai.Input, error) {
 	}
 	for _, cell := range cells {
 		key := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
-		if cell.Attempts == 0 || !direct[key] {
+		if !direct[key] || (cell.Attempts == 0 && cell.DataPkts == 0 && cell.ActiveFlows == 0) {
 			continue
 		}
+		sec := cell.Security
+		if sec == "" {
+			sec = secByKey[key]
+		}
+		success, earlyDrop := 0.0, 0.0
+		if cell.Attempts > 0 {
+			success = float64(cell.OK) / float64(cell.Attempts) * 100
+			earlyDrop = float64(cell.EarlyDrops) / float64(cell.Attempts) * 100
+		}
+		retransPct := 0.0
+		if cell.DataPkts > 0 {
+			retransPct = float64(cell.RetransPkts) / float64(cell.DataPkts) * 100
+		}
+		throttlePct := 0.0
+		if cell.ActiveFlows > 0 {
+			throttlePct = float64(cell.ThrottledFlows) / float64(cell.ActiveFlows) * 100
+		}
 		in.Routes = append(in.Routes, ai.RouteSummary{
-			ISP: cell.ISP, Province: cell.Province, NodeID: cell.NodeID, InboundID: cell.InboundID,
-			Protocol: cell.Protocol, Transport: cell.Transport,
-			Success: float64(cell.OK) / float64(cell.Attempts) * 100,
-			P50:     cell.P50, EarlyDrop: float64(cell.EarlyDrops) / float64(cell.Attempts) * 100,
-			ProbeScore: probes[key],
+			ISP:         geoip.NormalizeISP(cell.ASN, cell.ISP, ""),
+			Province:    geoip.CleanProvince(cell.Province),
+			NodeID:      cell.NodeID,
+			InboundID:   cell.InboundID,
+			Protocol:    cell.Protocol,
+			Transport:   cell.Transport,
+			Security:    sec,
+			Success:     success,
+			P50:         cell.P50,
+			P95:         cell.P95,
+			EarlyDrop:   earlyDrop,
+			RetransPct:  retransPct,
+			ThrottlePct: throttlePct,
+			GoodputKBps: cell.GoodputKBps,
+			ProbeScore:  probes[key],
 		})
 	}
 	return in, nil

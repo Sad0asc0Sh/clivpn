@@ -12,9 +12,10 @@ import (
 
 // Stats describes collector liveness for node heartbeats.
 type Stats struct {
-	PPS           float64 `json:"pps"`
-	PortsObserved int     `json:"ports_observed"`
-	Status        string  `json:"collector_status"`
+	PPS                    float64 `json:"pps"`
+	PortsObserved          int     `json:"ports_observed"`
+	Status                 string  `json:"collector_status"`
+	ScannerPacketsFiltered uint64  `json:"scanner_packets_filtered,omitempty"`
 }
 
 // FlushFunc receives 1-minute bucket snapshots and probe events.
@@ -46,6 +47,17 @@ func New(nodeID string, resolver *geoip.Resolver, metas []InboundMeta) *Collecto
 	}
 	c.tracker = NewFlowTracker(metas, resolver.Resolve, probes)
 	return c
+}
+
+// SetCountryFilter enables target-country isolation on the flow tracker when
+// GeoIP data is available. Without GeoIP MMDB files, filtering stays disabled
+// so packets are not misclassified as non-target scanners.
+func (c *Collector) SetCountryFilter(targetCountries []string, includeAll bool) {
+	if c.resolver == nil || !c.resolver.HasData() {
+		c.tracker.SetCountryFilter(nil, true)
+		return
+	}
+	c.tracker.SetCountryFilter(targetCountries, includeAll)
 }
 
 // UpdateInbounds swaps the observed port set (panel sync or node config pull).
@@ -111,6 +123,7 @@ func (c *Collector) Run(ctx context.Context) error {
 			return fmt.Errorf("packet read: %w", err)
 		case now := <-ticker.C:
 			c.flush(now, start)
+			start = now
 		}
 	}
 }
@@ -128,6 +141,10 @@ func (c *Collector) flush(now, start time.Time) {
 	c.mu.Lock()
 	nports := len(c.metas)
 	c.mu.Unlock()
-	c.OnFlush(buckets, events, Stats{PPS: pps, PortsObserved: nports, Status: "running"})
-	start = now
+	c.OnFlush(buckets, events, Stats{
+		PPS:                    pps,
+		PortsObserved:          nports,
+		Status:                 "running",
+		ScannerPacketsFiltered: c.tracker.ScannerPacketsFiltered(),
+	})
 }

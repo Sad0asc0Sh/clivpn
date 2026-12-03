@@ -138,3 +138,44 @@ func TestTelegramBotExplicitlyDisabled(t *testing.T) {
 		t.Fatalf("explicit bot settings not preserved: %+v", cfg.TelegramBot)
 	}
 }
+
+func TestCollectorCountryFilterConfig(t *testing.T) {
+	// Omitted collector section defaults to target_countries: ["IR"].
+	pathDefault := filepath.Join(t.TempDir(), "default.yaml")
+	if err := os.WriteFile(pathDefault, []byte("mode: panel\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(pathDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Collector.TargetCountries) != 1 || cfg.Collector.TargetCountries[0] != "IR" || cfg.Collector.IncludeAllCountries {
+		t.Fatalf("default collector config wrong: %+v", cfg.Collector)
+	}
+
+	// Explicit empty slice disables country filtering.
+	pathEmpty := filepath.Join(t.TempDir(), "empty.yaml")
+	if err := os.WriteFile(pathEmpty, []byte("mode: panel\ncollector:\n  target_countries: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgEmpty, err := Load(pathEmpty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfgEmpty.Collector.TargetCountries) != 0 {
+		t.Fatalf("explicit empty target_countries must stay empty: %+v", cfgEmpty.Collector.TargetCountries)
+	}
+
+	// include_all_countries + lowercased codes load cleanly.
+	pathAll := filepath.Join(t.TempDir(), "all.yaml")
+	if err := os.WriteFile(pathAll, []byte("mode: node\ncollector:\n  target_countries: [ir, de]\n  include_all_countries: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgAll, err := Load(pathAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfgAll.Collector.IncludeAllCountries || len(cfgAll.Collector.TargetCountries) != 2 || cfgAll.Collector.TargetCountries[0] != "IR" || cfgAll.Collector.TargetCountries[1] != "DE" {
+		t.Fatalf("collector normalization wrong: %+v", cfgAll.Collector)
+	}
+}

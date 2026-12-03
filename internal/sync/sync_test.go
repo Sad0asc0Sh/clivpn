@@ -67,14 +67,16 @@ func TestIngestUpdatesStoreAndHeartbeat(t *testing.T) {
 	err := c.Push(IngestPayload{
 		NodeID: "node-2",
 		Buckets: []storage.Bucket{{
-			NodeID: "node-2", InboundID: 7, Port: 443, Protocol: "vless", Transport: "tcp",
+			NodeID: "node-2", InboundID: 7, Port: 443, Protocol: "vless", Transport: "tcp", Security: "reality",
 			ASN: 197207, ISP: "MCI", Province: "Tehran", WindowStart: now,
 			Attempts: 10, OK: 9, Fail: 1, EarlyDrops: 1, Samples: []float64{30, 40},
+			DataPkts: 100, RetransPkts: 5, ActiveFlows: 4, ThrottledFlows: 1, GoodputKBps: 210,
 		}},
-		Probes:          []storage.ProbeEvent{{Time: now, NodeID: "node-2", InboundID: 7, Kind: "replay", Score: 20}},
-		PPS:             12.5,
-		PortsObserved:   1,
-		CollectorStatus: "running",
+		Probes:                 []storage.ProbeEvent{{Time: now, NodeID: "node-2", InboundID: 7, Kind: "replay", Score: 20}},
+		PPS:                    12.5,
+		PortsObserved:          1,
+		CollectorStatus:        "running",
+		ScannerPacketsFiltered: 77,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -83,11 +85,11 @@ func TestIngestUpdatesStoreAndHeartbeat(t *testing.T) {
 	if err != nil || len(cells) != 1 {
 		t.Fatalf("cells: %v %v", cells, err)
 	}
-	if cells[0].Attempts != 10 || cells[0].OK != 9 || cells[0].ISP != "MCI" {
+	if cells[0].Attempts != 10 || cells[0].OK != 9 || cells[0].ISP != "MCI" || cells[0].Security != "reality" || cells[0].RetransPkts != 5 || cells[0].GoodputKBps != 210 {
 		t.Fatalf("bad cell: %+v", cells[0])
 	}
 	nodes, _ := store.Nodes()
-	if len(nodes) != 1 || nodes[0].ID != "node-2" || !nodes[0].Online || nodes[0].PPS != 12.5 {
+	if len(nodes) != 1 || nodes[0].ID != "node-2" || !nodes[0].Online || nodes[0].PPS != 12.5 || nodes[0].ScannerPacketsFiltered != 77 {
 		t.Fatalf("heartbeat wrong: %+v", nodes)
 	}
 	sums, _ := store.ProbeSummaries(now.Add(-time.Hour))

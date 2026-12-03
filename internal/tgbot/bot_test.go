@@ -415,3 +415,120 @@ func TestMessageLengthGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase6Presentation(t *testing.T) {
+	store := testStore(t)
+	now := time.Now().Truncate(5 * time.Minute)
+	if err := store.UpsertInbounds([]storage.Inbound{
+		{ID: 44, NodeID: "master", Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality", Tag: "direct-xhttp", Direct: true},
+		{ID: 1, NodeID: "master", Port: 443, Protocol: "vless", Transport: "tcp", Security: "reality", Tag: "direct-tcp", Direct: true},
+		{ID: 2, NodeID: "node-1", Port: 8443, Protocol: "vless", Transport: "ws", Security: "tls", Tag: "direct-ws", Direct: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MergeBuckets([]storage.Bucket{
+		{
+			NodeID: "master", InboundID: 44, Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality",
+			ASN: 197207, ISP: "MCI (همراه اول)", Province: "Tehran", WindowStart: now,
+			Attempts: 50, OK: 50, Samples: []float64{42, 42, 70},
+			DataPkts: 250, RetransPkts: 1, ActiveFlows: 10, ThrottledFlows: 0, GoodputKBps: 480,
+		},
+		{
+			NodeID: "master", InboundID: 1, Port: 443, Protocol: "vless", Transport: "tcp", Security: "reality",
+			ASN: 44244, ISP: "Irancell (ایرانسل)", Province: "Tehran", WindowStart: now,
+			Attempts: 50, OK: 50, Samples: []float64{48, 48, 190},
+			DataPkts: 200, RetransPkts: 22, ActiveFlows: 10, ThrottledFlows: 5, GoodputKBps: 24,
+		},
+		{
+			NodeID: "node-1", InboundID: 2, Port: 8443, Protocol: "vless", Transport: "ws", Security: "tls",
+			ASN: 44244, ISP: "Irancell (ایرانسل)", Province: "Tehran", WindowStart: now,
+			Attempts: 50, OK: 48, Samples: []float64{62, 62, 110},
+			DataPkts: 180, RetransPkts: 2, ActiveFlows: 8, ThrottledFlows: 0, GoodputKBps: 310,
+		},
+		{
+			NodeID: "master", InboundID: 44, Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality",
+			ASN: 58224, ISP: "Iran Telecommunication Company PJS", Province: "unknown", WindowStart: now,
+			Attempts: 40, OK: 39, Samples: []float64{50, 50, 85},
+			DataPkts: 120, RetransPkts: 1, ActiveFlows: 5, ThrottledFlows: 0, GoodputKBps: 420,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertNode(storage.Node{
+		ID: "master", Name: "master", Addr: "local", LastHeartbeat: time.Now(), Online: true,
+		PortsObserved: 3, PPS: 18.4, CollectorStatus: "running", ScannerPacketsFiltered: 1420,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mock := newMockTelegram(t)
+	bot, err := New(Config{
+		Token: "TEST", APIBaseURL: mock.srv.URL, AdminChatIDs: []int64{42},
+		Language: "fa", Version: "v1.1.6",
+	}, Dependencies{Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	matText, _, err := bot.matrix(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Telegram 📊 ماتریس سلامت:\n%s", matText)
+	if strings.Contains(matText, "unknown") {
+		t.Fatalf("matrix must not render (unknown): %s", matText)
+	}
+	for _, want := range []string{
+		"MCI (همراه اول) — Tehran",
+		"Irancell (ایرانسل) — Tehran",
+		"TCI (مخابرات)",
+		"vless+xhttp+reality",
+		"vless+tcp+reality",
+		"vless+ws+tls",
+		"Retrans%",
+		"Throttle%",
+		"Goodput",
+		"480 KB/s",
+		"24 KB/s",
+		"🟢 عالی",
+		"🔴 مختل",
+	} {
+		if !strings.Contains(matText, want) {
+			t.Fatalf("FA matrix missing %q:\n%s", want, matText)
+		}
+	}
+
+	spdText, _, err := bot.speed(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("Telegram ⚡ سرعت پروتکل‌ها:\n%s", spdText)
+	if strings.Contains(spdText, "unknown") {
+		t.Fatalf("speed must not render (unknown): %s", spdText)
+	}
+	for _, want := range []string{
+		"MCI (همراه اول) — Tehran",
+		"Irancell (ایرانسل) — Tehran",
+		"TCI (مخابرات)",
+		"master/44",
+		"node-1/2",
+		"vless+xhttp+reality",
+		"vless+ws+tls",
+		"vless+tcp+reality",
+		"480 KB/s",
+		"310 KB/s",
+		"Retrans 11.0%",
+	} {
+		if !strings.Contains(spdText, want) {
+			t.Fatalf("FA speed missing %q:\n%s", want, spdText)
+		}
+	}
+
+	nodesText, _, err := bot.nodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(nodesText, "اسکنر فیلترشده: 1420") {
+		t.Fatalf("nodes view missing filtered scanner count: %s", nodesText)
+	}
+}

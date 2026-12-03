@@ -32,14 +32,16 @@ const (
 // Packet is the parsed, anonymized view of one frame. Src/Dst are ALREADY
 // masked to /24 or /48; the raw addresses are discarded inside Parse.
 type Packet struct {
-	Time    time.Time
-	Src     net.IP // masked
-	Dst     net.IP // masked
-	SrcPort uint16
-	DstPort uint16
-	Proto   L4Proto
-	Flags   uint8 // TCP flags (0 for UDP)
-	Payload []byte
+	Time       time.Time
+	Src        net.IP // masked
+	Dst        net.IP // masked
+	SrcPort    uint16
+	DstPort    uint16
+	Proto      L4Proto
+	Flags      uint8  // TCP flags (0 for UDP)
+	Seq        uint32 // TCP sequence number (0 for UDP)
+	PayloadLen int    // L4 payload length in bytes
+	Payload    []byte
 
 	QUICInitial      bool   // UDP: QUIC v1 Initial (long header)
 	QUICLongHeader   bool   // UDP: any QUIC v1 long-header packet
@@ -90,10 +92,20 @@ func Parse(frame []byte, now time.Time) (*Packet, bool) {
 		p.Proto = proto
 		p.Src = geoip.MaskIP(net.IP(frame[off+12 : off+16]))
 		p.Dst = geoip.MaskIP(net.IP(frame[off+16 : off+20]))
-		l4 = frame[off+ihl:]
+		ipFrame := frame[off:]
+		totalLen := int(binary.BigEndian.Uint16(ipFrame[2:4]))
+		if totalLen >= ihl && totalLen <= len(ipFrame) {
+			ipFrame = ipFrame[:totalLen]
+		}
+		l4 = ipFrame[ihl:]
 	case 0x86DD: // IPv6
 		if len(frame) < off+40 {
 			return nil, false
+		}
+		ipPayloadLen := int(binary.BigEndian.Uint16(frame[off+4 : off+6]))
+		ipEnd := len(frame)
+		if ipPayloadLen > 0 && off+40+ipPayloadLen <= len(frame) {
+			ipEnd = off + 40 + ipPayloadLen
 		}
 		next := frame[off+6]
 		// Skip a bounded chain of extension headers.
@@ -101,18 +113,18 @@ func Parse(frame []byte, now time.Time) (*Packet, bool) {
 		for i := 0; i < 8; i++ {
 			switch next {
 			case 0, 43, 60: // hop-by-hop, routing, destination
-				if len(frame) < hdr+2 {
+				if ipEnd < hdr+2 {
 					return nil, false
 				}
 				nxt := frame[hdr]
 				l := int(frame[hdr+1])*8 + 8
-				if len(frame) < hdr+l {
+				if ipEnd < hdr+l {
 					return nil, false
 				}
 				next = nxt
 				hdr += l
 			case 44: // fragment
-				if len(frame) < hdr+8 {
+				if ipEnd < hdr+8 {
 					return nil, false
 				}
 				fragOff := binary.BigEndian.Uint16(frame[hdr+2:hdr+4]) & 0xfff8
@@ -129,10 +141,13 @@ func Parse(frame []byte, now time.Time) (*Packet, bool) {
 		if next != uint8(ProtoTCP) && next != uint8(ProtoUDP) {
 			return nil, false
 		}
+		if hdr > ipEnd {
+			return nil, false
+		}
 		p.Proto = L4Proto(next)
 		p.Src = geoip.MaskIP(net.IP(frame[off+8 : off+24]))
 		p.Dst = geoip.MaskIP(net.IP(frame[off+24 : off+40]))
-		l4 = frame[hdr:]
+		l4 = frame[hdr:ipEnd]
 	default:
 		return nil, false
 	}
@@ -144,12 +159,14 @@ func Parse(frame []byte, now time.Time) (*Packet, bool) {
 		}
 		p.SrcPort = binary.BigEndian.Uint16(l4[0:2])
 		p.DstPort = binary.BigEndian.Uint16(l4[2:4])
+		p.Seq = binary.BigEndian.Uint32(l4[4:8])
 		doff := int(l4[12]>>4) * 4
 		if doff < 20 || len(l4) < doff {
 			return nil, false
 		}
 		p.Flags = l4[13]
 		p.Payload = l4[doff:]
+		p.PayloadLen = len(p.Payload)
 		parseTLS(p)
 	case ProtoUDP:
 		if len(l4) < 8 {
@@ -158,6 +175,7 @@ func Parse(frame []byte, now time.Time) (*Packet, bool) {
 		p.SrcPort = binary.BigEndian.Uint16(l4[0:2])
 		p.DstPort = binary.BigEndian.Uint16(l4[2:4])
 		p.Payload = l4[8:]
+		p.PayloadLen = len(p.Payload)
 		parseUDPHeuristics(p)
 	}
 	return p, true

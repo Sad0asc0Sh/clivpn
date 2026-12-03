@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"database/sql"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -135,4 +136,96 @@ func TestNoRawIPInStorageStructs(t *testing.T) {
 		t.Fatalf("bucket must not contain address fields: %s", raw)
 	}
 	_ = n
+}
+
+func TestPhase5ToPhase6SchemaMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "phase5.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase5DDL := `
+	CREATE TABLE nodes (
+		id TEXT PRIMARY KEY, name TEXT, addr TEXT,
+		last_heartbeat INTEGER, online INTEGER,
+		ports_observed INTEGER, pps REAL, collector_status TEXT
+	);
+	CREATE TABLE route_metrics_5m (
+		window_start INTEGER, node_id TEXT, inbound_id INTEGER, port INTEGER,
+		protocol TEXT, transport TEXT, asn INTEGER, isp TEXT, province TEXT,
+		attempts INTEGER, handshake_ok INTEGER, handshake_fail INTEGER, early_drops INTEGER,
+		rtt_samples TEXT, rtt_p50 REAL, rtt_p95 REAL,
+		PRIMARY KEY (window_start, node_id, inbound_id, port, protocol, transport, asn, isp, province)
+	);`
+	if _, err := rawDB.Exec(phase5DDL); err != nil {
+		t.Fatal(err)
+	}
+	w := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	w5 := w.Truncate(5 * time.Minute).Unix()
+	if _, err := rawDB.Exec(`INSERT INTO nodes (id,name,addr,last_heartbeat,online,ports_observed,pps,collector_status) VALUES ('master','master','local',?,1,2,5.5,'running')`, w.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`INSERT INTO route_metrics_5m VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		w5, "master", 1, 443, "vless", "tcp", 44244, "Irancell", "Tehran", 20, 19, 1, 0, "[40,50]", 45, 49.5); err != nil {
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	// Open twice to confirm startup migration is automatic and idempotent.
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("first Open migration failed: %v", err)
+	}
+	s.Close()
+	s, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("second Open idempotent check failed: %v", err)
+	}
+	defer s.Close()
+
+	// Pre-existing Phase 5 row must survive intact.
+	cells, err := s.Cells(w.Add(-time.Hour))
+	if err != nil || len(cells) != 1 || cells[0].Attempts != 20 || cells[0].OK != 19 {
+		t.Fatalf("pre-migration row lost/corrupted: %+v err=%v", cells, err)
+	}
+	nodes, err := s.Nodes()
+	if err != nil || len(nodes) != 1 || nodes[0].ID != "master" || nodes[0].ScannerPacketsFiltered != 0 {
+		t.Fatalf("pre-migration node wrong: %+v err=%v", nodes, err)
+	}
+
+	// Merging Phase 6 bucket & updating node stores all new fields cleanly.
+	if err := s.MergeBuckets([]Bucket{{
+		NodeID: "master", InboundID: 44, Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality",
+		ASN: 197207, ISP: "MCI (همراه اول)", Province: "Tehran", WindowStart: w.Add(10 * time.Minute),
+		Attempts: 25, OK: 25, Samples: []float64{30, 50},
+		DataPkts: 200, RetransPkts: 2, ActiveFlows: 10, ThrottledFlows: 1, GoodputKBps: 450,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertNode(Node{
+		ID: "master", Name: "master", Addr: "local", LastHeartbeat: w, Online: true,
+		PortsObserved: 3, PPS: 12.0, CollectorStatus: "running", ScannerPacketsFiltered: 321,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cells2, _ := s.Cells(w.Add(-time.Hour))
+	if len(cells2) != 2 {
+		t.Fatalf("expected 2 cells after Phase 6 merge, got %d", len(cells2))
+	}
+	var found bool
+	for _, c := range cells2 {
+		if c.InboundID == 44 {
+			found = true
+			if c.Security != "reality" || c.DataPkts != 200 || c.RetransPkts != 2 || c.ActiveFlows != 10 || c.ThrottledFlows != 1 || c.GoodputKBps != 450 {
+				t.Fatalf("Phase 6 cell fields wrong: %+v", c)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("Phase 6 cell not found")
+	}
+	nodes2, _ := s.Nodes()
+	if len(nodes2) != 1 || nodes2[0].ScannerPacketsFiltered != 321 {
+		t.Fatalf("node scanner_packets_filtered not saved: %+v", nodes2)
+	}
 }

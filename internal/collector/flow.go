@@ -8,12 +8,21 @@ import (
 	"clivpn/internal/stats"
 )
 
-// Tunables (Phase 1 heuristics).
+// Tunables (Phase 1 heuristics + Phase 6 DPI retransmission & throttling).
 const (
-	EarlyDropWindow   = 5 * time.Second
-	EarlyDropMaxBytes = 2048
-	HandshakeTimeout  = 10 * time.Second
-	FlowTTL           = 30 * time.Second
+	EarlyDropWindow      = 5 * time.Second
+	EarlyDropMaxBytes    = 2048
+	HandshakeTimeout     = 10 * time.Second
+	FlowTTL              = 30 * time.Second
+	BurstWindowEnd       = 3 * time.Second
+	SustainedWindowEnd   = 20 * time.Second
+	MinActiveDuration    = 5 * time.Second
+	MinQualifyingBytes   = 32 * 1024
+	BurstThrottleMinKBps = 150.0
+	SustainedThrottleMax = 40.0
+	HeavyRetransMinPkts  = 20
+	HeavyRetransMinRatio = 0.08
+	maxFilteredFlows     = 16384
 )
 
 // InboundMeta describes one observed 3x-ui inbound port.
@@ -34,6 +43,7 @@ type RouteKey struct {
 	Port      uint16 `json:"port"`
 	Protocol  string `json:"protocol"`
 	Transport string `json:"transport"`
+	Security  string `json:"security"`
 	ASN       uint   `json:"asn"`
 	ISP       string `json:"isp"`
 	Province  string `json:"province"`
@@ -41,20 +51,28 @@ type RouteKey struct {
 
 // BucketSnapshot is one flushed 1-minute route bucket.
 type BucketSnapshot struct {
-	Route         RouteKey    `json:"route"`
-	WindowStart   time.Time   `json:"window_start"`
-	Attempts      int         `json:"total_attempts"`
-	HandshakeOK   int         `json:"handshake_ok"`
-	HandshakeFail int         `json:"handshake_fail"`
-	EarlyDrops    int         `json:"early_drops"`
-	P50           float64     `json:"rtt_ms_p50"`
-	P95           float64     `json:"rtt_ms_p95"`
-	Samples       []float64   `json:"rtt_samples"`
+	Route          RouteKey  `json:"route"`
+	WindowStart    time.Time `json:"window_start"`
+	Attempts       int       `json:"total_attempts"`
+	HandshakeOK    int       `json:"handshake_ok"`
+	HandshakeFail  int       `json:"handshake_fail"`
+	EarlyDrops     int       `json:"early_drops"`
+	P50            float64   `json:"rtt_ms_p50"`
+	P95            float64   `json:"rtt_ms_p95"`
+	Samples        []float64 `json:"rtt_samples"`
+	DataPkts       int       `json:"data_pkts"`
+	RetransPkts    int       `json:"retrans_pkts"`
+	ActiveFlows    int       `json:"active_flows"`
+	ThrottledFlows int       `json:"throttled_flows"`
+	GoodputKBps    float64   `json:"goodput_kbps"`
 }
 
 type bucket struct {
-	attempts, ok, fail, early int
-	samples                   []float64
+	attempts, ok, fail, early                  int
+	samples                                    []float64
+	dataPkts, retransPkts                      int
+	activeFlows, throttledFlows                int
+	goodputSamples                             []float64
 }
 
 type flowKey struct {
@@ -73,43 +91,81 @@ const (
 )
 
 type flow struct {
-	state         flowState
-	route         RouteKey
-	synTime       time.Time
-	synAckTime    time.Time
-	estTime       time.Time
-	lastSeen      time.Time
-	payloadBytes  int
-	postEstBytes  int // payload exchanged AFTER establishment (silent-drop heuristic)
-	rttDone       bool
-	attemptCounted bool
-	failCounted   bool
-	earlyCounted  bool
-	finSeen       bool
+	state           flowState
+	route           RouteKey
+	filtered        bool
+	synTime         time.Time
+	synAckTime      time.Time
+	estTime         time.Time
+	lastSeen        time.Time
+	payloadBytes    int
+	postEstBytes    int // payload exchanged AFTER establishment (silent-drop heuristic)
+	rttDone         bool
+	attemptCounted  bool
+	failCounted     bool
+	earlyCounted    bool
+	finSeen         bool
+	seqInit         bool
+	maxSeqSent      uint32
+	downDataPkts    int
+	downRetransPkts int
+	downBytes       int
+	burstBytes      int
+	sustainedBytes  int
+	flowRecorded    bool
 }
 
 // FlowTracker is the passive per-flow state machine. All timestamps come
 // from packet capture time, making it fully deterministic and testable.
 type FlowTracker struct {
-	mu          sync.Mutex
-	metas       map[uint16]InboundMeta
-	resolve     func(prefix string) geoip.Info
-	probes      *ProbeDetector
-	flows       map[flowKey]*flow
-	buckets     map[RouteKey]*bucket
-	windowStart time.Time
+	mu              sync.Mutex
+	metas           map[uint16]InboundMeta
+	resolve         func(prefix string) geoip.Info
+	probes          *ProbeDetector
+	flows           map[flowKey]*flow
+	buckets         map[RouteKey]*bucket
+	windowStart     time.Time
+	targetCountries []string
+	includeAll      bool
+	scannerFiltered uint64
+	filteredCount   int
 }
 
 func NewFlowTracker(metas []InboundMeta, resolve func(string) geoip.Info, probes *ProbeDetector) *FlowTracker {
 	ft := &FlowTracker{
-		metas:   make(map[uint16]InboundMeta),
-		resolve: resolve,
-		probes:  probes,
-		flows:   make(map[flowKey]*flow),
-		buckets: make(map[RouteKey]*bucket),
+		metas:      make(map[uint16]InboundMeta),
+		resolve:    resolve,
+		probes:     probes,
+		flows:      make(map[flowKey]*flow),
+		buckets:    make(map[RouteKey]*bucket),
+		includeAll: true,
 	}
 	ft.UpdateInbounds(metas)
 	return ft
+}
+
+// SetCountryFilter configures target countries for ISP matrix isolation.
+// Non-target packets (scanners/bots) still feed ProbeDetector and increment
+// scanner_packets_filtered, but never enter route buckets.
+func (ft *FlowTracker) SetCountryFilter(targetCountries []string, includeAll bool) {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	if len(targetCountries) > 0 {
+		cp := make([]string, len(targetCountries))
+		copy(cp, targetCountries)
+		ft.targetCountries = cp
+	} else {
+		ft.targetCountries = nil
+	}
+	ft.includeAll = includeAll
+}
+
+// ScannerPacketsFiltered returns the cumulative count of non-target packets
+// excluded from ISP matrix buckets.
+func (ft *FlowTracker) ScannerPacketsFiltered() uint64 {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	return ft.scannerFiltered
 }
 
 func (ft *FlowTracker) UpdateInbounds(metas []InboundMeta) {
@@ -158,10 +214,15 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 
 	route := RouteKey{
 		NodeID: meta.NodeID, InboundID: meta.InboundID, Port: meta.Port,
-		Protocol: meta.Protocol, Transport: meta.Transport,
+		Protocol: meta.Protocol, Transport: meta.Transport, Security: meta.Security,
 	}
 	gi := ft.resolve(clientPrefix)
 	route.ASN, route.ISP, route.Province = gi.ASN, gi.ISP, gi.Province
+
+	if !geoip.IsTargetCountry(gi.Country, ft.targetCountries, ft.includeAll) {
+		ft.handleFilteredPacket(key, f, p, meta, route, clientToServer, now)
+		return
+	}
 
 	isTLS := meta.Security == "tls" || meta.Security == "reality"
 
@@ -231,14 +292,121 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 	}
 
 	if f != nil {
+		payloadLen := p.PayloadLen
+		if payloadLen == 0 && len(p.Payload) > 0 {
+			payloadLen = len(p.Payload)
+		}
+		if !clientToServer && payloadLen > 0 {
+			if p.Proto == ProtoTCP {
+				b := ft.bucketFor(route)
+				b.dataPkts++
+				f.downDataPkts++
+				endSeq := p.Seq + uint32(payloadLen)
+				if !f.seqInit {
+					f.maxSeqSent = endSeq
+					f.seqInit = true
+				} else {
+					// RFC 1982 wrap-around safe sequence comparison.
+					if int32(p.Seq-f.maxSeqSent) < 0 {
+						f.downRetransPkts++
+						b.retransPkts++
+					}
+					if int32(endSeq-f.maxSeqSent) > 0 {
+						f.maxSeqSent = endSeq
+					}
+				}
+			}
+			if f.state == stEstablished {
+				f.downBytes += payloadLen
+				elapsed := now.Sub(f.estTime)
+				if elapsed >= 0 && elapsed <= BurstWindowEnd {
+					f.burstBytes += payloadLen
+				} else if elapsed > BurstWindowEnd && elapsed <= SustainedWindowEnd {
+					f.sustainedBytes += payloadLen
+				}
+			}
+		}
 		f.lastSeen = now
-		f.payloadBytes += len(p.Payload)
+		f.payloadBytes += payloadLen
 		if f.state == stEstablished && now.After(f.estTime) {
-			f.postEstBytes += len(p.Payload)
+			f.postEstBytes += payloadLen
 		}
 		if p.Flags&FIN != 0 {
 			f.finSeen = true
 		}
+	}
+}
+
+func (ft *FlowTracker) handleFilteredPacket(key flowKey, f *flow, p *Packet, meta InboundMeta, route RouteKey, clientToServer bool, now time.Time) {
+	ft.scannerFiltered++
+	isTLS := meta.Security == "tls" || meta.Security == "reality"
+	if clientToServer {
+		switch {
+		case p.Proto == ProtoTCP && p.Flags&SYN != 0 && p.Flags&ACK == 0:
+			if f == nil && ft.filteredCount < maxFilteredFlows {
+				f = &flow{state: stSyn, synTime: now, lastSeen: now, attemptCounted: true, filtered: true, route: route}
+				ft.flows[key] = f
+				ft.filteredCount++
+			}
+		case p.Proto == ProtoUDP && (p.QUICInitial || p.WGType == 1):
+			if f == nil && ft.filteredCount < maxFilteredFlows {
+				f = &flow{state: stSyn, synTime: now, lastSeen: now, attemptCounted: true, filtered: true, route: route}
+				ft.flows[key] = f
+				ft.filteredCount++
+			}
+		case p.Proto == ProtoTCP && p.Flags&RST != 0:
+			if f != nil {
+				if f.state != stEstablished && f.attemptCounted && !f.failCounted {
+					ft.probes.ObserveHandshakeFail(route.InboundID, now)
+				}
+				delete(ft.flows, key)
+				if f.filtered {
+					ft.filteredCount--
+				}
+			}
+			return
+		case p.Proto == ProtoTCP && p.Flags&ACK != 0:
+			if f != nil && f.state == stSynAck {
+				if isTLS {
+					f.state = stAwaitTLS
+				} else {
+					f.state = stEstablished
+				}
+			}
+		}
+		if p.ClientHelloFP != "" {
+			ft.probes.ObserveClientHello(meta.InboundID, p.ClientHelloFP, now)
+		}
+	} else {
+		switch {
+		case p.Proto == ProtoTCP && p.Flags&SYN != 0 && p.Flags&ACK != 0:
+			if f != nil && f.state == stSyn {
+				f.state = stSynAck
+				f.synAckTime = now
+			}
+		case p.Proto == ProtoTCP && p.Flags&RST != 0:
+			if f != nil {
+				if f.state != stEstablished && f.attemptCounted && !f.failCounted {
+					ft.probes.ObserveHandshakeFail(route.InboundID, now)
+				}
+				delete(ft.flows, key)
+				if f.filtered {
+					ft.filteredCount--
+				}
+			}
+			return
+		case p.TLSHandshakeType == 2 || p.TLSContentType == 23:
+			if f != nil && f.state == stAwaitTLS {
+				f.state = stEstablished
+			}
+		case p.QUICLongHeader || p.WGType == 2:
+			if f != nil && f.state == stSyn {
+				f.state = stEstablished
+			}
+		}
+	}
+	if f != nil {
+		f.lastSeen = now
 	}
 }
 
@@ -250,7 +418,7 @@ func (ft *FlowTracker) complete(f *flow, route RouteKey, now time.Time) {
 }
 
 func (ft *FlowTracker) terminate(f *flow, route RouteKey, now time.Time, rst bool) {
-	if f == nil {
+	if f == nil || f.filtered {
 		return
 	}
 	b := ft.bucketFor(route)
@@ -265,6 +433,49 @@ func (ft *FlowTracker) terminate(f *flow, route RouteKey, now time.Time, rst boo
 	if rst && !f.earlyCounted && now.Sub(f.estTime) < EarlyDropWindow && f.payloadBytes < EarlyDropMaxBytes {
 		b.early++
 		f.earlyCounted = true
+	}
+	if f.lastSeen.Before(now) {
+		f.lastSeen = now
+	}
+	ft.finalizeFlow(f)
+}
+
+func (ft *FlowTracker) finalizeFlow(f *flow) {
+	if f == nil || f.filtered || f.flowRecorded || f.state != stEstablished {
+		return
+	}
+	activeDur := f.lastSeen.Sub(f.estTime)
+	qualifiesGoodput := activeDur >= MinActiveDuration && f.downBytes >= MinQualifyingBytes
+	qualifiesRetrans := f.downDataPkts >= HeavyRetransMinPkts
+	if !qualifiesGoodput && !qualifiesRetrans {
+		return
+	}
+	f.flowRecorded = true
+	b := ft.bucketFor(f.route)
+	b.activeFlows++
+
+	throttled := false
+	if qualifiesGoodput {
+		burstKBps := float64(f.burstBytes) / BurstWindowEnd.Seconds() / 1024.0
+		sustainedEnd := activeDur
+		if sustainedEnd > SustainedWindowEnd {
+			sustainedEnd = SustainedWindowEnd
+		}
+		sustainedSec := (sustainedEnd - BurstWindowEnd).Seconds()
+		sustainedKBps := 0.0
+		if sustainedSec > 0 {
+			sustainedKBps = float64(f.sustainedBytes) / sustainedSec / 1024.0
+		}
+		b.goodputSamples = append(b.goodputSamples, sustainedKBps)
+		if burstKBps >= BurstThrottleMinKBps && sustainedKBps < SustainedThrottleMax {
+			throttled = true
+		}
+	}
+	if qualifiesRetrans && float64(f.downRetransPkts)/float64(f.downDataPkts) >= HeavyRetransMinRatio {
+		throttled = true
+	}
+	if throttled {
+		b.throttledFlows++
 	}
 }
 
@@ -288,7 +499,12 @@ func (ft *FlowTracker) Flush(now time.Time) ([]BucketSnapshot, []ProbeEvent) {
 			Route: route, WindowStart: ft.windowStart,
 			Attempts: b.attempts, HandshakeOK: b.ok, HandshakeFail: b.fail, EarlyDrops: b.early,
 			P50: stats.Percentile(b.samples, 50), P95: stats.Percentile(b.samples, 95),
-			Samples: b.samples,
+			Samples:        b.samples,
+			DataPkts:       b.dataPkts,
+			RetransPkts:    b.retransPkts,
+			ActiveFlows:    b.activeFlows,
+			ThrottledFlows: b.throttledFlows,
+			GoodputKBps:    stats.Percentile(b.goodputSamples, 50),
 		})
 	}
 	ft.buckets = make(map[RouteKey]*bucket)
@@ -299,6 +515,17 @@ func (ft *FlowTracker) Flush(now time.Time) ([]BucketSnapshot, []ProbeEvent) {
 func (ft *FlowTracker) sweep(now time.Time) {
 	for key, f := range ft.flows {
 		idle := now.Sub(f.lastSeen)
+		if f.filtered {
+			if f.state != stEstablished && f.attemptCounted && !f.failCounted && idle > HandshakeTimeout {
+				f.failCounted = true
+				ft.probes.ObserveHandshakeFail(f.route.InboundID, now)
+			}
+			if idle > FlowTTL || (f.state == stEstablished && idle > HandshakeTimeout) {
+				delete(ft.flows, key)
+				ft.filteredCount--
+			}
+			continue
+		}
 		if f.state != stEstablished && f.attemptCounted && !f.failCounted && idle > HandshakeTimeout {
 			ft.bucketFor(f.route).fail++
 			f.failCounted = true
@@ -312,6 +539,12 @@ func (ft *FlowTracker) sweep(now time.Time) {
 			now.Sub(f.estTime) >= EarlyDropWindow && idle >= EarlyDropWindow {
 			ft.bucketFor(f.route).early++
 			f.earlyCounted = true
+		}
+		if f.state == stEstablished && !f.flowRecorded {
+			activeDur := f.lastSeen.Sub(f.estTime)
+			if f.finSeen || idle > FlowTTL || activeDur >= SustainedWindowEnd || (activeDur >= MinActiveDuration && idle >= EarlyDropWindow) {
+				ft.finalizeFlow(f)
+			}
 		}
 		if idle > FlowTTL {
 			delete(ft.flows, key)

@@ -141,7 +141,7 @@ func PanelExternalURL(cfg *config.Config) string {
 // RunPanel runs the master-panel daemon. The optional version is displayed in
 // the Telegram dashboard and defaults to the Phase 5 release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.2.0"
+	panelVersion := "v1.1.6"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}
@@ -207,12 +207,14 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	if cfg.Panel.LocalCollect {
 		inbs, _ := store.Inbounds()
 		col = collector.New(nodeID, resolver, metasFor(inbs, nodeID))
+		col.SetCountryFilter(cfg.Collector.TargetCountries, cfg.Collector.IncludeAllCountries)
 		col.OnFlush = func(buckets []collector.BucketSnapshot, events []collector.ProbeEvent, st collector.Stats) {
 			_ = store.MergeBuckets(toStorageBuckets(buckets))
 			_ = store.InsertProbeEvents(toStorageEvents(events))
 			_ = store.UpsertNode(storage.Node{
 				ID: nodeID, Name: nodeID, Addr: "local", LastHeartbeat: time.Now(), Online: true,
 				PortsObserved: st.PortsObserved, PPS: st.PPS, CollectorStatus: st.Status,
+				ScannerPacketsFiltered: st.ScannerPacketsFiltered,
 			})
 		}
 		go func() {
@@ -355,6 +357,7 @@ func RunNode(ctx context.Context, cfg *config.Config) error {
 		})
 	}
 	col := collector.New(cfg.Node.NodeID, resolver, metas)
+	col.SetCountryFilter(cfg.Collector.TargetCountries, cfg.Collector.IncludeAllCountries)
 
 	var mu sync.Mutex
 	var pendingB []storage.Bucket
@@ -411,6 +414,7 @@ func RunNode(ctx context.Context, cfg *config.Config) error {
 			err := client.Push(xuisync.IngestPayload{
 				NodeID: cfg.Node.NodeID, Buckets: b, Probes: p,
 				PPS: st.PPS, PortsObserved: st.PortsObserved, CollectorStatus: st.Status,
+				ScannerPacketsFiltered: st.ScannerPacketsFiltered,
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "push failed (will retry): %v\n", err)
@@ -428,10 +432,13 @@ func toStorageBuckets(bs []collector.BucketSnapshot) []storage.Bucket {
 	for _, b := range bs {
 		out = append(out, storage.Bucket{
 			NodeID: b.Route.NodeID, InboundID: b.Route.InboundID, Port: b.Route.Port,
-			Protocol: b.Route.Protocol, Transport: b.Route.Transport,
+			Protocol: b.Route.Protocol, Transport: b.Route.Transport, Security: b.Route.Security,
 			ASN: b.Route.ASN, ISP: b.Route.ISP, Province: b.Route.Province,
 			WindowStart: b.WindowStart, Attempts: b.Attempts, OK: b.HandshakeOK,
 			Fail: b.HandshakeFail, EarlyDrops: b.EarlyDrops, Samples: b.Samples,
+			DataPkts: b.DataPkts, RetransPkts: b.RetransPkts,
+			ActiveFlows: b.ActiveFlows, ThrottledFlows: b.ThrottledFlows,
+			GoodputKBps: b.GoodputKBps,
 		})
 	}
 	return out
@@ -451,6 +458,12 @@ func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
 	now := time.Now()
 	in := ai.Input{GeneratedAt: now}
 	cells, _ := store.Cells(now.Add(-since))
+	secByKey := map[string]string{}
+	if inbs, err := store.Inbounds(); err == nil {
+		for _, ib := range inbs {
+			secByKey[fmt.Sprintf("%s|%d", ib.NodeID, ib.ID)] = ib.Security
+		}
+	}
 	probes := map[string]int{}
 	if sums, err := store.ProbeSummaries(now.Add(-6 * time.Hour)); err == nil {
 		for _, s := range sums {
@@ -458,16 +471,44 @@ func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
 		}
 	}
 	for _, c := range cells {
-		if c.Attempts == 0 {
+		if c.Attempts == 0 && c.DataPkts == 0 && c.ActiveFlows == 0 {
 			continue
 		}
+		key := fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)
+		sec := c.Security
+		if sec == "" {
+			sec = secByKey[key]
+		}
+		success := 0.0
+		earlyDrop := 0.0
+		if c.Attempts > 0 {
+			success = float64(c.OK) / float64(c.Attempts) * 100
+			earlyDrop = float64(c.EarlyDrops) / float64(c.Attempts) * 100
+		}
+		retransPct := 0.0
+		if c.DataPkts > 0 {
+			retransPct = float64(c.RetransPkts) / float64(c.DataPkts) * 100
+		}
+		throttlePct := 0.0
+		if c.ActiveFlows > 0 {
+			throttlePct = float64(c.ThrottledFlows) / float64(c.ActiveFlows) * 100
+		}
 		in.Routes = append(in.Routes, ai.RouteSummary{
-			ISP: c.ISP, Province: c.Province, NodeID: c.NodeID, InboundID: c.InboundID,
-			Protocol: c.Protocol, Transport: c.Transport,
-			Success:    float64(c.OK) / float64(c.Attempts) * 100,
-			P50:        c.P50,
-			EarlyDrop:  float64(c.EarlyDrops) / float64(c.Attempts) * 100,
-			ProbeScore: probes[fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)],
+			ISP:         geoip.NormalizeISP(c.ASN, c.ISP, ""),
+			Province:    geoip.CleanProvince(c.Province),
+			NodeID:      c.NodeID,
+			InboundID:   c.InboundID,
+			Protocol:    c.Protocol,
+			Transport:   c.Transport,
+			Security:    sec,
+			Success:     success,
+			P50:         c.P50,
+			P95:         c.P95,
+			EarlyDrop:   earlyDrop,
+			RetransPct:  retransPct,
+			ThrottlePct: throttlePct,
+			GoodputKBps: c.GoodputKBps,
+			ProbeScore:  probes[key],
 		})
 	}
 	return in
@@ -535,7 +576,10 @@ func RunAnalysis(store *storage.Store, az *analyzer.Analyzer, notifier *notify.N
 	inbs, _ := store.Inbounds()
 	infos := make([]analyzer.InboundInfo, 0, len(inbs))
 	for _, i := range inbs {
-		infos = append(infos, analyzer.InboundInfo{NodeID: i.NodeID, InboundID: i.ID, Direct: i.Direct, Tag: i.Tag})
+		infos = append(infos, analyzer.InboundInfo{
+			NodeID: i.NodeID, InboundID: i.ID, Direct: i.Direct, Tag: i.Tag,
+			Protocol: i.Protocol, Transport: i.Transport, Security: i.Security,
+		})
 	}
 	probeScores := map[string]int{}
 	if sums, err := store.ProbeSummaries(time.Now().Add(-6 * time.Hour)); err == nil {
@@ -553,8 +597,8 @@ func RunAnalysis(store *storage.Store, az *analyzer.Analyzer, notifier *notify.N
 			ASN: a.ASN, Province: a.Province, Message: notifier.Format(a),
 		}
 		for _, alt := range a.Alternatives {
-			rec.Alternatives = append(rec.Alternatives, fmt.Sprintf("node %s inbound %d (score %.1f, success %.0f%%, RTT %.0fms)",
-				alt.NodeID, alt.InboundID, alt.Score, alt.Success, alt.P50))
+			rec.Alternatives = append(rec.Alternatives, fmt.Sprintf("%s/%d (score %.1f, success %.0f%%, retrans %.1f%%, goodput %.0f KB/s, RTT %.0fms)",
+				alt.NodeID, alt.InboundID, alt.Score, alt.Success, alt.RetransPct, alt.GoodputKBps, alt.P50))
 		}
 		_ = store.InsertAlert(rec)
 		for _, r := range notifier.Send(a) {

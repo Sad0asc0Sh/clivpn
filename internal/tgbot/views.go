@@ -9,8 +9,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"clivpn/internal/analyzer"
 	"clivpn/internal/doctor"
+	"clivpn/internal/geoip"
 	"clivpn/internal/remediate"
+	"clivpn/internal/stats"
 	"clivpn/internal/storage"
 )
 
@@ -182,6 +185,40 @@ func (b *Bot) dashboard(ctx context.Context) (string, *InlineKeyboardMarkup, err
 	return text, mainKeyboard(b.cfg.Language), nil
 }
 
+func stackLabel(protocol, transport, security string) string {
+	parts := make([]string, 0, 3)
+	for _, p := range []string{protocol, transport, security} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
+		return "?+?"
+	}
+	return strings.Join(parts, "+")
+}
+
+func statusBadge(language string, success, earlyDrop, retrans, throttle, score float64) string {
+	if success < 60 || earlyDrop >= 25 || score < 50 {
+		return localized(language, "🔴 مختل", "🔴 Disrupted")
+	}
+	if retrans >= 8 || throttle >= 30 || score < 75 {
+		return localized(language, "🟡 تروتل", "🟡 Throttled")
+	}
+	return localized(language, "🟢 عالی", "🟢 Excellent")
+}
+
+func formatGoodput(activeFlows int, kbps float64) string {
+	if activeFlows == 0 && kbps <= 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%.0f KB/s", kbps)
+}
+
+func cleanCellISPLabel(cell storage.Cell) string {
+	return geoip.FormatISPLabel(geoip.NormalizeISP(cell.ASN, cell.ISP, ""), cell.Province)
+}
+
 func (b *Bot) matrix(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
 	if b.deps.Store == nil {
 		return "", nil, fmt.Errorf("panel store is unavailable")
@@ -190,31 +227,72 @@ func (b *Bot) matrix(ctx context.Context) (string, *InlineKeyboardMarkup, error)
 	if err != nil {
 		return "", nil, err
 	}
-	sort.Slice(cells, func(i, j int) bool {
-		a := cells[i].ISP + cells[i].Province + cells[i].NodeID
-		b := cells[j].ISP + cells[j].Province + cells[j].NodeID
-		if a != b {
-			return a < b
+	secByKey := map[string]string{}
+	if inbounds, err := b.deps.Store.Inbounds(); err == nil {
+		for _, ib := range inbounds {
+			secByKey[fmt.Sprintf("%s|%d", ib.NodeID, ib.ID)] = ib.Security
 		}
-		return cells[i].InboundID < cells[j].InboundID
+	}
+	probeScores := map[string]int{}
+	if sums, err := b.deps.Store.ProbeSummaries(time.Now().Add(-6 * time.Hour)); err == nil {
+		for _, ps := range sums {
+			probeScores[fmt.Sprintf("%s|%d", ps.NodeID, ps.InboundID)] = ps.Score
+		}
+	}
+	type matrixRow struct {
+		ispLabel                                 string
+		cell                                     storage.Cell
+		sec                                      string
+		success, early, retrans, throttle, score float64
+	}
+	rows := make([]matrixRow, 0, len(cells))
+	for _, cell := range cells {
+		ibKey := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
+		sec := cell.Security
+		if sec == "" {
+			sec = secByKey[ibKey]
+		}
+		success, early := percentage(cell.OK, cell.Attempts), percentage(cell.EarlyDrops, cell.Attempts)
+		retrans, throttle := percentage(cell.RetransPkts, cell.DataPkts), percentage(cell.ThrottledFlows, cell.ActiveFlows)
+		score := analyzer.ScoreRoute(analyzer.QualityInput{
+			SuccessPct: success, EarlyDropPct: early, RetransPct: retrans, ThrottlePct: throttle,
+			P50RTT: cell.P50, P95RTT: cell.P95, ProbeScore: probeScores[ibKey],
+		})
+		rows = append(rows, matrixRow{
+			ispLabel: cleanCellISPLabel(cell), cell: cell, sec: sec,
+			success: success, early: early, retrans: retrans, throttle: throttle, score: score,
+		})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].ispLabel != rows[j].ispLabel {
+			return rows[i].ispLabel < rows[j].ispLabel
+		}
+		if rows[i].score != rows[j].score {
+			return rows[i].score > rows[j].score
+		}
+		if rows[i].cell.NodeID != rows[j].cell.NodeID {
+			return rows[i].cell.NodeID < rows[j].cell.NodeID
+		}
+		return rows[i].cell.InboundID < rows[j].cell.InboundID
 	})
 	var out strings.Builder
 	out.WriteString(localized(b.cfg.Language, "<b>📊 ماتریس سلامت — ۱ ساعت اخیر</b>\n", "<b>📊 Health matrix — last hour</b>\n"))
-	out.WriteString("<code>Success% | p50 RTT | EarlyDrop%</code>")
-	if len(cells) == 0 {
+	out.WriteString("<code>Success% | RTT p50 | Retrans% | Throttle% | Goodput | Score</code>")
+	if len(rows) == 0 {
 		out.WriteString("\n\n")
 		out.WriteString(localized(b.cfg.Language, "هنوز داده‌ای ثبت نشده است؛ اولین flush پس از حدود ۶۰ ثانیه انجام می‌شود.", "No telemetry yet. The first flush arrives after about 60 seconds."))
 	}
 	lastRoute := ""
-	for _, cell := range cells {
-		route := cell.ISP + " / " + cell.Province
-		if route != lastRoute {
-			fmt.Fprintf(&out, "\n\n<b>%s</b>", html.EscapeString(route))
-			lastRoute = route
+	for _, r := range rows {
+		if r.ispLabel != lastRoute {
+			fmt.Fprintf(&out, "\n\n<b>%s</b>", html.EscapeString(r.ispLabel))
+			lastRoute = r.ispLabel
 		}
-		success, early := percentage(cell.OK, cell.Attempts), percentage(cell.EarlyDrops, cell.Attempts)
-		fmt.Fprintf(&out, "\n• %s/%d — %s+%s\n  %.0f%% | %.0fms | %.0f%%",
-			html.EscapeString(cell.NodeID), cell.InboundID, html.EscapeString(cell.Protocol), html.EscapeString(cell.Transport), success, cell.P50, early)
+		badge := statusBadge(b.cfg.Language, r.success, r.early, r.retrans, r.throttle, r.score)
+		stack := stackLabel(r.cell.Protocol, r.cell.Transport, r.sec)
+		fmt.Fprintf(&out, "\n• %s <b>%s/%d</b> (%s)\n  %.0f%% | %.0fms | %.1f%% | %.0f%% | %s | %.1f",
+			badge, html.EscapeString(r.cell.NodeID), r.cell.InboundID, html.EscapeString(stack),
+			r.success, r.cell.P50, r.retrans, r.throttle, formatGoodput(r.cell.ActiveFlows, r.cell.GoodputKBps), r.score)
 	}
 	return out.String(), navigationKeyboard(b.cfg.Language, "matrix"), nil
 }
@@ -226,24 +304,26 @@ func percentage(value, total int) float64 {
 	return float64(value) / float64(total) * 100
 }
 
-func qualityScore(success, p50, early float64) float64 {
-	return success - 0.1*p50 - 2*early
-}
-
 type speedRow struct {
-	isp, province       string
-	nodeID              string
-	inboundID           int
-	protocol, transport string
-	success, p50, early float64
-	score               float64
+	ispLabel                                 string
+	nodeID                                   string
+	inboundID                                int
+	protocol, transport, security            string
+	activeFlows                              int
+	success, p50, early, retrans, throttle   float64
+	goodputKBps                              float64
+	score                                    float64
 }
 
 type protocolSummary struct {
-	name                       string
-	attempts, ok, earlyDrops   int
-	weightedP50, weightedTotal float64
-	isps                       map[string]bool
+	name                                       string
+	attempts, ok, earlyDrops                   int
+	dataPkts, retransPkts                      int
+	activeFlows, throttledFlows                int
+	weightedP50, weightedP95, weightedTotal    float64
+	goodputs                                   []float64
+	maxProbeScore                              int
+	isps                                       map[string]bool
 }
 
 func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
@@ -259,39 +339,75 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 		return "", nil, err
 	}
 	direct := map[string]bool{}
+	secByKey := map[string]string{}
 	for _, inbound := range inbounds {
+		k := fmt.Sprintf("%s|%d", inbound.NodeID, inbound.ID)
+		secByKey[k] = inbound.Security
 		if inbound.Direct {
-			direct[fmt.Sprintf("%s|%d", inbound.NodeID, inbound.ID)] = true
+			direct[k] = true
+		}
+	}
+	probeScores := map[string]int{}
+	if sums, err := b.deps.Store.ProbeSummaries(time.Now().Add(-6 * time.Hour)); err == nil {
+		for _, ps := range sums {
+			probeScores[fmt.Sprintf("%s|%d", ps.NodeID, ps.InboundID)] = ps.Score
 		}
 	}
 	best := map[string]speedRow{}
 	aggregates := map[string]*protocolSummary{}
 	for _, cell := range cells {
-		if cell.Attempts == 0 || !direct[fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)] {
+		ibKey := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
+		if !direct[ibKey] || (cell.Attempts == 0 && cell.DataPkts == 0 && cell.ActiveFlows == 0) {
 			continue
 		}
+		sec := cell.Security
+		if sec == "" {
+			sec = secByKey[ibKey]
+		}
 		success, early := percentage(cell.OK, cell.Attempts), percentage(cell.EarlyDrops, cell.Attempts)
+		retrans, throttle := percentage(cell.RetransPkts, cell.DataPkts), percentage(cell.ThrottledFlows, cell.ActiveFlows)
+		ps := probeScores[ibKey]
+		score := analyzer.ScoreRoute(analyzer.QualityInput{
+			SuccessPct: success, EarlyDropPct: early, RetransPct: retrans, ThrottlePct: throttle,
+			P50RTT: cell.P50, P95RTT: cell.P95, ProbeScore: ps,
+		})
+		ispLabel := cleanCellISPLabel(cell)
 		row := speedRow{
-			isp: cell.ISP, province: cell.Province, nodeID: cell.NodeID, inboundID: cell.InboundID,
-			protocol: cell.Protocol, transport: cell.Transport,
-			success: success, p50: cell.P50, early: early, score: qualityScore(success, cell.P50, early),
+			ispLabel: ispLabel, nodeID: cell.NodeID, inboundID: cell.InboundID,
+			protocol: cell.Protocol, transport: cell.Transport, security: sec,
+			activeFlows: cell.ActiveFlows, success: success, p50: cell.P50, early: early,
+			retrans: retrans, throttle: throttle, goodputKBps: cell.GoodputKBps, score: score,
 		}
-		routeKey := cell.ISP + " / " + cell.Province
-		if current, ok := best[routeKey]; !ok || row.score > current.score {
-			best[routeKey] = row
+		if current, ok := best[ispLabel]; !ok || row.score > current.score {
+			best[ispLabel] = row
 		}
-		protocol := cell.Protocol + "+" + cell.Transport
-		aggregate := aggregates[protocol]
+		stack := stackLabel(cell.Protocol, cell.Transport, sec)
+		aggregate := aggregates[stack]
 		if aggregate == nil {
-			aggregate = &protocolSummary{name: protocol, isps: map[string]bool{}}
-			aggregates[protocol] = aggregate
+			aggregate = &protocolSummary{name: stack, isps: map[string]bool{}}
+			aggregates[stack] = aggregate
 		}
 		aggregate.attempts += cell.Attempts
 		aggregate.ok += cell.OK
 		aggregate.earlyDrops += cell.EarlyDrops
-		aggregate.weightedP50 += cell.P50 * float64(cell.Attempts)
-		aggregate.weightedTotal += float64(cell.Attempts)
-		aggregate.isps[routeKey] = true
+		aggregate.dataPkts += cell.DataPkts
+		aggregate.retransPkts += cell.RetransPkts
+		aggregate.activeFlows += cell.ActiveFlows
+		aggregate.throttledFlows += cell.ThrottledFlows
+		weight := float64(cell.Attempts)
+		if weight == 0 {
+			weight = 1
+		}
+		aggregate.weightedP50 += cell.P50 * weight
+		aggregate.weightedP95 += cell.P95 * weight
+		aggregate.weightedTotal += weight
+		if cell.GoodputKBps > 0 {
+			aggregate.goodputs = append(aggregate.goodputs, cell.GoodputKBps)
+		}
+		if ps > aggregate.maxProbeScore {
+			aggregate.maxProbeScore = ps
+		}
+		aggregate.isps[ispLabel] = true
 	}
 	rows := make([]speedRow, 0, len(best))
 	for _, row := range best {
@@ -301,21 +417,29 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 		if rows[i].score != rows[j].score {
 			return rows[i].score > rows[j].score
 		}
-		return rows[i].isp+rows[i].province < rows[j].isp+rows[j].province
+		return rows[i].ispLabel < rows[j].ispLabel
 	})
 	type aggregateRow struct {
-		name                string
-		success, p50, early float64
-		score               float64
-		isps                int
+		name                                string
+		activeFlows                         int
+		success, p50, early, retrans, throt float64
+		goodputKBps, score                  float64
+		isps                                int
 	}
 	summaries := make([]aggregateRow, 0, len(aggregates))
 	for _, aggregate := range aggregates {
 		success, early := percentage(aggregate.ok, aggregate.attempts), percentage(aggregate.earlyDrops, aggregate.attempts)
+		retrans, throt := percentage(aggregate.retransPkts, aggregate.dataPkts), percentage(aggregate.throttledFlows, aggregate.activeFlows)
 		p50 := aggregate.weightedP50 / aggregate.weightedTotal
+		p95 := aggregate.weightedP95 / aggregate.weightedTotal
+		score := analyzer.ScoreRoute(analyzer.QualityInput{
+			SuccessPct: success, EarlyDropPct: early, RetransPct: retrans, ThrottlePct: throt,
+			P50RTT: p50, P95RTT: p95, ProbeScore: aggregate.maxProbeScore,
+		})
 		summaries = append(summaries, aggregateRow{
-			name: aggregate.name, success: success, p50: p50, early: early,
-			score: qualityScore(success, p50, early), isps: len(aggregate.isps),
+			name: aggregate.name, activeFlows: aggregate.activeFlows,
+			success: success, p50: p50, early: early, retrans: retrans, throt: throt,
+			goodputKBps: stats.Percentile(aggregate.goodputs, 50), score: score, isps: len(aggregate.isps),
 		})
 	}
 	sort.Slice(summaries, func(i, j int) bool {
@@ -326,24 +450,27 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 	})
 	var out strings.Builder
 	out.WriteString(localized(b.cfg.Language,
-		"<b>⚡ مقایسه Direct پروتکل/ترنسپورت — ۱ ساعت اخیر</b>\n<code>Score = Success - 0.1×p50 - 2×EarlyDrop</code>",
-		"<b>⚡ Direct protocol/transport comparison — last hour</b>\n<code>Score = Success - 0.1×p50 - 2×EarlyDrop</code>"))
+		"<b>⚡ مقایسه Direct پروتکل/ترنسپورت — ۱ ساعت اخیر</b>\n<code>Success% | RTT p50 | Retrans% | Throttle% | Goodput | Score</code>",
+		"<b>⚡ Direct protocol/transport comparison — last hour</b>\n<code>Success% | RTT p50 | Retrans% | Throttle% | Goodput | Score</code>"))
 	if len(rows) == 0 {
 		out.WriteString("\n\n")
 		out.WriteString(localized(b.cfg.Language, "داده Direct کافی برای مقایسه وجود ندارد.", "No Direct telemetry is available for comparison."))
 	}
-	out.WriteString(localized(b.cfg.Language, "\n\n<b>بهترین مسیر هر ISP/استان</b>", "\n\n<b>Best route per ISP/province</b>"))
+	out.WriteString(localized(b.cfg.Language, "\n\n<b>بهترین مسیر هر ISP</b>", "\n\n<b>Best route per ISP</b>"))
 	for _, row := range rows {
-		fmt.Fprintf(&out, "\n\n<b>%s / %s</b>\n%s — %s/%d\nSuccess %.0f%% | p50 %.0fms | EarlyDrop %.0f%% | Score %.1f",
-			html.EscapeString(row.isp), html.EscapeString(row.province),
-			html.EscapeString(row.protocol+"+"+row.transport), html.EscapeString(row.nodeID), row.inboundID,
-			row.success, row.p50, row.early, row.score)
+		badge := statusBadge(b.cfg.Language, row.success, row.early, row.retrans, row.throttle, row.score)
+		stack := stackLabel(row.protocol, row.transport, row.security)
+		fmt.Fprintf(&out, "\n\n<b>%s</b>\n%s <b>%s/%d</b> (%s)\nSuccess %.0f%% | p50 %.0fms | Retrans %.1f%% | Throttle %.0f%% | %s | Score %.1f",
+			html.EscapeString(row.ispLabel), badge, html.EscapeString(row.nodeID), row.inboundID, html.EscapeString(stack),
+			row.success, row.p50, row.retrans, row.throttle, formatGoodput(row.activeFlows, row.goodputKBps), row.score)
 	}
 	if len(summaries) > 0 {
 		out.WriteString(localized(b.cfg.Language, "\n\n<b>جمع‌بندی کارایی پروتکل‌ها بین ISPها</b>\np50 میانگین وزنی مسیرهاست.", "\n\n<b>Protocol efficiency across ISPs</b>\np50 is attempt-weighted across routes."))
 		for i, summary := range summaries {
-			fmt.Fprintf(&out, "\n%d. <b>%s</b> — Score %.1f\nSuccess %.0f%% | p50~%.0fms | EarlyDrop %.0f%% | ISPs %d",
-				i+1, html.EscapeString(summary.name), summary.score, summary.success, summary.p50, summary.early, summary.isps)
+			badge := statusBadge(b.cfg.Language, summary.success, summary.early, summary.retrans, summary.throt, summary.score)
+			fmt.Fprintf(&out, "\n%d. %s <b>%s</b> — Score %.1f\nSuccess %.0f%% | p50~%.0fms | Retrans %.1f%% | Throttle %.0f%% | %s | ISPs %d",
+				i+1, badge, html.EscapeString(summary.name), summary.score, summary.success, summary.p50, summary.retrans, summary.throt,
+				formatGoodput(summary.activeFlows, summary.goodputKBps), summary.isps)
 		}
 	}
 	return out.String(), navigationKeyboard(b.cfg.Language, "speed"), nil
@@ -363,7 +490,7 @@ func (b *Bot) probes(ctx context.Context) (string, *InlineKeyboardMarkup, error)
 	}
 	labels := map[string]string{}
 	for _, inbound := range inbounds {
-		labels[fmt.Sprintf("%s|%d", inbound.NodeID, inbound.ID)] = inbound.Protocol + "+" + inbound.Transport
+		labels[fmt.Sprintf("%s|%d", inbound.NodeID, inbound.ID)] = stackLabel(inbound.Protocol, inbound.Transport, inbound.Security)
 	}
 	sort.Slice(summaries, func(i, j int) bool { return summaries[i].Score > summaries[j].Score })
 	var out strings.Builder
@@ -415,8 +542,10 @@ func (b *Bot) nodes(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 		if node.LastHeartbeat.Unix() > 0 {
 			heartbeat = fmt.Sprintf("%ds", now-node.LastHeartbeat.Unix())
 		}
-		fmt.Fprintf(&out, "\n\n<b>%s</b> — %s\nHeartbeat: %s | Ports: %d | %.1f pkt/s\n%s",
-			html.EscapeString(node.ID), status, heartbeat, node.PortsObserved, node.PPS, html.EscapeString(node.CollectorStatus))
+		fmt.Fprintf(&out, "\n\n<b>%s</b> — %s\nHeartbeat: %s | Ports: %d | %.1f pkt/s | %s: %d\n%s",
+			html.EscapeString(node.ID), status, heartbeat, node.PortsObserved, node.PPS,
+			localized(b.cfg.Language, "اسکنر فیلترشده", "Scanner filtered"), node.ScannerPacketsFiltered,
+			html.EscapeString(node.CollectorStatus))
 	}
 	return out.String(), navigationKeyboard(b.cfg.Language, "nodes"), nil
 }
@@ -437,9 +566,14 @@ func (b *Bot) alerts(ctx context.Context) (string, *InlineKeyboardMarkup, error)
 	}
 	for _, record := range records {
 		firstLine, _, _ := strings.Cut(record.Message, "\n")
-		fmt.Fprintf(&out, "\n\n<b>%s</b> — %s\n%s/%d | AS%d / %s\n%s",
+		isp := geoip.NormalizeISP(record.ASN, "", "")
+		if isp == "unknown" && record.ASN != 0 {
+			isp = fmt.Sprintf("AS%d", record.ASN)
+		}
+		loc := geoip.FormatISPLabel(isp, record.Province)
+		fmt.Fprintf(&out, "\n\n<b>%s</b> — %s\n%s/%d | %s\n%s",
 			html.EscapeString(record.Kind), record.Time.Format("2006-01-02 15:04:05"),
-			html.EscapeString(record.NodeID), record.InboundID, record.ASN, html.EscapeString(record.Province), html.EscapeString(firstLine))
+			html.EscapeString(record.NodeID), record.InboundID, html.EscapeString(loc), html.EscapeString(firstLine))
 	}
 	return out.String(), navigationKeyboard(b.cfg.Language, "alerts"), nil
 }

@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"clivpn/internal/geoip"
 )
 
 // Config mirrors the ai: section of config.yaml.
@@ -30,16 +32,21 @@ type Config struct {
 // RouteSummary is one anonymized aggregated route row. It deliberately has no
 // field capable of carrying a raw IP, UUID, key, or credential.
 type RouteSummary struct {
-	ISP        string  `json:"isp"`
-	Province   string  `json:"province"`
-	NodeID     string  `json:"node"`
-	InboundID  int     `json:"inbound"`
-	Protocol   string  `json:"protocol"`
-	Transport  string  `json:"transport"`
-	Success    float64 `json:"success_pct"`
-	P50        float64 `json:"p50_rtt_ms"`
-	EarlyDrop  float64 `json:"early_drop_pct"`
-	ProbeScore int     `json:"probe_score"`
+	ISP         string  `json:"isp"`
+	Province    string  `json:"province,omitempty"`
+	NodeID      string  `json:"node"`
+	InboundID   int     `json:"inbound"`
+	Protocol    string  `json:"protocol"`
+	Transport   string  `json:"transport"`
+	Security    string  `json:"security,omitempty"`
+	Success     float64 `json:"success_pct"`
+	P50         float64 `json:"p50_rtt_ms"`
+	P95         float64 `json:"p95_rtt_ms,omitempty"`
+	EarlyDrop   float64 `json:"early_drop_pct"`
+	RetransPct  float64 `json:"retrans_pct"`
+	ThrottlePct float64 `json:"throttle_pct"`
+	GoodputKBps float64 `json:"goodput_kbps"`
+	ProbeScore  int     `json:"probe_score"`
 }
 
 // Input is the full anonymized snapshot handed to the model.
@@ -68,8 +75,9 @@ func Sanitize(in Input) Input {
 	out := Input{GeneratedAt: in.GeneratedAt, Routes: make([]RouteSummary, len(in.Routes))}
 	for i, r := range in.Routes {
 		r.ISP = redact(r.ISP)
-		r.Province = redact(r.Province)
+		r.Province = geoip.CleanProvince(redact(r.Province))
 		r.NodeID = redact(r.NodeID)
+		r.Security = redact(r.Security)
 		out.Routes[i] = r
 	}
 	return out
@@ -116,17 +124,20 @@ func (a *Advisor) endpoint() string {
 
 func systemPrompt(lang string) string {
 	if lang == "en" {
-		return "You are a network anti-DPI advisor for a 3x-ui proxy panel. " +
-			"Given anonymized aggregated route metrics (ISP/province, protocol/transport, success%, p50 RTT, early-drop%, probe score), " +
-			"produce a concise actionable analysis: which Direct protocols/transports perform best per ISP, " +
-			"which inbounds show DPI/probing risk (probe score >= 40), and concrete parameter changes " +
-			"(port rotation, REALITY target/SNI swap, transport switch). Never invent raw IPs or credentials. Be brief."
+		return "You are a network anti-DPI advisor for a 3x-ui proxy panel serving Iranian ISPs. " +
+			"Given anonymized aggregated route metrics (ISP/province, protocol/transport/security [reality/tls/none], " +
+			"success%, p50/p95 RTT, early-drop%, retrans_pct, throttle_pct, goodput_kbps, probe_score), " +
+			"produce a concise actionable analysis: identify which exact Direct protocol+transport+security stack performs best per ISP, " +
+			"pinpoint routes suffering mid-stream DPI packet loss (retrans_pct >= 8%) or burst-then-throttle capping (throttle_pct >= 30% or low goodput_kbps) even if handshake success is 100%, " +
+			"highlight inbounds with probing risk (probe_score >= 40), and suggest concrete changes " +
+			"(port rotation, REALITY target/SNI swap, transport switch e.g. tcp -> xhttp/ws). Never invent raw IPs or credentials. Be brief."
 	}
-	return "شما مشاور ضد-DPI شبکه برای پنل 3x-ui هستید. " +
-		"با دریافت متریک‌های تجمیعی و ناشناس مسیرها (ISP/استان، پروتکل/ترنسپورت، درصد موفقیت، RTT p50، افت زودهنگام، امتیاز probing)، " +
-		"یک تحلیل کوتاه و عملی ارائه دهید: کدام پروتکل/ترنسپورت Direct برای هر ISP بهترین عملکرد را دارد، " +
-		"کدام اینباندها ریسک DPI/probing دارند (امتیاز >= 40)، و تغییرات مشخص پارامترها " +
-		"(چرخش پورت، تعویض هدف/SNI REALITY، تغییر ترنسپورت). هرگز IP خام یا اعتبارنامه جعل نکنید. مختصر باشید."
+	return "شما مشاور ضد-DPI شبکه برای پنل 3x-ui و ISPهای ایران هستید. " +
+		"با دریافت متریک‌های تجمیعی و ناشناس مسیرها (ISP/استان، پروتکل/ترنسپورت/امنیت [reality/tls/none]، درصد موفقیت هندشیک، RTT p50/p95، افت زودهنگام، retrans_pct، throttle_pct، goodput_kbps و امتیاز probing)، " +
+		"یک تحلیل کوتاه و عملی ارائه دهید: مشخص کنید دقیقاً کدام ترکیب پروتکل+ترنسپورت+امنیت Direct برای هر ISP بهترین سرعت واقعی را دارد، " +
+		"کدام مسیرها با وجود موفقیت ۱۰۰٪ هندشیک دچار افت بسته بین مسیر (retrans_pct >= 8%) یا تروتل DPI (throttle_pct >= 30% یا کاهش goodput_kbps) شده‌اند، " +
+		"کدام اینباندها ریسک probing دارند (امتیاز >= 40)، و تغییرات مشخص پارامترها " +
+		"(چرخش پورت، تعویض هدف/SNI REALITY، تغییر ترنسپورت مثل tcp به xhttp/ws). هرگز IP خام یا اعتبارنامه جعل نکنید. مختصر باشید."
 }
 
 // Analyze sends the anonymized snapshot and returns the model's analysis text.
@@ -189,8 +200,7 @@ func (a *Advisor) Analyze(ctx context.Context, in Input) (string, error) {
 // DemoAnalysis is a canned fixture for `clivpn ai-analyze --demo`.
 func DemoAnalysis() string {
 	return `تحلیل مسیرها (نمونه):
-• برای AS197207 (Tehran) بهترین عملکرد: vless+ws روی master/2 (موفقیت 88%، RTT 60ms).
-• برای AS44244 (Tehran): vless+tcp روی master/1 افت کرده (موفقیت 55%، افت زودهنگام 18%) — احتمال DPI.
-• ریسک probing: master/1 امتیاز 60 (>=40) → چرخش پورت به 2087 و تعویض هدف REALITY به www.cloudflare.com:443 توصیه می‌شود.
-• اقدام پیشنهادی: برای AS44244 ترنسپورت ws را جایگزین tcp کنید؛ اینباند master/2 را به عنوان جایگزین سالم نگه دارید.`
+• برای MCI (همراه اول) — Tehran بهترین عملکرد: vless+xhttp+reality روی master/44 (موفقیت 100%، Retrans 0.4%، Throttle 0%، Goodput 480 KB/s، RTT 42ms).
+• برای Irancell (ایرانسل) — Tehran: vless+tcp+reality روی master/1 با وجود موفقیت 100% دچار تروتل DPI است (Retrans 11.2%، Throttle 50%، Goodput 24 KB/s) → انتقال کاربران به vless+xhttp+reality یا vless+ws+tls توصیه می‌شود.
+• ریسک probing: master/1 امتیاز 60 (>=40) → چرخش پورت به 2087 و تعویض هدف REALITY به www.cloudflare.com:443 توصیه می‌شود.`
 }

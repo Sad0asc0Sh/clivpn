@@ -7,11 +7,13 @@ import (
 )
 
 func TestAlertsTable(t *testing.T) {
-	out := AlertsTable(DemoAlerts(), time.Now())
+	alerts := DemoAlerts()
+	alerts[0].Kind = "DPI_THROTTLING"
+	out := AlertsTable(alerts, time.Now())
 	t.Logf("sample `clivpn alerts` output:\n%s", out)
-	for _, want := range []string{"ROUTE_DISRUPTED", "NETWORK_OUTAGE", "PROBING_WARNING", "RECOVERED", "AS44244 (Tehran)", "1 alternatives", Red, Green} {
+	for _, want := range []string{"DPI_THROTTLING", "NETWORK_OUTAGE", "PROBING_WARNING", "RECOVERED", "Irancell (ایرانسل) — Tehran", "1 alternatives", Red, Yellow, Green} {
 		if !strings.Contains(out, want) {
-			t.Fatalf("alerts table missing %q", want)
+			t.Fatalf("alerts table missing %q\n%s", want, out)
 		}
 	}
 }
