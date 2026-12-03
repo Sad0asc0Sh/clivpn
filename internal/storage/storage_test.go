@@ -229,3 +229,30 @@ func TestPhase5ToPhase6SchemaMigration(t *testing.T) {
 		t.Fatalf("node scanner_packets_filtered not saved: %+v", nodes2)
 	}
 }
+
+func TestDeleteUnknownISPMetrics(t *testing.T) {
+	s := openTest(t)
+	w := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	if err := s.MergeBuckets([]Bucket{
+		{NodeID: "node-2", InboundID: 1, Port: 443, Protocol: "vless", Transport: "tcp", ASN: 0, ISP: "unknown", Province: "unknown", WindowStart: w, Attempts: 10, OK: 10},
+		{NodeID: "node-2", InboundID: 2, Port: 8443, Protocol: "vless", Transport: "ws", ASN: 0, ISP: "Unknown", Province: "", WindowStart: w, Attempts: 5, OK: 5},
+		{NodeID: "node-2", InboundID: 3, Port: 2053, Protocol: "vless", Transport: "xhttp", ASN: 0, ISP: "", Province: "", WindowStart: w, Attempts: 3, OK: 3},
+		{NodeID: "master", InboundID: 44, Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality", ASN: 197207, ISP: "MCI (همراه اول)", Province: "Tehran", WindowStart: w, Attempts: 20, OK: 20},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := s.DeleteUnknownISPMetrics()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 3 {
+		t.Fatalf("deleted = %d, want 3", deleted)
+	}
+	cells, err := s.Cells(w.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cells) != 1 || cells[0].ISP != "MCI (همراه اول)" {
+		t.Fatalf("expected only real ISP row to remain, got: %+v", cells)
+	}
+}

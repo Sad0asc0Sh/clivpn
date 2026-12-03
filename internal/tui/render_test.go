@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"clivpn/internal/storage"
 )
 
 func TestMatrixRendering(t *testing.T) {
@@ -95,5 +97,28 @@ func TestNodesOverview(t *testing.T) {
 	out2 := Nodes(stale, now.Unix())
 	if !strings.Contains(out2, "offline") {
 		t.Fatal("stale heartbeat must show offline")
+	}
+}
+
+func TestMatrixAndSpeedHideUnknownAndZeroGoodputShowsDash(t *testing.T) {
+	cells := append(DemoCells(), storage.Cell{
+		ASN: 0, ISP: "unknown", Province: "unknown", NodeID: "node-2", InboundID: 1,
+		Protocol: "vless", Transport: "tcp", Security: "reality",
+		Attempts: 10, OK: 10, ActiveFlows: 1, GoodputKBps: 0, P50: 40,
+	}, storage.Cell{
+		ASN: 43754, ISP: "Asiatech (آسیاتک)", Province: "", NodeID: "master", InboundID: 44,
+		Protocol: "vless", Transport: "xhttp", Security: "reality",
+		Attempts: 10, OK: 10, ActiveFlows: 1, GoodputKBps: 0, P50: 40,
+	})
+	mat := Matrix(cells)
+	if strings.Contains(mat, "unknown") {
+		t.Fatalf("Matrix must hide unknown ISP when real ISPs exist:\n%s", mat)
+	}
+	if strings.Contains(mat, " 0 KB/s ") {
+		t.Fatalf("Matrix must display '-' instead of '0 KB/s':\n%s", mat)
+	}
+	spd := SpeedRanking(BuildSpeedRows(cells, DemoInbounds()))
+	if strings.Contains(spd, "unknown") || strings.Contains(spd, " 0 KB/s ") {
+		t.Fatalf("SpeedRanking must hide unknown ISP and show '-' for zero goodput:\n%s", spd)
 	}
 }

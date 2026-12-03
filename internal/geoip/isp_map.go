@@ -106,6 +106,12 @@ func CleanProvince(province string) string {
 	return p
 }
 
+// IsUnknownISP reports whether an ISP label is empty or "unknown".
+func IsUnknownISP(isp string) bool {
+	s := strings.TrimSpace(isp)
+	return s == "" || strings.EqualFold(s, "unknown")
+}
+
 // FormatISPLabel formats a clean ISP + optional province label, omitting the
 // province entirely when empty or "unknown".
 func FormatISPLabel(isp, province string) string {

@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -298,6 +299,10 @@ func TestBurstThenThrottleAndHealthyGoodput(t *testing.T) {
 		ft.HandlePacket(tcpS2CSeqPort(ts, 50010, seq, ACK, slowChunk))
 		seq += uint32(len(slowChunk))
 	}
+	// Inject 2 retransmitted segments in phase B confirming DPI packet loss alongside collapse.
+	retransSeq := seq - uint32(len(slowChunk))
+	ft.HandlePacket(tcpS2CSeqPort(t0.Add(13*time.Second+20*time.Millisecond), 50010, retransSeq, ACK, slowChunk))
+	ft.HandlePacket(tcpS2CSeqPort(t0.Add(13*time.Second+40*time.Millisecond), 50010, retransSeq, ACK, slowChunk))
 	ft.HandlePacket(tcpS2CSeqPort(t0.Add(13*time.Second+90*time.Millisecond), 50010, seq, FIN|ACK, nil))
 
 	out, _ := ft.Flush(t0.Add(2 * time.Minute))
@@ -308,8 +313,8 @@ func TestBurstThenThrottleAndHealthyGoodput(t *testing.T) {
 	if b.ActiveFlows != 1 || b.ThrottledFlows != 1 {
 		t.Fatalf("burst-then-throttle not flagged: %+v", b)
 	}
-	if b.GoodputKBps < 9.5 || b.GoodputKBps > 10.5 {
-		t.Fatalf("GoodputKBps = %.2f, want ~10.0", b.GoodputKBps)
+	if b.GoodputKBps < 11.0 || b.GoodputKBps > 13.0 {
+		t.Fatalf("GoodputKBps = %.2f, want ~12.0", b.GoodputKBps)
 	}
 
 	// Flow 2 (port 50011): Healthy sustained 300 KB/s flow must NOT be flagged as throttled.
@@ -385,4 +390,217 @@ func TestScannerCountryIsolationStillDetectsProbes(t *testing.T) {
 	if replays != 1 || bursts != 1 || score != 40 || len(events) != 2 {
 		t.Fatalf("filtered scanner traffic must still trigger ProbeDetector: score=%d replays=%d bursts=%d events=%+v", score, replays, bursts, events)
 	}
+}
+
+func TestHysteria2BidirectionalUDPHandshakeAndTimeout(t *testing.T) {
+	metas := []InboundMeta{
+		{NodeID: "master", InboundID: 3, Port: 4433, Protocol: "hysteria", Transport: "hysteria", Security: "tls"},
+		{NodeID: "master", InboundID: 4, Port: 4434, Protocol: "hysteria2", Transport: "udp", Security: "tls"},
+		{NodeID: "master", InboundID: 5, Port: 51820, Protocol: "wireguard", Transport: "udp", Security: "none"},
+	}
+	ft := NewFlowTracker(metas, testResolver, NewProbeDetector("master"))
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ft.Flush(t0)
+
+	// 1) Obfuscated Hysteria2 UDP packet (non-QUIC header) -> bidirectional reply at +45ms -> 100% success, ~45ms RTT, plus 80KB over 2.5s.
+	obfReq := []byte{0x42, 0x99, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66}
+	obfResp := []byte{0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc}
+	c1, _ := Parse(buildUDPFrame(clientIP, serverIP, 51000, 4434, obfReq), t0)
+	s1, _ := Parse(buildUDPFrame(serverIP, clientIP, 4434, 51000, obfResp), t0.Add(45*time.Millisecond))
+	ft.HandlePacket(c1)
+	ft.HandlePacket(s1)
+	udpChunk := make([]byte, 8*1024)
+	for i := 1; i <= 10; i++ {
+		ts := t0.Add(45*time.Millisecond + time.Duration(i*250)*time.Millisecond)
+		pkt, _ := Parse(buildUDPFrame(serverIP, clientIP, 4434, 51000, udpChunk), ts)
+		ft.HandlePacket(pkt)
+	}
+
+	// 2) Blocked one-way Hysteria UDP (client retries at +2s, zero server reply) -> fails after 5s.
+	bc1, _ := Parse(buildUDPFrame(clientIP, serverIP, 51001, 4433, obfReq), t0)
+	bc2, _ := Parse(buildUDPFrame(clientIP, serverIP, 51001, 4433, obfReq), t0.Add(2*time.Second))
+	ft.HandlePacket(bc1)
+	ft.HandlePacket(bc2)
+
+	// 3) WireGuard inbound: random non-WG UDP packet is ignored, while WGType 1+2 succeeds.
+	wgNoise, _ := Parse(buildUDPFrame(clientIP, serverIP, 51002, 51820, obfReq), t0)
+	ft.HandlePacket(wgNoise)
+	wgInit := make([]byte, 148)
+	binary.LittleEndian.PutUint32(wgInit[0:4], 1)
+	wgResp := make([]byte, 92)
+	binary.LittleEndian.PutUint32(wgResp[0:4], 2)
+	w1, _ := Parse(buildUDPFrame(clientIP, serverIP, 51003, 51820, wgInit), t0)
+	w2, _ := Parse(buildUDPFrame(serverIP, clientIP, 51820, 51003, wgResp), t0.Add(30*time.Millisecond))
+	ft.HandlePacket(w1)
+	ft.HandlePacket(w2)
+
+	ft.Flush(t0.Add(6 * time.Second))
+	out, _ := ft.Flush(t0.Add(2 * time.Minute))
+	byPort := map[uint16]BucketSnapshot{}
+	for _, b := range out {
+		byPort[b.Route.Port] = b
+	}
+	hy2 := byPort[4434]
+	if hy2.Attempts != 1 || hy2.HandshakeOK != 1 || hy2.HandshakeFail != 0 || hy2.P50 < 44.9 || hy2.P50 > 45.1 {
+		t.Fatalf("hysteria2 handshake/RTT wrong: %+v", hy2)
+	}
+	if hy2.GoodputKBps < 30.0 || hy2.GoodputKBps > 34.0 {
+		t.Fatalf("hysteria2 GoodputKBps = %.2f, want ~32.0", hy2.GoodputKBps)
+	}
+	hy1 := byPort[4433]
+	if hy1.Attempts != 1 || hy1.HandshakeOK != 0 || hy1.HandshakeFail != 1 {
+		t.Fatalf("one-way blocked hysteria must fail: %+v", hy1)
+	}
+	wg := byPort[51820]
+	if wg.Attempts != 1 || wg.HandshakeOK != 1 || wg.P50 < 29.9 || wg.P50 > 30.1 {
+		t.Fatalf("wireguard handshake regression: %+v", wg)
+	}
+}
+
+func TestIdleTabAfterFastBurstNotThrottledAndNoZeroGoodput(t *testing.T) {
+	ft := NewFlowTracker(testMetas(), testResolver, NewProbeDetector("master"))
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ft.Flush(t0)
+
+	// Flow A (inbound 1, port 443): 500KB burst in [0..2.5s], then idle until FIN at +15s (0 retrans, 0 phase-B bytes).
+	seq := establishFlow(ft, t0, 50030, 30000)
+	burstChunk := make([]byte, 25*1024)
+	for i := 0; i < 20; i++ {
+		ts := t0.Add(90*time.Millisecond + time.Duration(i+1)*125*time.Millisecond)
+		ft.HandlePacket(tcpS2CSeqPort(ts, 50030, seq, ACK, burstChunk))
+		seq += uint32(len(burstChunk))
+	}
+	ft.HandlePacket(tcpS2CSeqPort(t0.Add(15*time.Second), 50030, seq, FIN|ACK, nil))
+
+	// Flow B (inbound 2, port 8443): 100KB burst in [0..0.8s] (< 2s), then idle until FIN at +15s.
+	ft.HandlePacket(tcpC2SSeqPort(t0, 50031, 8443, 1, SYN, nil))
+	ft.HandlePacket(tcpS2CSeqPortCustom(t0.Add(20*time.Millisecond), 8443, 50031, 1, SYN|ACK, nil))
+	ft.HandlePacket(tcpC2SSeqPort(t0.Add(50*time.Millisecond), 50031, 8443, 2, ACK, nil))
+	ft.HandlePacket(tcpC2SSeqPort(t0.Add(60*time.Millisecond), 50031, 8443, 2, ACK, clientHello(make([]byte, 32))))
+	sh := serverHello()
+	ft.HandlePacket(tcpS2CSeqPortCustom(t0.Add(90*time.Millisecond), 8443, 50031, 2, ACK, sh))
+	seqB := uint32(2 + len(sh))
+	for i := 0; i < 4; i++ {
+		ts := t0.Add(90*time.Millisecond + time.Duration(i+1)*200*time.Millisecond)
+		ft.HandlePacket(tcpS2CSeqPortCustom(ts, 8443, 50031, seqB, ACK, burstChunk))
+		seqB += uint32(len(burstChunk))
+	}
+	ft.HandlePacket(tcpS2CSeqPortCustom(t0.Add(15*time.Second), 8443, 50031, seqB, FIN|ACK, nil))
+
+	out, _ := ft.Flush(t0.Add(2 * time.Minute))
+	byPort := map[uint16]BucketSnapshot{}
+	for _, b := range out {
+		byPort[b.Route.Port] = b
+	}
+	b1 := byPort[443]
+	if b1.ThrottledFlows != 0 {
+		t.Fatalf("idle tab after burst must NOT be flagged as throttled: %+v", b1)
+	}
+	if b1.GoodputKBps < 195 || b1.GoodputKBps > 205 {
+		t.Fatalf("burst-only >=2s GoodputKBps = %.2f, want ~200 (not 0 KB/s)", b1.GoodputKBps)
+	}
+	b2 := byPort[8443]
+	if b2.HandshakeOK != 1 || b2.ThrottledFlows != 0 || b2.ActiveFlows != 0 || b2.GoodputKBps != 0 {
+		t.Fatalf("sub-2s idle tab must record neither throttle nor 0 KB/s sample: %+v", b2)
+	}
+}
+
+func TestActiveFlowGoodputAndTrueBurstThrottleWithRST(t *testing.T) {
+	ft := NewFlowTracker(testMetas(), testResolver, NewProbeDetector("master"))
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ft.Flush(t0)
+
+	// Flow A (port 8443): 128KB active transfer over 2.5s -> ~51.2 KB/s, 0 throttle.
+	ft.HandlePacket(tcpC2SSeqPort(t0, 50040, 8443, 1, SYN, nil))
+	ft.HandlePacket(tcpS2CSeqPortCustom(t0.Add(20*time.Millisecond), 8443, 50040, 1, SYN|ACK, nil))
+	ft.HandlePacket(tcpC2SSeqPort(t0.Add(50*time.Millisecond), 50040, 8443, 2, ACK, nil))
+	ft.HandlePacket(tcpC2SSeqPort(t0.Add(60*time.Millisecond), 50040, 8443, 2, ACK, clientHello(make([]byte, 32))))
+	sh := serverHello()
+	ft.HandlePacket(tcpS2CSeqPortCustom(t0.Add(90*time.Millisecond), 8443, 50040, 2, ACK, sh))
+	seqA := uint32(2 + len(sh))
+	chunk16 := make([]byte, 16*1024)
+	for i := 1; i <= 8; i++ {
+		ts := t0.Add(90*time.Millisecond + time.Duration(i)*312500*time.Microsecond)
+		ft.HandlePacket(tcpS2CSeqPortCustom(ts, 8443, 50040, seqA, ACK, chunk16))
+		seqA += uint32(len(chunk16))
+	}
+	ft.HandlePacket(tcpS2CSeqPortCustom(t0.Add(3*time.Second), 8443, 50040, seqA, FIN|ACK, nil))
+
+	// Flow B (port 443): 500KB burst in [0..3s], 8KB in phase B (+4s), then DPI RST at +10s (0 retrans).
+	seqB := establishFlow(ft, t0, 50041, 40000)
+	burstChunk := make([]byte, 25*1024)
+	for i := 0; i < 20; i++ {
+		ts := t0.Add(150*time.Millisecond + time.Duration(i*140)*time.Millisecond)
+		ft.HandlePacket(tcpS2CSeqPort(ts, 50041, seqB, ACK, burstChunk))
+		seqB += uint32(len(burstChunk))
+	}
+	ft.HandlePacket(tcpS2CSeqPort(t0.Add(4*time.Second), 50041, seqB, ACK, make([]byte, 8*1024)))
+	ft.HandlePacket(tcpS2CSeqPort(t0.Add(10*time.Second), 50041, seqB+8*1024, RST, nil))
+
+	out, _ := ft.Flush(t0.Add(2 * time.Minute))
+	byPort := map[uint16]BucketSnapshot{}
+	for _, b := range out {
+		byPort[b.Route.Port] = b
+	}
+	if byPort[8443].GoodputKBps < 50.0 || byPort[8443].GoodputKBps > 53.0 || byPort[8443].ThrottledFlows != 0 {
+		t.Fatalf("active 128KB/2.5s goodput wrong: %+v", byPort[8443])
+	}
+	if byPort[443].ActiveFlows != 1 || byPort[443].ThrottledFlows != 1 {
+		t.Fatalf("burst-then-throttle with phase-B RST must be flagged: %+v", byPort[443])
+	}
+}
+
+func TestUnknownISPFilteredWhenTargetCountriesEnabled(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	// Case 1: FlowTracker drops both Country="??" and Country="IR" with ISP="unknown".
+	resolve := func(prefix string) geoip.Info {
+		if prefix == "203.0.113.0" {
+			return geoip.Info{ASN: 0, ISP: "unknown", Country: "IR"}
+		}
+		return geoip.Unknown
+	}
+	ft := NewFlowTracker(testMetas(), resolve, NewProbeDetector("master"))
+	ft.SetCountryFilter([]string{"IR"}, false)
+	ft.Flush(t0)
+
+	p1, _ := Parse(buildTCPFrame("203.0.113.77", serverIP, 50050, 443, SYN, nil), t0)
+	p2, _ := Parse(buildTCPFrame("198.18.0.1", serverIP, 50051, 443, SYN, nil), t0.Add(time.Second))
+	ft.HandlePacket(p1)
+	ft.HandlePacket(p2)
+
+	if got := ft.ScannerPacketsFiltered(); got != 2 {
+		t.Fatalf("ScannerPacketsFiltered = %d, want 2", got)
+	}
+	out, _ := ft.Flush(t0.Add(2 * time.Minute))
+	if len(out) != 0 {
+		t.Fatalf("unknown ISP traffic leaked into buckets: %+v", out)
+	}
+
+	// Case 2: Collector without MMDB (!HasData) still honors target_countries=["IR"] so unknown nodes never pollute master DB.
+	res, err := geoip.NewResolver("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+	col := New("node-no-mmdb", res, testMetas())
+	col.SetCountryFilter([]string{"IR"}, false)
+	col.tracker.Flush(t0)
+	col.tracker.HandlePacket(p2)
+	if col.tracker.ScannerPacketsFiltered() != 1 {
+		t.Fatalf("collector without MMDB must filter unknown packets when target_countries=[IR]")
+	}
+	if out2, _ := col.tracker.Flush(t0.Add(2 * time.Minute)); len(out2) != 0 {
+		t.Fatalf("collector without MMDB leaked unknown buckets: %+v", out2)
+	}
+}
+
+func tcpC2SSeqPort(t time.Time, sport, dport uint16, seq uint32, flags uint8, payload []byte) *Packet {
+	p, _ := Parse(buildTCPFrameSeq(clientIP, serverIP, sport, dport, seq, flags, payload), t)
+	return p
+}
+
+func tcpS2CSeqPortCustom(t time.Time, sport, dport uint16, seq uint32, flags uint8, payload []byte) *Packet {
+	p, _ := Parse(buildTCPFrameSeq(serverIP, clientIP, sport, dport, seq, flags, payload), t)
+	return p
 }

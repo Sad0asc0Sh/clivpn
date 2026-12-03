@@ -32,7 +32,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.1.6"
+var version = "v1.1.7"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -141,6 +141,14 @@ func main() {
 	case "geoip-update":
 		cfg := mustConfig(cfgPath)
 		exitOnErr(geoipUpdate(cfg, *licenseKey, *asnURL, *cityURL))
+	case "db-prune-unknown":
+		cfg := mustConfig(cfgPath)
+		store, err := storage.Open(cfg.Storage.DBPath)
+		exitOnErr(err)
+		defer store.Close()
+		n, err := store.DeleteUnknownISPMetrics()
+		exitOnErr(err)
+		fmt.Printf("deleted %d unknown-ISP metric row(s) from %s\n", n, cfg.Storage.DBPath)
 	case "join":
 		if *panelURL == "" || *nodeID == "" || *token == "" {
 			exitOnErr(fmt.Errorf("join requires --panel-url, --node-id and --token"))
@@ -189,6 +197,7 @@ Usage:
   clivpn status          Service/config status
   clivpn daemon [--mode=panel|node]
   clivpn geoip-update [--license-key K | --asn-url U --city-url U]
+  clivpn db-prune-unknown    Remove polluted unknown-ISP rows from SQLite
   clivpn join --panel-url U --node-id ID --token T [--pin SHA256]
 
 Flags: --config PATH  --demo  --since 1h

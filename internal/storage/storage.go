@@ -933,3 +933,13 @@ func (s *Store) DBHealth() (string, error) {
 	err := s.db.QueryRow(`PRAGMA integrity_check`).Scan(&v)
 	return v, err
 }
+
+// DeleteUnknownISPMetrics removes polluted empty or "unknown" ISP rows from
+// route_metrics_5m and returns the number of deleted rows.
+func (s *Store) DeleteUnknownISPMetrics() (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM route_metrics_5m WHERE LOWER(TRIM(COALESCE(isp, ''))) IN ('', 'unknown')`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

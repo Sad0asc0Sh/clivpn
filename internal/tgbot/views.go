@@ -208,15 +208,19 @@ func statusBadge(language string, success, earlyDrop, retrans, throttle, score f
 	return localized(language, "🟢 عالی", "🟢 Excellent")
 }
 
-func formatGoodput(activeFlows int, kbps float64) string {
-	if activeFlows == 0 && kbps <= 0 {
-		return "—"
+func formatGoodput(_ int, kbps float64) string {
+	if kbps <= 0 {
+		return "-"
 	}
 	return fmt.Sprintf("%.0f KB/s", kbps)
 }
 
 func cleanCellISPLabel(cell storage.Cell) string {
 	return geoip.FormatISPLabel(geoip.NormalizeISP(cell.ASN, cell.ISP, ""), cell.Province)
+}
+
+func isCellUnknownISP(cell storage.Cell) bool {
+	return geoip.IsUnknownISP(geoip.NormalizeISP(cell.ASN, cell.ISP, ""))
 }
 
 func (b *Bot) matrix(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
@@ -239,6 +243,13 @@ func (b *Bot) matrix(ctx context.Context) (string, *InlineKeyboardMarkup, error)
 			probeScores[fmt.Sprintf("%s|%d", ps.NodeID, ps.InboundID)] = ps.Score
 		}
 	}
+	hasKnown := false
+	for _, cell := range cells {
+		if (cell.Attempts > 0 || cell.DataPkts > 0 || cell.ActiveFlows > 0) && !isCellUnknownISP(cell) {
+			hasKnown = true
+			break
+		}
+	}
 	type matrixRow struct {
 		ispLabel                                 string
 		cell                                     storage.Cell
@@ -247,6 +258,12 @@ func (b *Bot) matrix(ctx context.Context) (string, *InlineKeyboardMarkup, error)
 	}
 	rows := make([]matrixRow, 0, len(cells))
 	for _, cell := range cells {
+		if cell.Attempts == 0 && cell.DataPkts == 0 && cell.ActiveFlows == 0 {
+			continue
+		}
+		if hasKnown && isCellUnknownISP(cell) {
+			continue
+		}
 		ibKey := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
 		sec := cell.Security
 		if sec == "" {
@@ -353,11 +370,22 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 			probeScores[fmt.Sprintf("%s|%d", ps.NodeID, ps.InboundID)] = ps.Score
 		}
 	}
+	hasKnown := false
+	for _, cell := range cells {
+		ibKey := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
+		if direct[ibKey] && (cell.Attempts > 0 || cell.DataPkts > 0 || cell.ActiveFlows > 0) && !isCellUnknownISP(cell) {
+			hasKnown = true
+			break
+		}
+	}
 	best := map[string]speedRow{}
 	aggregates := map[string]*protocolSummary{}
 	for _, cell := range cells {
 		ibKey := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
 		if !direct[ibKey] || (cell.Attempts == 0 && cell.DataPkts == 0 && cell.ActiveFlows == 0) {
+			continue
+		}
+		if hasKnown && isCellUnknownISP(cell) {
 			continue
 		}
 		sec := cell.Security

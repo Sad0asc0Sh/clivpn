@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -8,16 +9,21 @@ import (
 	"clivpn/internal/stats"
 )
 
-// Tunables (Phase 1 heuristics + Phase 6 DPI retransmission & throttling).
+// Tunables (Phase 1 heuristics + Phase 6/v1.1.7 DPI retransmission & throttling).
 const (
 	EarlyDropWindow      = 5 * time.Second
 	EarlyDropMaxBytes    = 2048
 	HandshakeTimeout     = 10 * time.Second
+	UDPHandshakeTimeout  = 5 * time.Second
 	FlowTTL              = 30 * time.Second
 	BurstWindowEnd       = 3 * time.Second
 	SustainedWindowEnd   = 20 * time.Second
 	MinActiveDuration    = 5 * time.Second
-	MinQualifyingBytes   = 32 * 1024
+	MinGoodputDuration   = 2 * time.Second
+	MinGoodputBytes      = 64 * 1024
+	MinSustainedGoodput  = 16 * 1024
+	MinSustainedThrottle = 4096
+	MinThrottleRetrans   = 2
 	BurstThrottleMinKBps = 150.0
 	SustainedThrottleMax = 40.0
 	HeavyRetransMinPkts  = 20
@@ -68,11 +74,11 @@ type BucketSnapshot struct {
 }
 
 type bucket struct {
-	attempts, ok, fail, early                  int
-	samples                                    []float64
-	dataPkts, retransPkts                      int
-	activeFlows, throttledFlows                int
-	goodputSamples                             []float64
+	attempts, ok, fail, early   int
+	samples                     []float64
+	dataPkts, retransPkts       int
+	activeFlows, throttledFlows int
+	goodputSamples              []float64
 }
 
 type flowKey struct {
@@ -94,10 +100,12 @@ type flow struct {
 	state           flowState
 	route           RouteKey
 	filtered        bool
+	udp             bool
 	synTime         time.Time
 	synAckTime      time.Time
 	estTime         time.Time
 	lastSeen        time.Time
+	lastDownTime    time.Time
 	payloadBytes    int
 	postEstBytes    int // payload exchanged AFTER establishment (silent-drop heuristic)
 	rttDone         bool
@@ -105,6 +113,7 @@ type flow struct {
 	failCounted     bool
 	earlyCounted    bool
 	finSeen         bool
+	rstInPhaseB     bool
 	seqInit         bool
 	maxSeqSent      uint32
 	downDataPkts    int
@@ -145,7 +154,7 @@ func NewFlowTracker(metas []InboundMeta, resolve func(string) geoip.Info, probes
 }
 
 // SetCountryFilter configures target countries for ISP matrix isolation.
-// Non-target packets (scanners/bots) still feed ProbeDetector and increment
+// Non-target and unknown-GeoIP packets still feed ProbeDetector and increment
 // scanner_packets_filtered, but never enter route buckets.
 func (ft *FlowTracker) SetCountryFilter(targetCountries []string, includeAll bool) {
 	ft.mu.Lock()
@@ -186,6 +195,10 @@ func (ft *FlowTracker) bucketFor(route RouteKey) *bucket {
 	return b
 }
 
+func isWireGuardInbound(meta InboundMeta) bool {
+	return strings.EqualFold(meta.Protocol, "wireguard")
+}
+
 // HandlePacket feeds one anonymized packet into the state machine.
 func (ft *FlowTracker) HandlePacket(p *Packet) {
 	ft.mu.Lock()
@@ -219,7 +232,9 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 	gi := ft.resolve(clientPrefix)
 	route.ASN, route.ISP, route.Province = gi.ASN, gi.ISP, gi.Province
 
-	if !geoip.IsTargetCountry(gi.Country, ft.targetCountries, ft.includeAll) {
+	filterActive := !ft.includeAll && len(ft.targetCountries) > 0
+	isUnknownGeo := gi.Country == "" || gi.Country == "??" || geoip.IsUnknownISP(gi.ISP)
+	if filterActive && (isUnknownGeo || !geoip.IsTargetCountry(gi.Country, ft.targetCountries, ft.includeAll)) {
 		ft.handleFilteredPacket(key, f, p, meta, route, clientToServer, now)
 		return
 	}
@@ -234,9 +249,16 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 				ft.flows[key] = f
 				ft.bucketFor(route).attempts++
 			}
-		case p.Proto == ProtoUDP && (p.QUICInitial || p.WGType == 1):
-			if f == nil {
+		case p.Proto == ProtoUDP && isWireGuardInbound(meta):
+			if p.WGType == 1 && f == nil {
 				f = &flow{state: stSyn, synTime: now, attemptCounted: true, route: route}
+				ft.flows[key] = f
+				ft.bucketFor(route).attempts++
+			}
+		case p.Proto == ProtoUDP:
+			// Bidirectional passive UDP tracking for Hysteria/Hysteria2/TUIC/QUIC.
+			if f == nil {
+				f = &flow{state: stSyn, synTime: now, udp: true, attemptCounted: true, route: route}
 				ft.flows[key] = f
 				ft.bucketFor(route).attempts++
 			}
@@ -281,12 +303,25 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 			if f != nil && f.state == stAwaitTLS {
 				ft.complete(f, route, now)
 			}
-		case p.QUICLongHeader || p.WGType == 2:
-			if f != nil && f.state == stSyn {
+		case p.Proto == ProtoUDP && isWireGuardInbound(meta):
+			if p.WGType == 2 && f != nil && f.state == stSyn {
 				rtt := now.Sub(f.synTime).Seconds() * 1000
 				ft.bucketFor(route).samples = append(ft.bucketFor(route).samples, rtt)
 				f.rttDone = true
 				ft.complete(f, route, now)
+			}
+		case p.Proto == ProtoUDP:
+			if f != nil && f.state == stSyn {
+				if now.Sub(f.synTime) <= UDPHandshakeTimeout {
+					rtt := now.Sub(f.synTime).Seconds() * 1000
+					ft.bucketFor(route).samples = append(ft.bucketFor(route).samples, rtt)
+					f.rttDone = true
+					ft.complete(f, route, now)
+				} else if f.attemptCounted && !f.failCounted {
+					ft.bucketFor(route).fail++
+					f.failCounted = true
+					ft.probes.ObserveHandshakeFail(route.InboundID, now)
+				}
 			}
 		}
 	}
@@ -318,6 +353,7 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 			}
 			if f.state == stEstablished {
 				f.downBytes += payloadLen
+				f.lastDownTime = now
 				elapsed := now.Sub(f.estTime)
 				if elapsed >= 0 && elapsed <= BurstWindowEnd {
 					f.burstBytes += payloadLen
@@ -348,9 +384,15 @@ func (ft *FlowTracker) handleFilteredPacket(key flowKey, f *flow, p *Packet, met
 				ft.flows[key] = f
 				ft.filteredCount++
 			}
-		case p.Proto == ProtoUDP && (p.QUICInitial || p.WGType == 1):
-			if f == nil && ft.filteredCount < maxFilteredFlows {
+		case p.Proto == ProtoUDP && isWireGuardInbound(meta):
+			if p.WGType == 1 && f == nil && ft.filteredCount < maxFilteredFlows {
 				f = &flow{state: stSyn, synTime: now, lastSeen: now, attemptCounted: true, filtered: true, route: route}
+				ft.flows[key] = f
+				ft.filteredCount++
+			}
+		case p.Proto == ProtoUDP:
+			if f == nil && ft.filteredCount < maxFilteredFlows {
+				f = &flow{state: stSyn, synTime: now, lastSeen: now, udp: true, attemptCounted: true, filtered: true, route: route}
 				ft.flows[key] = f
 				ft.filteredCount++
 			}
@@ -399,9 +441,18 @@ func (ft *FlowTracker) handleFilteredPacket(key flowKey, f *flow, p *Packet, met
 			if f != nil && f.state == stAwaitTLS {
 				f.state = stEstablished
 			}
-		case p.QUICLongHeader || p.WGType == 2:
-			if f != nil && f.state == stSyn {
+		case p.Proto == ProtoUDP && isWireGuardInbound(meta):
+			if p.WGType == 2 && f != nil && f.state == stSyn {
 				f.state = stEstablished
+			}
+		case p.Proto == ProtoUDP:
+			if f != nil && f.state == stSyn {
+				if now.Sub(f.synTime) <= UDPHandshakeTimeout {
+					f.state = stEstablished
+				} else if f.attemptCounted && !f.failCounted {
+					f.failCounted = true
+					ft.probes.ObserveHandshakeFail(route.InboundID, now)
+				}
 			}
 		}
 	}
@@ -434,6 +485,12 @@ func (ft *FlowTracker) terminate(f *flow, route RouteKey, now time.Time, rst boo
 		b.early++
 		f.earlyCounted = true
 	}
+	if rst {
+		elapsed := now.Sub(f.estTime)
+		if elapsed > BurstWindowEnd && elapsed <= SustainedWindowEnd {
+			f.rstInPhaseB = true
+		}
+	}
 	if f.lastSeen.Before(now) {
 		f.lastSeen = now
 	}
@@ -445,34 +502,59 @@ func (ft *FlowTracker) finalizeFlow(f *flow) {
 		return
 	}
 	activeDur := f.lastSeen.Sub(f.estTime)
-	qualifiesGoodput := activeDur >= MinActiveDuration && f.downBytes >= MinQualifyingBytes
+	var dataDur time.Duration
+	if !f.lastDownTime.IsZero() && f.lastDownTime.After(f.estTime) {
+		dataDur = f.lastDownTime.Sub(f.estTime)
+	}
+
+	qualifiesGoodput := f.downBytes >= MinGoodputBytes && dataDur >= MinGoodputDuration
 	qualifiesRetrans := f.downDataPkts >= HeavyRetransMinPkts
-	if !qualifiesGoodput && !qualifiesRetrans {
+	qualifiesBurstCheck := f.burstBytes > 0 && f.sustainedBytes >= MinSustainedThrottle && activeDur > BurstWindowEnd
+	if !qualifiesGoodput && !qualifiesRetrans && !qualifiesBurstCheck {
 		return
 	}
+
 	f.flowRecorded = true
 	b := ft.bucketFor(f.route)
 	b.activeFlows++
 
-	throttled := false
 	if qualifiesGoodput {
-		burstKBps := float64(f.burstBytes) / BurstWindowEnd.Seconds() / 1024.0
-		sustainedEnd := activeDur
-		if sustainedEnd > SustainedWindowEnd {
-			sustainedEnd = SustainedWindowEnd
+		var goodput float64
+		if f.sustainedBytes >= MinSustainedGoodput && dataDur > BurstWindowEnd {
+			sustainedEnd := dataDur
+			if sustainedEnd > SustainedWindowEnd {
+				sustainedEnd = SustainedWindowEnd
+			}
+			if sustainedSec := (sustainedEnd - BurstWindowEnd).Seconds(); sustainedSec > 0 {
+				goodput = float64(f.sustainedBytes) / sustainedSec / 1024.0
+			}
+		} else {
+			goodput = float64(f.downBytes) / dataDur.Seconds() / 1024.0
 		}
-		sustainedSec := (sustainedEnd - BurstWindowEnd).Seconds()
-		sustainedKBps := 0.0
-		if sustainedSec > 0 {
-			sustainedKBps = float64(f.sustainedBytes) / sustainedSec / 1024.0
-		}
-		b.goodputSamples = append(b.goodputSamples, sustainedKBps)
-		if burstKBps >= BurstThrottleMinKBps && sustainedKBps < SustainedThrottleMax {
-			throttled = true
+		if goodput > 0 {
+			b.goodputSamples = append(b.goodputSamples, goodput)
 		}
 	}
+
+	throttled := false
 	if qualifiesRetrans && float64(f.downRetransPkts)/float64(f.downDataPkts) >= HeavyRetransMinRatio {
 		throttled = true
+	}
+	if !throttled && f.burstBytes > 0 && f.sustainedBytes >= MinSustainedThrottle && (f.downRetransPkts >= MinThrottleRetrans || f.rstInPhaseB) {
+		burstKBps := float64(f.burstBytes) / BurstWindowEnd.Seconds() / 1024.0
+		phaseBEnd := dataDur
+		if f.rstInPhaseB && activeDur > phaseBEnd {
+			phaseBEnd = activeDur
+		}
+		if phaseBEnd > SustainedWindowEnd {
+			phaseBEnd = SustainedWindowEnd
+		}
+		if sustainedSec := (phaseBEnd - BurstWindowEnd).Seconds(); sustainedSec > 0 {
+			sustainedKBps := float64(f.sustainedBytes) / sustainedSec / 1024.0
+			if burstKBps >= BurstThrottleMinKBps && sustainedKBps < SustainedThrottleMax {
+				throttled = true
+			}
+		}
 	}
 	if throttled {
 		b.throttledFlows++
@@ -515,8 +597,12 @@ func (ft *FlowTracker) Flush(now time.Time) ([]BucketSnapshot, []ProbeEvent) {
 func (ft *FlowTracker) sweep(now time.Time) {
 	for key, f := range ft.flows {
 		idle := now.Sub(f.lastSeen)
+		hsTimedOut := idle > HandshakeTimeout
+		if f.udp {
+			hsTimedOut = now.Sub(f.synTime) > UDPHandshakeTimeout
+		}
 		if f.filtered {
-			if f.state != stEstablished && f.attemptCounted && !f.failCounted && idle > HandshakeTimeout {
+			if f.state != stEstablished && f.attemptCounted && !f.failCounted && hsTimedOut {
 				f.failCounted = true
 				ft.probes.ObserveHandshakeFail(f.route.InboundID, now)
 			}
@@ -526,7 +612,7 @@ func (ft *FlowTracker) sweep(now time.Time) {
 			}
 			continue
 		}
-		if f.state != stEstablished && f.attemptCounted && !f.failCounted && idle > HandshakeTimeout {
+		if f.state != stEstablished && f.attemptCounted && !f.failCounted && hsTimedOut {
 			ft.bucketFor(f.route).fail++
 			f.failCounted = true
 			ft.probes.ObserveHandshakeFail(f.route.InboundID, now)
@@ -542,7 +628,11 @@ func (ft *FlowTracker) sweep(now time.Time) {
 		}
 		if f.state == stEstablished && !f.flowRecorded {
 			activeDur := f.lastSeen.Sub(f.estTime)
-			if f.finSeen || idle > FlowTTL || activeDur >= SustainedWindowEnd || (activeDur >= MinActiveDuration && idle >= EarlyDropWindow) {
+			var dataDur time.Duration
+			if !f.lastDownTime.IsZero() && f.lastDownTime.After(f.estTime) {
+				dataDur = f.lastDownTime.Sub(f.estTime)
+			}
+			if f.finSeen || idle > FlowTTL || activeDur >= SustainedWindowEnd || (dataDur >= MinGoodputDuration && idle >= EarlyDropWindow) {
 				ft.finalizeFlow(f)
 			}
 		}

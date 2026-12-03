@@ -49,14 +49,10 @@ func New(nodeID string, resolver *geoip.Resolver, metas []InboundMeta) *Collecto
 	return c
 }
 
-// SetCountryFilter enables target-country isolation on the flow tracker when
-// GeoIP data is available. Without GeoIP MMDB files, filtering stays disabled
-// so packets are not misclassified as non-target scanners.
+// SetCountryFilter enables target-country isolation on the flow tracker.
+// When filtering is active, non-target and unknown-GeoIP packets are filtered
+// out of ISP matrix buckets while still feeding ProbeDetector.
 func (c *Collector) SetCountryFilter(targetCountries []string, includeAll bool) {
-	if c.resolver == nil || !c.resolver.HasData() {
-		c.tracker.SetCountryFilter(nil, true)
-		return
-	}
 	c.tracker.SetCountryFilter(targetCountries, includeAll)
 }
 

@@ -141,7 +141,7 @@ func PanelExternalURL(cfg *config.Config) string {
 // RunPanel runs the master-panel daemon. The optional version is displayed in
 // the Telegram dashboard and defaults to the Phase 5 release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.1.6"
+	panelVersion := "v1.1.7"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}

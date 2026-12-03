@@ -64,8 +64,8 @@ func statusBadge(success, earlyDrop, retrans, throttle, score float64) (string, 
 	return "🟢 عالی", Green
 }
 
-func formatGoodput(activeFlows int, kbps float64) string {
-	if activeFlows == 0 && kbps <= 0 {
+func formatGoodput(_ int, kbps float64) string {
+	if kbps <= 0 {
 		return "-"
 	}
 	return fmt.Sprintf("%.0f KB/s", kbps)
@@ -155,11 +155,22 @@ func cleanISPLabel(asn uint, isp, province string) string {
 	return geoip.FormatISPLabel(geoip.NormalizeISP(asn, isp, ""), province)
 }
 
+func isCellUnknownISP(c storage.Cell) bool {
+	return geoip.IsUnknownISP(geoip.NormalizeISP(c.ASN, c.ISP, ""))
+}
+
 // Matrix renders the Health Matrix with clean Iranian ISP labels, security tags,
 // Retrans%, Throttle%, Goodput KB/s, composite Score, and traffic-light badges.
 func Matrix(cells []storage.Cell) string {
 	if len(cells) == 0 {
 		return "No telemetry yet. Wait for the first 60s flush or run: clivpn sync\n"
+	}
+	hasKnown := false
+	for _, c := range cells {
+		if (c.Attempts > 0 || c.DataPkts > 0 || c.ActiveFlows > 0) && !isCellUnknownISP(c) {
+			hasKnown = true
+			break
+		}
 	}
 	type matrixRow struct {
 		ispLabel                                 string
@@ -171,6 +182,9 @@ func Matrix(cells []storage.Cell) string {
 	rows := make([]matrixRow, 0, len(cells))
 	for _, c := range cells {
 		if c.Attempts == 0 && c.DataPkts == 0 && c.ActiveFlows == 0 {
+			continue
+		}
+		if hasKnown && isCellUnknownISP(c) {
 			continue
 		}
 		s := pct(c.OK, c.Attempts)
@@ -252,10 +266,21 @@ func BuildSpeedRows(cells []storage.Cell, inbounds []storage.Inbound) []SpeedRow
 			direct[k] = true
 		}
 	}
+	hasKnown := false
+	for _, c := range cells {
+		k := fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)
+		if direct[k] && (c.Attempts > 0 || c.DataPkts > 0 || c.ActiveFlows > 0) && !isCellUnknownISP(c) {
+			hasKnown = true
+			break
+		}
+	}
 	best := map[string]SpeedRow{}
 	for _, c := range cells {
 		k := fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)
 		if !direct[k] || (c.Attempts == 0 && c.DataPkts == 0 && c.ActiveFlows == 0) {
+			continue
+		}
+		if hasKnown && isCellUnknownISP(c) {
 			continue
 		}
 		sec := c.Security

@@ -464,7 +464,7 @@ func TestPhase6Presentation(t *testing.T) {
 	mock := newMockTelegram(t)
 	bot, err := New(Config{
 		Token: "TEST", APIBaseURL: mock.srv.URL, AdminChatIDs: []int64{42},
-		Language: "fa", Version: "v1.1.6",
+		Language: "fa", Version: "v1.1.7",
 	}, Dependencies{Store: store})
 	if err != nil {
 		t.Fatal(err)
@@ -530,5 +530,31 @@ func TestPhase6Presentation(t *testing.T) {
 	}
 	if !strings.Contains(nodesText, "اسکنر فیلترشده: 1420") {
 		t.Fatalf("nodes view missing filtered scanner count: %s", nodesText)
+	}
+
+	// Unknown ISP rows must be hidden once real ISP rows exist, and zero goodput shows "-".
+	if err := store.MergeBuckets([]storage.Bucket{
+		{
+			NodeID: "node-1", InboundID: 2, Port: 8443, Protocol: "vless", Transport: "ws", Security: "tls",
+			ASN: 0, ISP: "unknown", Province: "unknown", WindowStart: now,
+			Attempts: 5, OK: 5, ActiveFlows: 1, GoodputKBps: 0,
+		},
+		{
+			NodeID: "master", InboundID: 44, Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality",
+			ASN: 43754, ISP: "Asiatech (آسیاتک)", Province: "", WindowStart: now,
+			Attempts: 12, OK: 12, Samples: []float64{38}, ActiveFlows: 1, GoodputKBps: 0,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mat2, _, err := bot.matrix(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mat2, "unknown") {
+		t.Fatalf("unknown ISP row should be hidden when real ISPs exist:\n%s", mat2)
+	}
+	if strings.Contains(mat2, "| 0 KB/s") || !strings.Contains(mat2, "| - |") || !strings.Contains(mat2, "Asiatech (آسیاتک)") {
+		t.Fatalf("zero goodput must render '-' not '0 KB/s':\n%s", mat2)
 	}
 }
