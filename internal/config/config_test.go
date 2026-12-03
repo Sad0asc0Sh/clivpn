@@ -179,3 +179,24 @@ func TestCollectorCountryFilterConfig(t *testing.T) {
 		t.Fatalf("collector normalization wrong: %+v", cfgAll.Collector)
 	}
 }
+
+func TestNodeLabelsConfigAndHelpers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "labels.yaml")
+	yaml := "mode: panel\nnode_labels:\n  master: \"🇩🇪 آلمان\"\n  \"1\": \"🇺🇸 آمریکا\"\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := NodeLabel(cfg.NodeLabels, "master"); got != "🇩🇪 آلمان" {
+		t.Fatalf("NodeLabel(master) = %q", got)
+	}
+	if got := NodeInboundLabel(cfg.NodeLabels, "1", 27); got != "🇺🇸 آمریکا #27" {
+		t.Fatalf("NodeInboundLabel(1, 27) = %q", got)
+	}
+	if got := NodeInboundLabel(cfg.NodeLabels, "node-x", 9); got != "node-x/9" {
+		t.Fatalf("NodeInboundLabel fallback = %q", got)
+	}
+}

@@ -48,7 +48,7 @@ type Packet struct {
 	WGType           uint32 // UDP: WireGuard message type (1..4), 0 otherwise
 	TLSContentType   uint8  // TCP: TLS record content type (22 handshake, 23 appdata)
 	TLSHandshakeType uint8  // TCP: handshake msg type (1 ClientHello, 2 ServerHello)
-	ClientHelloFP    string // SHA-256 of ClientHello minus random/session_id
+	ClientHelloFP    string // SHA-256 of full raw ClientHello payload (including 32-byte Client Random)
 }
 
 // Parse decodes an Ethernet frame. It returns ok=false for anything that is
@@ -206,9 +206,10 @@ func parseTLS(p *Packet) {
 	}
 }
 
-// clientHelloFingerprint hashes the ClientHello handshake message with the
-// 32-byte random and the session_id zeroed, so replays of the same hello
-// (same ciphers/extensions/SNI) match while fresh connections differ.
+// clientHelloFingerprint hashes the full raw ClientHello handshake payload
+// (including the 32-byte Client Random). A genuine TLS client never generates the
+// same 32-byte Client Random twice, whereas a DPI active prober replaying a
+// captured ClientHello sends the exact same payload and 32-byte Random.
 func clientHelloFingerprint(msg []byte) string {
 	// msg: type(1) len(3) version(2) random(32) sid_len(1) sid(...)
 	if len(msg) < 4+2+32+1 {
@@ -219,15 +220,7 @@ func clientHelloFingerprint(msg []byte) string {
 	if len(body) < 35+sidLen {
 		return ""
 	}
-	buf := make([]byte, len(body))
-	copy(buf, body)
-	for i := 2; i < 34; i++ { // random
-		buf[i] = 0
-	}
-	for i := 35; i < 35+sidLen; i++ { // session id
-		buf[i] = 0
-	}
-	sum := sha256.Sum256(buf)
+	sum := sha256.Sum256(msg)
 	return hex.EncodeToString(sum[:])
 }
 

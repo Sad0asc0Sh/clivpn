@@ -103,6 +103,7 @@ type Config struct {
 	Mode        string            `yaml:"mode"` // "panel" | "node"
 	Panel       PanelConfig       `yaml:"panel"`
 	Node        NodeConfig        `yaml:"node"`
+	NodeLabels  map[string]string `yaml:"node_labels,omitempty"`
 	GeoIP       GeoIPConfig       `yaml:"geoip"`
 	Collector   CollectorConfig   `yaml:"collector"`
 	Storage     StorageConfig     `yaml:"storage"`
@@ -164,7 +165,7 @@ func Default() *Config {
 		Storage:     StorageConfig{DBPath: DefaultDBPath, RetentionDays: 30},
 		Analyzer:    AnalyzerConfig{MinSamples: 10, HistoryDays: 30},
 		SubProxy:    subproxy.Config{ListenAddr: ":8080"},
-		Alerts:      notify.Config{Language: "fa", CooldownMinutes: 30},
+		Alerts:      notify.Config{Language: "fa", CooldownMinutes: 30, ProbeCooldownMinutes: notify.DefaultProbeCooldownMinutes},
 		TelegramBot: TelegramBotConfig{Enabled: true, Language: "fa"},
 		AI:          AIConfig{Language: "fa", Model: "gpt-4o-mini"},
 		Remediation: RemediationConfig{
@@ -265,4 +266,26 @@ func Save(path string, cfg *Config) error {
 func Exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// NodeLabel resolves a friendly location label from node_labels (e.g.
+// master -> "🇩🇪 آلمان"), falling back to nodeID when absent.
+func NodeLabel(labels map[string]string, nodeID string) string {
+	if labels != nil {
+		if lbl := strings.TrimSpace(labels[nodeID]); lbl != "" {
+			return lbl
+		}
+	}
+	return nodeID
+}
+
+// NodeInboundLabel formats a node + inbound identifier using node_labels when
+// configured (e.g. "🇩🇪 آلمان #44"), or "master/44" when unconfigured.
+func NodeInboundLabel(labels map[string]string, nodeID string, inboundID int) string {
+	if labels != nil {
+		if lbl := strings.TrimSpace(labels[nodeID]); lbl != "" {
+			return fmt.Sprintf("%s #%d", lbl, inboundID)
+		}
+	}
+	return fmt.Sprintf("%s/%d", nodeID, inboundID)
 }

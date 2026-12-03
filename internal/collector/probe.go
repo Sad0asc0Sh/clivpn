@@ -16,6 +16,8 @@ const (
 	BurstPoints      = 20
 	BurstCap         = 20
 	WarningThreshold = 40
+	fpPruneInterval  = 30 * time.Second
+	fpPruneSizeLimit = 4096
 )
 
 // ProbeEvent is one anonymized detection record (no IPs, no payloads).
@@ -27,13 +29,19 @@ type ProbeEvent struct {
 	Score     int       `json:"score"`
 }
 
+type fpEntry struct {
+	lastSeen time.Time
+	tuples   map[string]struct{}
+}
+
 // ProbeDetector implements the strictly passive Active-Probing detector:
 // ClientHello replay fingerprinting (+20 each, capped 80) and post-client
 // failed-handshake bursts (+20, capped 20) over a rolling 6-hour window.
 type ProbeDetector struct {
 	mu         sync.Mutex
 	nodeID     string
-	fp         map[int]map[string]time.Time
+	fp         map[int]map[string]*fpEntry
+	lastPrune  map[int]time.Time
 	replays    map[int][]time.Time
 	bursts     map[int][]time.Time
 	lastValid  map[int]time.Time
@@ -45,7 +53,8 @@ type ProbeDetector struct {
 func NewProbeDetector(nodeID string) *ProbeDetector {
 	return &ProbeDetector{
 		nodeID:     nodeID,
-		fp:         make(map[int]map[string]time.Time),
+		fp:         make(map[int]map[string]*fpEntry),
+		lastPrune:  make(map[int]time.Time),
 		replays:    make(map[int][]time.Time),
 		bursts:     make(map[int][]time.Time),
 		lastValid:  make(map[int]time.Time),
@@ -54,9 +63,11 @@ func NewProbeDetector(nodeID string) *ProbeDetector {
 	}
 }
 
-// ObserveClientHello records a ClientHello fingerprint; an exact match within
-// the 10-minute TTL counts as a replay.
-func (d *ProbeDetector) ObserveClientHello(inboundID int, fp string, now time.Time) {
+// ObserveClientHello records a full ClientHello fingerprint for a connection
+// 4-tuple (clientPrefix:clientPort->serverPort). TCP retransmissions on the
+// exact same 4-tuple are ignored; an identical ClientHello arriving on a new
+// connection within FingerprintTTL counts as a replay (+20, cap 80).
+func (d *ProbeDetector) ObserveClientHello(inboundID int, fp, connTuple string, now time.Time) {
 	if fp == "" {
 		return
 	}
@@ -64,23 +75,44 @@ func (d *ProbeDetector) ObserveClientHello(inboundID int, fp string, now time.Ti
 	defer d.mu.Unlock()
 	m := d.fp[inboundID]
 	if m == nil {
-		m = make(map[string]time.Time)
+		m = make(map[string]*fpEntry)
 		d.fp[inboundID] = m
 	}
-	for k, t := range m {
-		if now.Sub(t) > FingerprintTTL {
-			delete(m, k)
+	if len(m) > fpPruneSizeLimit || now.Sub(d.lastPrune[inboundID]) >= fpPruneInterval {
+		for k, e := range m {
+			if now.Sub(e.lastSeen) > FingerprintTTL {
+				delete(m, k)
+			}
 		}
+		d.lastPrune[inboundID] = now
 	}
-	if last, ok := m[fp]; ok && now.Sub(last) <= FingerprintTTL {
-		d.replays[inboundID] = append(d.replays[inboundID], now)
-		score, _, _ := d.scoreLocked(inboundID, now)
-		d.pending = append(d.pending, ProbeEvent{
-			Time: now, NodeID: d.nodeID, InboundID: inboundID,
-			Kind: "replay", Score: score,
-		})
+	entry, ok := m[fp]
+	if !ok || now.Sub(entry.lastSeen) > FingerprintTTL {
+		fresh := &fpEntry{
+			lastSeen: now,
+			tuples:   make(map[string]struct{}),
+		}
+		if connTuple != "" {
+			fresh.tuples[connTuple] = struct{}{}
+		}
+		m[fp] = fresh
+		return
 	}
-	m[fp] = now
+	// Exact same 4-tuple within TTL is a TCP retransmission, not a DPI replay.
+	if connTuple != "" {
+		if _, seen := entry.tuples[connTuple]; seen {
+			entry.lastSeen = now
+			return
+		}
+		entry.tuples[connTuple] = struct{}{}
+	}
+	entry.lastSeen = now
+	d.replays[inboundID] = append(d.replays[inboundID], now)
+	score, _, _ := d.scoreLocked(inboundID, now)
+	d.pending = append(d.pending, ProbeEvent{
+		Time: now, NodeID: d.nodeID, InboundID: inboundID,
+		Kind: "replay", Score: score,
+	})
 }
 
 // ObserveHandshakeOK arms the post-client burst detector.

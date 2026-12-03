@@ -79,20 +79,33 @@ func (e *Engine) Plan(ctx context.Context) ([]Plan, error) {
 		}
 	}
 	rankings, _ := e.store.AllRankings(now)
-	usedPorts := map[uint16]bool{}
-	for _, i := range inbs {
-		usedPorts[i.Port] = true
+	orderedInbs := make([]storage.Inbound, len(inbs))
+	copy(orderedInbs, inbs)
+	sort.Slice(orderedInbs, func(a, b int) bool {
+		if orderedInbs[a].NodeID != orderedInbs[b].NodeID {
+			return orderedInbs[a].NodeID < orderedInbs[b].NodeID
+		}
+		return orderedInbs[a].ID < orderedInbs[b].ID
+	})
+
+	reservedByNode := map[string]map[uint16]bool{}
+	for _, i := range orderedInbs {
+		if reservedByNode[i.NodeID] == nil {
+			reservedByNode[i.NodeID] = map[uint16]bool{}
+		}
+		reservedByNode[i.NodeID][i.Port] = true
 	}
 
 	var plans []Plan
-	for _, i := range inbs {
+	for _, i := range orderedInbs {
 		if !i.Direct {
 			continue
 		}
 		key := fmt.Sprintf("%s|%d", i.NodeID, i.ID)
 		score := probes[key]
 		if score >= 40 {
-			if p := e.pickPort(i.Port, usedPorts); p != 0 {
+			if p := e.pickPort(i.Port, reservedByNode[i.NodeID]); p != 0 {
+				reservedByNode[i.NodeID][p] = true
 				plans = append(plans, Plan{
 					NodeID: i.NodeID, InboundID: i.ID, Action: ActionRotatePort,
 					Reason: fmt.Sprintf("probe score %d >= 40; rotate to clean port %d", score, p),

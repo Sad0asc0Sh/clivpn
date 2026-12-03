@@ -17,9 +17,9 @@ func AlertsTable(records []storage.AlertRecord, now time.Time) string {
 	for _, a := range records {
 		color := Yellow
 		switch a.Kind {
-		case "ROUTE_DISRUPTED", "NETWORK_OUTAGE", "TUNNEL_LINK_DOWN":
+	case "ROUTE_DISRUPTED", "NETWORK_OUTAGE", "TUNNEL_LINK_DOWN":
 			color = Red
-		case "DPI_THROTTLING":
+		case "DPI_THROTTLING", "UPLOAD_THROTTLED":
 			color = Yellow
 		case "RECOVERED":
 			color = Green
@@ -70,7 +70,7 @@ func RankingsTable(rs []storage.Ranking, now time.Time) string {
 			fmt.Sprintf("%s/%d", r.NodeID, r.InboundID),
 			fmt.Sprintf("%.1f", r.Score),
 			fmt.Sprintf("%.0f%%", r.Success),
-			fmt.Sprintf("%.0fms", r.P50),
+			formatRTT(r.P50),
 			fmt.Sprintf("%.0f%%", r.EarlyDrop),
 			fmt.Sprintf("%dh", int(r.ExpiresAt.Sub(now).Hours())),
 		})

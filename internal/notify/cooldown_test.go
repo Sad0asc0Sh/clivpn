@@ -76,3 +76,48 @@ func TestCooldownWithoutStoreStillDedups(t *testing.T) {
 		t.Errorf("in-memory cooldown failed: hits = %d", hits)
 	}
 }
+
+func TestProbingWarning4hCooldownAndScoreJumpReAlert(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	store, err := storage.Open(filepath.Join(t.TempDir(), "probe-cd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	n := New(Config{
+		Telegram:        ChannelConfig{BotToken: "t", ChatID: "1", APIBaseURL: srv.URL},
+		CooldownMinutes: 30,
+	})
+	if n.cfg.ProbeCooldownMinutes != 240 {
+		t.Fatalf("default ProbeCooldownMinutes = %d, want 240 (4h)", n.cfg.ProbeCooldownMinutes)
+	}
+	n.SetCooldownStore(store)
+
+	// Initial warning at score 40 sends.
+	if res := n.Send(analyzer.Alert{Kind: analyzer.KindProbingWarning, NodeID: "master", InboundID: 44, Success: 40}); len(res) != 1 {
+		t.Fatalf("initial probing warning must send: %+v", res)
+	}
+	// Small score bump (+20 -> 60) within 4h must be suppressed.
+	if res := n.Send(analyzer.Alert{Kind: analyzer.KindProbingWarning, NodeID: "master", InboundID: 44, Success: 60}); res != nil {
+		t.Fatalf("score 40->60 (<40 jump) within 4h must be suppressed: %+v", res)
+	}
+	// Restart simulation: score 60 still suppressed; jump >= 40 (40->80) re-alerts early!
+	n2 := New(Config{Telegram: ChannelConfig{BotToken: "t", ChatID: "1", APIBaseURL: srv.URL}})
+	n2.SetCooldownStore(store)
+	if res := n2.Send(analyzer.Alert{Kind: analyzer.KindProbingWarning, NodeID: "master", InboundID: 44, Success: 60}); res != nil {
+		t.Fatalf("post-restart score 60 within 4h must stay suppressed: %+v", res)
+	}
+	if res := n2.Send(analyzer.Alert{Kind: analyzer.KindProbingWarning, NodeID: "master", InboundID: 44, Success: 80}); len(res) != 1 {
+		t.Fatalf("score jump 40->80 (>=40) must re-alert early: %+v", res)
+	}
+	if hits != 2 {
+		t.Fatalf("expected 2 total hits, got %d", hits)
+	}
+}

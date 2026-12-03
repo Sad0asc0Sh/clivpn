@@ -150,19 +150,25 @@ func TestParseRejectsNonIP(t *testing.T) {
 	}
 }
 
-func TestClientHelloFingerprintIgnoresRandom(t *testing.T) {
+func TestClientHelloFingerprintIncludesRandom(t *testing.T) {
 	r1 := make([]byte, 32)
 	r2 := make([]byte, 32)
 	for i := range r2 {
-		r2[i] = byte(i)
+		r2[i] = byte(i + 1)
 	}
 	p1, ok := Parse(buildTCPFrame("203.0.113.77", "198.51.100.10", 50000, 443, ACK, clientHello(r1)), time.Now())
 	if !ok || p1.ClientHelloFP == "" {
 		t.Fatal("no fingerprint for hello 1")
 	}
+	// Genuine TLS clients always generate distinct 32-byte randoms, so hashes must differ.
 	p2, _ := Parse(buildTCPFrame("203.0.113.77", "198.51.100.10", 50000, 443, ACK, clientHello(r2)), time.Now())
-	if p2.ClientHelloFP != p1.ClientHelloFP {
-		t.Fatal("fingerprint must ignore the random field (replay detection)")
+	if p2.ClientHelloFP == p1.ClientHelloFP {
+		t.Fatal("fingerprint must include the 32-byte Client Random so distinct TLS clients never collide")
+	}
+	// Exact replay of the captured ClientHello (same 32-byte random & payload) must match.
+	pReplay, _ := Parse(buildTCPFrame("203.0.113.77", "198.51.100.10", 50001, 443, ACK, clientHello(r1)), time.Now())
+	if pReplay.ClientHelloFP != p1.ClientHelloFP {
+		t.Fatal("exact replay of same ClientHello payload must produce identical fingerprint")
 	}
 	// Different cipher suite => different fingerprint.
 	h3 := clientHello(r1)

@@ -201,3 +201,68 @@ func TestDiff(t *testing.T) {
 		t.Errorf("unchanged field shown: %q", d)
 	}
 }
+
+func TestPlanAvoidsPortCollisionOnSameNode(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "collision.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	now := time.Now()
+	if err := store.UpsertInbounds([]storage.Inbound{
+		{ID: 40, NodeID: "master", Port: 2053, Protocol: "vless", Transport: "ws", Security: "tls", Direct: true},
+		{ID: 44, NodeID: "master", Port: 2083, Protocol: "vless", Transport: "xhttp", Security: "reality", Direct: true},
+		{ID: 50, NodeID: "master", Port: 8443, Protocol: "vless", Transport: "grpc", Security: "tls", Direct: false}, // already active on master
+		{ID: 27, NodeID: "1", Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality", Direct: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertProbeEvents([]storage.ProbeEvent{
+		{Time: now, NodeID: "master", InboundID: 40, Kind: "replay", Score: 60},
+		{Time: now, NodeID: "master", InboundID: 44, Kind: "replay", Score: 80},
+		{Time: now, NodeID: "1", InboundID: 27, Kind: "replay", Score: 60},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.RemediationConfig{
+		PortCandidates: []uint16{2053, 8443, 443, 2087},
+		MCPGetTool:     "get_inbound",
+		MCPUpdateTool:  "update_inbound",
+	}
+	e := New(store, nil, cfg)
+	plans, err := e.Plan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	masterPorts := map[uint16]bool{}
+	var node1Port uint16
+	for _, p := range plans {
+		if p.Action != ActionRotatePort {
+			continue
+		}
+		port := p.After["port"].(uint16)
+		if p.NodeID == "master" {
+			if port == 2053 || port == 2083 || port == 8443 {
+				t.Fatalf("master assigned already-active port %d: %+v", port, p)
+			}
+			if masterPorts[port] {
+				t.Fatalf("port collision on master: duplicate port %d across plans: %+v", port, plans)
+			}
+			masterPorts[port] = true
+		} else if p.NodeID == "1" {
+			if port == 2053 {
+				t.Fatalf("node 1 assigned its own current port: %+v", p)
+			}
+			node1Port = port
+		}
+	}
+	if len(masterPorts) != 2 || !masterPorts[443] || !masterPorts[2087] {
+		t.Fatalf("expected master/40 and master/44 to receive distinct clean ports 443 & 2087, got %+v", masterPorts)
+	}
+	if node1Port == 0 {
+		t.Fatalf("node 1 should independently pick an unused port on node 1, got %+v", plans)
+	}
+}

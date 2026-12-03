@@ -20,6 +20,7 @@ import (
 	"clivpn/internal/mcp"
 	"clivpn/internal/remediate"
 	"clivpn/internal/storage"
+	"clivpn/internal/tuner"
 )
 
 type recordedRequest struct {
@@ -556,5 +557,181 @@ func TestPhase6Presentation(t *testing.T) {
 	}
 	if strings.Contains(mat2, "| 0 KB/s") || !strings.Contains(mat2, "| - |") || !strings.Contains(mat2, "Asiatech (آسیاتک)") {
 		t.Fatalf("zero goodput must render '-' not '0 KB/s':\n%s", mat2)
+	}
+}
+
+func TestV130ExecutiveLocationsUpDownKernelAndISPFilters(t *testing.T) {
+	store := testStore(t)
+	now := time.Now().Truncate(5 * time.Minute)
+	baseTime := now.Add(-6 * time.Hour)
+	if err := store.UpsertInbounds([]storage.Inbound{
+		{ID: 44, NodeID: "master", Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality", Direct: true},
+		{ID: 27, NodeID: "1", Port: 8443, Protocol: "vless", Transport: "ws", Security: "tls", Direct: true},
+		{ID: 40, NodeID: "master", Port: 443, Protocol: "vless", Transport: "tcp", Security: "reality", Direct: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertNode(storage.Node{ID: "master", Name: "master", Online: true, LastHeartbeat: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertNode(storage.Node{ID: "1", Name: "1", Online: true, LastHeartbeat: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Baseline 6h ago so 24h trend deltas compute cleanly.
+	if err := store.MergeBuckets([]storage.Bucket{
+		{
+			NodeID: "master", InboundID: 44, Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality",
+			ASN: 197207, ISP: "MCI (همراه اول)", Province: "Tehran", WindowStart: baseTime,
+			Attempts: 50, OK: 35, Samples: []float64{95},
+			DataPkts: 200, RetransPkts: 10, ActiveFlows: 10, GoodputKBps: 200,
+			UpDataPkts: 100, UpRetransPkts: 5, UpGoodputKBps: 80,
+		},
+		{
+			NodeID: "1", InboundID: 27, Port: 8443, Protocol: "vless", Transport: "ws", Security: "tls",
+			ASN: 44244, ISP: "Irancell (ایرانسل)", Province: "Tehran", WindowStart: baseTime,
+			Attempts: 50, OK: 49, Samples: []float64{55},
+			DataPkts: 200, RetransPkts: 1, ActiveFlows: 10, GoodputKBps: 420,
+			UpDataPkts: 100, UpRetransPkts: 1, UpGoodputKBps: 220,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Current 1h telemetry:
+	// - master/44 (MCI) improved vs 24h ago
+	// - 1/27 (Irancell) degraded & has Upload throttling
+	// - master/40 (TCI) is healthy (100% success, 0% retrans, 0% throttle) with ProbeScore=100 -> must NOT be marked 🟡 تروتل!
+	if err := store.MergeBuckets([]storage.Bucket{
+		{
+			NodeID: "master", InboundID: 44, Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality",
+			ASN: 197207, ISP: "MCI (همراه اول)", Province: "Tehran", WindowStart: now,
+			Attempts: 50, OK: 50, Samples: []float64{40, 60},
+			DataPkts: 250, RetransPkts: 1, ActiveFlows: 10, GoodputKBps: 520,
+			UpDataPkts: 150, UpRetransPkts: 1, UpGoodputKBps: 260,
+		},
+		{
+			NodeID: "1", InboundID: 27, Port: 8443, Protocol: "vless", Transport: "ws", Security: "tls",
+			ASN: 44244, ISP: "Irancell (ایرانسل)", Province: "Tehran", WindowStart: now,
+			Attempts: 50, OK: 35, Samples: []float64{130, 190},
+			DataPkts: 180, RetransPkts: 2, ActiveFlows: 10, GoodputKBps: 210,
+			UpDataPkts: 120, UpRetransPkts: 18, UpThrottledFlows: 4, UpGoodputKBps: 18,
+		},
+		{
+			NodeID: "master", InboundID: 40, Port: 443, Protocol: "vless", Transport: "tcp", Security: "reality",
+			ASN: 58224, ISP: "TCI (مخابرات)", Province: "", WindowStart: now,
+			Attempts: 40, OK: 40, Samples: nil, // unmeasured RTT -> must show "-"
+			DataPkts: 120, RetransPkts: 0, ActiveFlows: 5, GoodputKBps: 450,
+			UpDataPkts: 80, UpRetransPkts: 0, UpGoodputKBps: 190,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertProbeEvents([]storage.ProbeEvent{
+		{Time: time.Now(), NodeID: "master", InboundID: 40, Kind: "replay", Score: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mock := newMockTelegram(t)
+	bot, err := New(Config{
+		Token: "TEST", APIBaseURL: mock.srv.URL, AdminChatIDs: []int64{42},
+		Language: "fa", Version: "v1.3.0",
+		NodeLabels: map[string]string{"master": "🇩🇪 آلمان", "1": "🇺🇸 آمریکا"},
+	}, Dependencies{
+		Store: store,
+		KernelCheck: func() tuner.Report {
+			return tuner.Report{
+				Supported: true, BBRAvailable: true, ConfigExists: true, BackupExists: true,
+				Params: []tuner.ParamStatus{
+					{Key: "net.ipv4.tcp_congestion_control", Current: "bbr", Recommended: "bbr", OK: true},
+					{Key: "net.ipv4.tcp_rmem", Current: "4096 262144 33554432", Recommended: "4096 262144 33554432", OK: true},
+				},
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Dashboard has 2-line Executive Verdict + new buttons.
+	dash, dashKB, err := bot.dashboard(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"بهترین مسیر الان", "🇩🇪 آلمان #44", "هشدار آپلود", "🇺🇸 آمریکا #27"} {
+		if !strings.Contains(dash, want) {
+			t.Fatalf("dashboard executive verdict missing %q:\n%s", want, dash)
+		}
+	}
+	kbRaw, _ := json.Marshal(dashKB)
+	for _, cb := range []string{`"callback_data":"locations"`, `"callback_data":"updown"`, `"callback_data":"kernel"`} {
+		if !strings.Contains(string(kbRaw), cb) {
+			t.Fatalf("dashboard keyboard missing %s: %s", cb, kbRaw)
+		}
+	}
+
+	// 2) Matrix shows Location names, TCI probed route as 🟢 عالی 🛡️ (NOT 🟡 تروتل), "-" for unmeasured RTT, and ISP filters work.
+	mat, matKB, err := bot.matrixFiltered(context.Background(), "all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"🇩🇪 آلمان #40", "🟢 عالی 🛡️", " | - | ", "🇺🇸 آمریکا #27"} {
+		if !strings.Contains(mat, want) {
+			t.Fatalf("matrix missing %q:\n%s", want, mat)
+		}
+	}
+	if strings.Contains(mat, "🟡 تروتل</b>") || strings.Contains(mat, "• 🟡 تروتل <b>🇩🇪 آلمان #40") {
+		t.Fatalf("healthy probed TCI route must NOT be mislabeled 🟡 تروتل:\n%s", mat)
+	}
+	if strings.Contains(mat, "| 0ms") {
+		t.Fatalf("unmeasured RTT must display '-' not '0ms':\n%s", mat)
+	}
+	matKBRaw, _ := json.Marshal(matKB)
+	for _, f := range []string{"matrix:mci", "matrix:irancell", "matrix:tci", "matrix:shatel", "matrix:all"} {
+		if !strings.Contains(string(matKBRaw), f) {
+			t.Fatalf("matrix keyboard missing ISP filter %q: %s", f, matKBRaw)
+		}
+	}
+
+	matMCI, _, err := bot.matrixFiltered(context.Background(), "mci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(matMCI, "<b>MCI (همراه اول)") || strings.Contains(matMCI, "<b>Irancell") || strings.Contains(matMCI, "<b>TCI") {
+		t.Fatalf("matrix:mci filter failed:\n%s", matMCI)
+	}
+
+	// 3) Locations view compares Germany vs USA with 24h trend deltas.
+	locText, _, err := bot.locations(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"مقایسه لوکیشن‌ها", "🇩🇪 آلمان (master)", "🇺🇸 آمریکا (1)", "📈", "📉", "⬇️ 520 KB/s", "⬆️ 260 KB/s"} {
+		if !strings.Contains(locText, want) {
+			t.Fatalf("locations view missing %q:\n%s", want, locText)
+		}
+	}
+
+	// 4) Upload & Download view shows ⬇️/⬆️ breakdown + Upload throttling warning.
+	udText, _, err := bot.updown(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"آپلود و دانلود", "⬇️ 520 KB/s | ⬆️ 260 KB/s", "⬇️ 210 KB/s | ⬆️ 18 KB/s", "🟢 عالی 🛡️"} {
+		if !strings.Contains(udText, want) {
+			t.Fatalf("updown view missing %q:\n%s", want, udText)
+		}
+	}
+
+	// 5) Kernel view renders BBR/Upload status.
+	kText, _, err := bot.kernelView(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"BBR", "net.ipv4.tcp_congestion_control", "net.ipv4.tcp_rmem", "بهینه هستند"} {
+		if !strings.Contains(kText, want) {
+			t.Fatalf("kernel view missing %q:\n%s", want, kText)
+		}
 	}
 }

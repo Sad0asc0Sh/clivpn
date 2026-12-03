@@ -145,16 +145,20 @@ func TestQUICInitialResponseRTT(t *testing.T) {
 	ft.Flush(t0)
 
 	c2s, _ := Parse(buildUDPFrame(clientIP, serverIP, 50000, 4433, quicInitial()), t0)
-	s2c, _ := Parse(buildUDPFrame(serverIP, clientIP, 4433, 50000, quicServerResponse()), t0.Add(40*time.Millisecond))
+	// Server reply arrives 0.5ms after FirstClientPkt (local server CPU time — MUST NOT be used as RTT).
+	s2c, _ := Parse(buildUDPFrame(serverIP, clientIP, 4433, 50000, quicServerResponse()), t0.Add(500*time.Microsecond))
+	// Second client packet arrives 40ms after server reply (true network RTT).
+	c2s2, _ := Parse(buildUDPFrame(clientIP, serverIP, 50000, 4433, quicInitial()), t0.Add(500*time.Microsecond+40*time.Millisecond))
 	ft.HandlePacket(c2s)
 	ft.HandlePacket(s2c)
+	ft.HandlePacket(c2s2)
 
 	out, _ := ft.Flush(t0.Add(2 * time.Minute))
 	if len(out) != 1 || out[0].Attempts != 1 || out[0].HandshakeOK != 1 {
 		t.Fatalf("QUIC handshake not tracked: %+v", out)
 	}
 	if out[0].P50 < 39.9 || out[0].P50 > 40.1 {
-		t.Fatalf("QUIC RTT = %v, want ~40ms", out[0].P50)
+		t.Fatalf("QUIC RTT = %v, want ~40ms (ServerReply -> SecondClientPkt, never 0.5ms CPU latency)", out[0].P50)
 	}
 }
 
@@ -367,8 +371,8 @@ func TestScannerCountryIsolationStillDetectsProbes(t *testing.T) {
 	// Use a distinct cipher suite byte so scannerHello differs from the valid IR ClientHello.
 	scannerHello := clientHello(make([]byte, 32))
 	scannerHello[len(scannerHello)-3] = 0x02
-	for _, scanIP := range []string{"198.18.0.10", "198.18.0.11"} {
-		p1, _ := Parse(buildTCPFrameSeq(scanIP, serverIP, 60001, 443, 1, ACK, scannerHello), t0.Add(time.Second))
+	for idx, scanIP := range []string{"198.18.0.10", "198.18.0.11"} {
+		p1, _ := Parse(buildTCPFrameSeq(scanIP, serverIP, uint16(60001+idx), 443, 1, ACK, scannerHello), t0.Add(time.Second))
 		ft.HandlePacket(p1)
 	}
 	for i := 0; i < 3; i++ {
@@ -402,16 +406,20 @@ func TestHysteria2BidirectionalUDPHandshakeAndTimeout(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	ft.Flush(t0)
 
-	// 1) Obfuscated Hysteria2 UDP packet (non-QUIC header) -> bidirectional reply at +45ms -> 100% success, ~45ms RTT, plus 80KB over 2.5s.
+	// 1) Obfuscated Hysteria2 UDP packet (non-QUIC header) -> server reply at +0.5ms (CPU latency ignored) ->
+	// SecondClientPkt at +45ms => true ~45ms RTT, plus 80KB down over 2.5s.
 	obfReq := []byte{0x42, 0x99, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66}
 	obfResp := []byte{0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc}
 	c1, _ := Parse(buildUDPFrame(clientIP, serverIP, 51000, 4434, obfReq), t0)
-	s1, _ := Parse(buildUDPFrame(serverIP, clientIP, 4434, 51000, obfResp), t0.Add(45*time.Millisecond))
+	s1Time := t0.Add(500 * time.Microsecond)
+	s1, _ := Parse(buildUDPFrame(serverIP, clientIP, 4434, 51000, obfResp), s1Time)
+	c2, _ := Parse(buildUDPFrame(clientIP, serverIP, 51000, 4434, obfReq), s1Time.Add(45*time.Millisecond))
 	ft.HandlePacket(c1)
 	ft.HandlePacket(s1)
+	ft.HandlePacket(c2)
 	udpChunk := make([]byte, 8*1024)
 	for i := 1; i <= 10; i++ {
-		ts := t0.Add(45*time.Millisecond + time.Duration(i*250)*time.Millisecond)
+		ts := s1Time.Add(time.Duration(i*250) * time.Millisecond)
 		pkt, _ := Parse(buildUDPFrame(serverIP, clientIP, 4434, 51000, udpChunk), ts)
 		ft.HandlePacket(pkt)
 	}
@@ -422,17 +430,22 @@ func TestHysteria2BidirectionalUDPHandshakeAndTimeout(t *testing.T) {
 	ft.HandlePacket(bc1)
 	ft.HandlePacket(bc2)
 
-	// 3) WireGuard inbound: random non-WG UDP packet is ignored, while WGType 1+2 succeeds.
+	// 3) WireGuard inbound: random non-WG UDP packet is ignored, while WGType 1 -> WGType 2 (+0.5ms) -> WGType 4 (+30ms) succeeds with 30ms RTT.
 	wgNoise, _ := Parse(buildUDPFrame(clientIP, serverIP, 51002, 51820, obfReq), t0)
 	ft.HandlePacket(wgNoise)
 	wgInit := make([]byte, 148)
 	binary.LittleEndian.PutUint32(wgInit[0:4], 1)
 	wgResp := make([]byte, 92)
 	binary.LittleEndian.PutUint32(wgResp[0:4], 2)
+	wgData := make([]byte, 128)
+	binary.LittleEndian.PutUint32(wgData[0:4], 4)
 	w1, _ := Parse(buildUDPFrame(clientIP, serverIP, 51003, 51820, wgInit), t0)
-	w2, _ := Parse(buildUDPFrame(serverIP, clientIP, 51820, 51003, wgResp), t0.Add(30*time.Millisecond))
+	w2Time := t0.Add(500 * time.Microsecond)
+	w2, _ := Parse(buildUDPFrame(serverIP, clientIP, 51820, 51003, wgResp), w2Time)
+	w3, _ := Parse(buildUDPFrame(clientIP, serverIP, 51003, 51820, wgData), w2Time.Add(30*time.Millisecond))
 	ft.HandlePacket(w1)
 	ft.HandlePacket(w2)
+	ft.HandlePacket(w3)
 
 	ft.Flush(t0.Add(6 * time.Second))
 	out, _ := ft.Flush(t0.Add(2 * time.Minute))
@@ -603,4 +616,148 @@ func tcpC2SSeqPort(t time.Time, sport, dport uint16, seq uint32, flags uint8, pa
 func tcpS2CSeqPortCustom(t time.Time, sport, dport uint16, seq uint32, flags uint8, payload []byte) *Packet {
 	p, _ := Parse(buildTCPFrameSeq(serverIP, clientIP, sport, dport, seq, flags, payload), t)
 	return p
+}
+
+func TestUDPRTTIgnoresSub5msAndLeavesZeroWhenUnmeasured(t *testing.T) {
+	ft := NewFlowTracker(testMetas(), testResolver, NewProbeDetector("master"))
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ft.Flush(t0)
+
+	// Flow 1: C->S + S->C (at +0.4ms CPU time) + sub-5ms C->S burst (+1ms) + no further C->S packets => RTT stays 0.
+	c1, _ := Parse(buildUDPFrame(clientIP, serverIP, 52001, 4433, quicInitial()), t0)
+	s1Time := t0.Add(400 * time.Microsecond)
+	s1, _ := Parse(buildUDPFrame(serverIP, clientIP, 4433, 52001, quicServerResponse()), s1Time)
+	burst, _ := Parse(buildUDPFrame(clientIP, serverIP, 52001, 4433, quicInitial()), s1Time.Add(1*time.Millisecond))
+	ft.HandlePacket(c1)
+	ft.HandlePacket(s1)
+	ft.HandlePacket(burst)
+
+	out, _ := ft.Flush(t0.Add(2 * time.Minute))
+	if len(out) != 1 || out[0].HandshakeOK != 1 || out[0].P50 != 0 || out[0].P95 != 0 {
+		t.Fatalf("unmeasured/sub-5ms UDP RTT must stay 0 (not 0.4ms or 1ms): %+v", out)
+	}
+
+	// Flow 2: C->S + S->C (+0.4ms) + sub-5ms C->S (+1ms ignored) + genuine C->S reply (+52ms) => ~52ms.
+	t1 := t0.Add(3 * time.Minute)
+	c2, _ := Parse(buildUDPFrame(clientIP, serverIP, 52002, 4433, quicInitial()), t1)
+	s2Time := t1.Add(400 * time.Microsecond)
+	s2, _ := Parse(buildUDPFrame(serverIP, clientIP, 4433, 52002, quicServerResponse()), s2Time)
+	b2, _ := Parse(buildUDPFrame(clientIP, serverIP, 52002, 4433, quicInitial()), s2Time.Add(1*time.Millisecond))
+	realC2, _ := Parse(buildUDPFrame(clientIP, serverIP, 52002, 4433, quicInitial()), s2Time.Add(52*time.Millisecond))
+	ft.HandlePacket(c2)
+	ft.HandlePacket(s2)
+	ft.HandlePacket(b2)
+	ft.HandlePacket(realC2)
+
+	out2, _ := ft.Flush(t1.Add(2 * time.Minute))
+	if len(out2) != 1 || out2[0].P50 < 51.9 || out2[0].P50 > 52.1 {
+		t.Fatalf("expected ~52ms after ignoring sub-5ms burst, got: %+v", out2)
+	}
+}
+
+func TestSymmetricUploadTrackingAndUploadThrottling(t *testing.T) {
+	ft := NewFlowTracker(testMetas(), testResolver, NewProbeDetector("master"))
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ft.Flush(t0)
+
+	// 1) Clean upload TCP flow on port 443 (with client seq wrap-around across 0xFFFFFFFF):
+	//    25 chunks of 8KB over 2.5s (~80 KB/s upload goodput), 0 upload retransmits.
+	ch := clientHello(make([]byte, 32))
+	clientStart := uint32(0xFFFE0000)
+	ft.HandlePacket(tcpC2SSeq(t0, 53001, clientStart, SYN, nil))
+	ft.HandlePacket(tcpS2CSeqPort(t0.Add(20*time.Millisecond), 53001, 1000, SYN|ACK, nil))
+	ft.HandlePacket(tcpC2SSeq(t0.Add(55*time.Millisecond), 53001, clientStart+1, ACK, nil))
+	ft.HandlePacket(tcpC2SSeq(t0.Add(60*time.Millisecond), 53001, clientStart+1, ACK, ch))
+	ft.HandlePacket(tcpS2CSeqPort(t0.Add(90*time.Millisecond), 53001, 1001, ACK, serverHello()))
+	upSeq := clientStart + 1 + uint32(len(ch))
+	upChunk := make([]byte, 8*1024)
+	for i := 1; i <= 25; i++ {
+		ts := t0.Add(90*time.Millisecond + time.Duration(i*100)*time.Millisecond)
+		ft.HandlePacket(tcpC2SSeq(ts, 53001, upSeq, ACK, upChunk))
+		upSeq += uint32(len(upChunk))
+	}
+	ft.HandlePacket(tcpC2SSeq(t0.Add(3*time.Second), 53001, upSeq, FIN|ACK, nil))
+
+	out, _ := ft.Flush(t0.Add(2 * time.Minute))
+	if len(out) != 1 {
+		t.Fatalf("want 1 bucket, got %d", len(out))
+	}
+	b := out[0]
+	// 1 ClientHello + 25 upload chunks = 26 UpDataPkts, 0 UpRetransPkts.
+	if b.UpDataPkts != 26 || b.UpRetransPkts != 0 || b.UpThrottledFlows != 0 {
+		t.Fatalf("clean upload stats wrong: %+v", b)
+	}
+	if b.UpGoodputKBps < 78 || b.UpGoodputKBps > 82 {
+		t.Fatalf("UpGoodputKBps = %.2f, want ~80.0", b.UpGoodputKBps)
+	}
+
+	// 2) Upload retransmits >= 8% (22 fresh + 3 retrans = 26 total including ClientHello => 11.5%) -> UpThrottledFlows == 1.
+	t1 := t0.Add(3 * time.Minute)
+	establishFlow(ft, t1, 53002, 2000)
+	upSeq2 := uint32(5000)
+	smallUp := make([]byte, 1000)
+	var dupSeq uint32
+	for i := 0; i < 22; i++ {
+		if i == 5 {
+			dupSeq = upSeq2
+		}
+		ft.HandlePacket(tcpC2SSeq(t1.Add(150*time.Millisecond+time.Duration(i*25)*time.Millisecond), 53002, upSeq2, ACK, smallUp))
+		upSeq2 += uint32(len(smallUp))
+	}
+	for i := 0; i < 3; i++ {
+		ft.HandlePacket(tcpC2SSeq(t1.Add(800*time.Millisecond+time.Duration(i*20)*time.Millisecond), 53002, dupSeq, ACK, smallUp))
+	}
+	ft.HandlePacket(tcpC2SSeq(t1.Add(2*time.Second), 53002, upSeq2, FIN|ACK, nil))
+
+	out2, _ := ft.Flush(t1.Add(2 * time.Minute))
+	if len(out2) != 1 || out2[0].UpRetransPkts != 3 || out2[0].UpThrottledFlows != 1 || out2[0].ThrottledFlows != 0 {
+		t.Fatalf("upload retransmit throttling must flag UpThrottledFlows=1 without flagging download: %+v", out2)
+	}
+
+	// 3) Upload burst-then-throttle: >= 100 KB/s in [0..3s] (360KB), < 25 KB/s in [3s..13s] (50KB over 10s = 5 KB/s) with 2 up retrans -> UpThrottledFlows == 1.
+	t2 := t0.Add(6 * time.Minute)
+	establishFlow(ft, t2, 53003, 3000)
+	upSeq3 := uint32(10000)
+	burstUp := make([]byte, 18*1024)
+	for i := 0; i < 20; i++ {
+		ts := t2.Add(150*time.Millisecond + time.Duration(i*140)*time.Millisecond)
+		ft.HandlePacket(tcpC2SSeq(ts, 53003, upSeq3, ACK, burstUp))
+		upSeq3 += uint32(len(burstUp))
+	}
+	slowUp := make([]byte, 5*1024)
+	for i := 0; i < 10; i++ {
+		ts := t2.Add(4*time.Second + time.Duration(i)*time.Second)
+		ft.HandlePacket(tcpC2SSeq(ts, 53003, upSeq3, ACK, slowUp))
+		upSeq3 += uint32(len(slowUp))
+	}
+	rseq := upSeq3 - uint32(len(slowUp))
+	ft.HandlePacket(tcpC2SSeq(t2.Add(13*time.Second+20*time.Millisecond), 53003, rseq, ACK, slowUp))
+	ft.HandlePacket(tcpC2SSeq(t2.Add(13*time.Second+40*time.Millisecond), 53003, rseq, ACK, slowUp))
+	ft.HandlePacket(tcpC2SSeq(t2.Add(13*time.Second+90*time.Millisecond), 53003, upSeq3, FIN|ACK, nil))
+
+	out3, _ := ft.Flush(t2.Add(2 * time.Minute))
+	if len(out3) != 1 || out3[0].UpThrottledFlows != 1 {
+		t.Fatalf("upload burst-then-throttle not flagged: %+v", out3)
+	}
+
+	// 4) Bidirectional UDP/Hysteria2 upload + download goodput tracking.
+	t3 := t0.Add(9 * time.Minute)
+	obf := make([]byte, 64)
+	cInit, _ := Parse(buildUDPFrame(clientIP, serverIP, 54000, 4433, obf), t3)
+	sTime := t3.Add(2 * time.Millisecond)
+	sReply, _ := Parse(buildUDPFrame(serverIP, clientIP, 4433, 54000, obf), sTime)
+	ft.HandlePacket(cInit)
+	ft.HandlePacket(sReply)
+	chunk := make([]byte, 10*1024)
+	for i := 1; i <= 5; i++ {
+		ts := sTime.Add(time.Duration(i*500) * time.Millisecond) // 50KB up + 80KB down over 2.5s
+		cu, _ := Parse(buildUDPFrame(clientIP, serverIP, 54000, 4433, chunk), ts)
+		sd, _ := Parse(buildUDPFrame(serverIP, clientIP, 4433, 54000, append(chunk, make([]byte, 6*1024)...)), ts)
+		ft.HandlePacket(cu)
+		ft.HandlePacket(sd)
+	}
+	out4, _ := ft.Flush(t3.Add(2 * time.Minute))
+	if len(out4) != 1 || out4[0].UpGoodputKBps < 18 || out4[0].GoodputKBps < 30 {
+		t.Fatalf("UDP symmetric bidirectional upload+download goodput missing: %+v", out4)
+	}
 }

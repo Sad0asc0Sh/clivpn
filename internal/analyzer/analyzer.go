@@ -1,6 +1,6 @@
 // Package analyzer implements the time-aware baseline & anomaly engine:
 // 2-consecutive-window confirmation, mass-outage vs tunnel vs per-route vs
-// DPI-throttling classification, and live ISP Direct-quality rankings (6h TTL).
+// download/upload DPI-throttling classification, and live ISP Direct-quality rankings (6h TTL).
 package analyzer
 
 import (
@@ -17,10 +17,25 @@ import (
 const (
 	KindRouteDisrupted = "ROUTE_DISRUPTED"
 	KindDPIThrottling  = "DPI_THROTTLING"
+	KindUploadThrottled = "UPLOAD_THROTTLED"
 	KindNetworkOutage  = "NETWORK_OUTAGE"
 	KindTunnelDown     = "TUNNEL_LINK_DOWN"
 	KindRecovered      = "RECOVERED"
 	KindProbingWarning = "PROBING_WARNING"
+)
+
+// NeutralUnknownRTTPenalty prevents unmeasured RTT (0ms) from receiving a fake
+// 99.9/100 speed bonus; equivalent to a neutral 100ms RTT baseline.
+const NeutralUnknownRTTPenalty = 8.0
+
+// StatusLevel represents the route health classification independent of probing.
+type StatusLevel uint8
+
+const (
+	StatusExcellent StatusLevel = iota
+	StatusThrottled
+	StatusUploadThrottled
+	StatusDisrupted
 )
 
 // RouteKey identifies one analyzed route (no IP material).
@@ -71,7 +86,7 @@ type Config struct {
 	RTTFactor      float64       // safe default: p50 > 2.5x baseline
 	RetransCeil    float64       // safe default: retransmit_pct >= 8%
 	ThrottleCeil   float64       // safe default: throttle_pct >= 30%
-	MinDataPkts    int           // min downstream data packets for retransmission trigger (default 20)
+	MinDataPkts    int           // min data packets for retransmission trigger (default 20)
 	MinActiveFlows int           // min active flows for throttle_pct trigger (default 3)
 	RankingTTL     time.Duration // default 6h
 }
@@ -93,49 +108,57 @@ func DefaultConfig() Config {
 
 // Alternative is one healthy, non-throttled Direct route suggested for a disrupted/throttled ISP.
 type Alternative struct {
-	NodeID      string  `json:"node_id"`
-	InboundID   int     `json:"inbound_id"`
-	Protocol    string  `json:"protocol,omitempty"`
-	Transport   string  `json:"transport,omitempty"`
-	Security    string  `json:"security,omitempty"`
-	Score       float64 `json:"score"`
-	Success     float64 `json:"success_rate"`
-	P50         float64 `json:"p50_rtt"`
-	EarlyDrop   float64 `json:"early_drop_rate"`
-	RetransPct  float64 `json:"retrans_pct,omitempty"`
-	ThrottlePct float64 `json:"throttle_pct,omitempty"`
-	GoodputKBps float64 `json:"goodput_kbps,omitempty"`
+	NodeID        string  `json:"node_id"`
+	InboundID     int     `json:"inbound_id"`
+	Protocol      string  `json:"protocol,omitempty"`
+	Transport     string  `json:"transport,omitempty"`
+	Security      string  `json:"security,omitempty"`
+	Score         float64 `json:"score"`
+	Success       float64 `json:"success_rate"`
+	P50           float64 `json:"p50_rtt"`
+	EarlyDrop     float64 `json:"early_drop_rate"`
+	RetransPct    float64 `json:"retrans_pct,omitempty"`
+	ThrottlePct   float64 `json:"throttle_pct,omitempty"`
+	GoodputKBps   float64 `json:"goodput_kbps,omitempty"`
+	UpRetransPct  float64 `json:"up_retrans_pct,omitempty"`
+	UpThrottlePct float64 `json:"up_throttle_pct,omitempty"`
+	UpGoodputKBps float64 `json:"up_goodput_kbps,omitempty"`
 }
 
 // Alert is one engine decision (persisted to alerts_log, sent via notify).
 type Alert struct {
-	Time         time.Time
-	Kind         string
-	NodeID       string
-	InboundID    int
-	Protocol     string
-	Transport    string
-	Security     string
-	ASN          uint
-	Province     string
-	ISP          string
-	Success      float64
-	P50          float64
-	P95          float64
-	EarlyDrop    float64
-	RetransPct   float64
-	ThrottlePct  float64
-	GoodputKBps  float64
-	Nodes        int // NETWORK_OUTAGE: number of affected distinct nodes
-	Alternatives []Alternative
+	Time          time.Time
+	Kind          string
+	NodeID        string
+	InboundID     int
+	Protocol      string
+	Transport     string
+	Security      string
+	ASN           uint
+	Province      string
+	ISP           string
+	Success       float64
+	P50           float64
+	P95           float64
+	EarlyDrop     float64
+	RetransPct    float64
+	ThrottlePct   float64
+	GoodputKBps   float64
+	UpRetransPct  float64
+	UpThrottlePct float64
+	UpGoodputKBps float64
+	Nodes         int // NETWORK_OUTAGE: number of affected distinct nodes
+	Alternatives  []Alternative
 }
 
 type routeState struct {
-	badStreak       int
-	throttleStreak  int
-	goodStreak      int
-	alerted         bool
-	throttleAlerted bool
+	badStreak         int
+	throttleStreak    int
+	upThrottleStreak  int
+	goodStreak        int
+	alerted           bool
+	throttleAlerted   bool
+	upThrottleAlerted bool
 }
 
 // Analyzer keeps per-route confirmation state across 5-minute evaluations.
@@ -187,27 +210,51 @@ func rate(n, d int) float64 {
 	return float64(n) / float64(d) * 100
 }
 
-// QualityInput holds the telemetry metrics used to score a Direct route.
+// QualityInput holds the symmetric download + upload telemetry metrics used to
+// score and classify a Direct route.
 type QualityInput struct {
-	SuccessPct   float64
-	EarlyDropPct float64
-	RetransPct   float64
-	ThrottlePct  float64
-	P50RTT       float64
-	P95RTT       float64
-	ProbeScore   int
+	SuccessPct    float64
+	EarlyDropPct  float64
+	RetransPct    float64
+	UpRetransPct  float64
+	ThrottlePct   float64
+	UpThrottlePct float64
+	P50RTT        float64
+	P95RTT        float64
+	ProbeScore    int
 }
 
-// ScoreRoute computes the Phase 6 anti-DPI Direct quality score in [0, 100].
-func ScoreRoute(in QualityInput) float64 {
+// HealthScore computes the bidirectional network health score in [0, 100]
+// without the probing penalty, so healthy probed routes are never mislabeled
+// as throttled.
+func HealthScore(in QualityInput) float64 {
 	s := in.SuccessPct
-	s -= 3.0 * in.RetransPct
-	s -= 1.5 * in.ThrottlePct
+	s -= 2.5 * in.RetransPct
+	s -= 3.0 * in.UpRetransPct
+	s -= 1.2 * in.ThrottlePct
+	s -= 1.5 * in.UpThrottlePct
 	s -= 2.0 * in.EarlyDropPct
-	s -= 0.08 * in.P50RTT
-	if jitter := in.P95RTT - in.P50RTT; jitter > 0 {
-		s -= 0.05 * jitter
+	if in.P50RTT > 0 {
+		s -= 0.08 * in.P50RTT
+		if jitter := in.P95RTT - in.P50RTT; jitter > 0 {
+			s -= 0.05 * jitter
+		}
+	} else {
+		s -= NeutralUnknownRTTPenalty
 	}
+	if s < 0 {
+		return 0
+	}
+	if s > 100 {
+		return 100
+	}
+	return s
+}
+
+// ScoreRoute computes the v1.3.0 bidirectional anti-DPI Direct quality score in
+// [0, 100], weighting both Download and Upload integrity plus probing penalty.
+func ScoreRoute(in QualityInput) float64 {
+	s := HealthScore(in)
 	if in.ProbeScore >= 40 {
 		s -= 25
 	}
@@ -218,6 +265,32 @@ func ScoreRoute(in QualityInput) float64 {
 		return 100
 	}
 	return s
+}
+
+// ClassifyRoute determines the route's traffic-light status independently from
+// probing risk so a healthy route with high probe_score keeps StatusExcellent
+// alongside a separate probed indicator.
+func ClassifyRoute(in QualityInput) (level StatusLevel, probed bool) {
+	probed = in.ProbeScore >= 40
+	hs := HealthScore(in)
+	if in.SuccessPct < 60 || in.EarlyDropPct >= 25 {
+		return StatusDisrupted, probed
+	}
+	if in.RetransPct < 2 && in.UpRetransPct < 2 && in.ThrottlePct == 0 && in.UpThrottlePct == 0 && in.SuccessPct >= 95 {
+		return StatusExcellent, probed
+	}
+	upThrottled := in.UpRetransPct >= 8 || in.UpThrottlePct >= 30
+	downThrottled := in.RetransPct >= 8 || in.ThrottlePct >= 30
+	if upThrottled && !downThrottled {
+		return StatusUploadThrottled, probed
+	}
+	if hs < 50 {
+		return StatusDisrupted, probed
+	}
+	if downThrottled || upThrottled || hs < 75 {
+		return StatusThrottled, probed
+	}
+	return StatusExcellent, probed
 }
 
 // QualityScore is the normalized 0..100 Direct composite score prioritizing
@@ -265,13 +338,16 @@ func (a *Analyzer) Evaluate(windows []storage.RouteWindow, inbounds []InboundInf
 	var active []eval
 	newlyBad := map[RouteKey]bool{}
 	newlyThrottled := map[RouteKey]bool{}
+	newlyUpThrottled := map[RouteKey]bool{}
 	var alerts []Alert
 
 	for _, w := range windows {
 		hasAttempts := w.Attempts >= a.cfg.MinSamples
-		hasThrottleSample := (w.DataPkts >= a.cfg.MinDataPkts && (hasAttempts || w.ActiveFlows >= a.cfg.MinActiveFlows || w.DataPkts >= 50)) ||
+		hasDownThrottleSample := (w.DataPkts >= a.cfg.MinDataPkts && (hasAttempts || w.ActiveFlows >= a.cfg.MinActiveFlows || w.DataPkts >= 50)) ||
 			w.ActiveFlows >= a.cfg.MinActiveFlows
-		if !hasAttempts && !hasThrottleSample {
+		hasUpThrottleSample := (w.UpDataPkts >= a.cfg.MinDataPkts && (hasAttempts || w.ActiveFlows >= a.cfg.MinActiveFlows || w.UpDataPkts >= 50)) ||
+			(w.ActiveFlows >= a.cfg.MinActiveFlows && w.UpThrottledFlows > 0)
+		if !hasAttempts && !hasDownThrottleSample && !hasUpThrottleSample {
 			continue
 		}
 		k := keyOf(w)
@@ -280,6 +356,8 @@ func (a *Analyzer) Evaluate(windows []storage.RouteWindow, inbounds []InboundInf
 		early := rate(w.EarlyDrops, w.Attempts)
 		retrans := rate(w.RetransPkts, w.DataPkts)
 		throttle := rate(w.ThrottledFlows, w.ActiveFlows)
+		upRetrans := rate(w.UpRetransPkts, w.UpDataPkts)
+		upThrottle := rate(w.UpThrottledFlows, w.ActiveFlows)
 
 		bad := false
 		if hasAttempts {
@@ -291,6 +369,10 @@ func (a *Analyzer) Evaluate(windows []storage.RouteWindow, inbounds []InboundInf
 		retransBad := w.DataPkts >= a.cfg.MinDataPkts && retrans >= a.cfg.RetransCeil
 		throttleBad := w.ActiveFlows >= a.cfg.MinActiveFlows && throttle >= a.cfg.ThrottleCeil
 		throttled := retransBad || throttleBad
+
+		upRetransBad := w.UpDataPkts >= a.cfg.MinDataPkts && upRetrans >= a.cfg.RetransCeil
+		upThrottleBad := w.ActiveFlows >= a.cfg.MinActiveFlows && upThrottle >= a.cfg.ThrottleCeil
+		upThrottled := upRetransBad || upThrottleBad
 
 		ibMeta := metaByKey[fmt.Sprintf("%s|%d", k.NodeID, k.InboundID)]
 		sec := w.Security
@@ -312,38 +394,57 @@ func (a *Analyzer) Evaluate(windows []storage.RouteWindow, inbounds []InboundInf
 		case bad:
 			st.badStreak++
 			st.throttleStreak = 0
+			st.upThrottleStreak = 0
 			st.goodStreak = 0
 			if st.badStreak >= 2 && !st.alerted {
 				st.alerted = true
 				newlyBad[k] = true
 			}
-		case throttled:
-			st.throttleStreak++
+		case throttled || upThrottled:
 			st.badStreak = 0
 			st.goodStreak = 0
-			if st.throttleStreak >= 2 && !st.throttleAlerted && !st.alerted {
-				st.throttleAlerted = true
-				newlyThrottled[k] = true
+			if throttled {
+				st.throttleStreak++
+				if st.throttleStreak >= 2 && !st.throttleAlerted && !st.alerted {
+					st.throttleAlerted = true
+					newlyThrottled[k] = true
+				}
+			} else {
+				st.throttleStreak = 0
+			}
+			if upThrottled {
+				st.upThrottleStreak++
+				if st.upThrottleStreak >= 2 && !st.upThrottleAlerted && !st.alerted {
+					st.upThrottleAlerted = true
+					newlyUpThrottled[k] = true
+				}
+			} else {
+				st.upThrottleStreak = 0
 			}
 		default:
 			st.goodStreak++
 			st.badStreak = 0
 			st.throttleStreak = 0
-			if (st.alerted || st.throttleAlerted) && st.goodStreak >= 2 {
+			st.upThrottleStreak = 0
+			if (st.alerted || st.throttleAlerted || st.upThrottleAlerted) && st.goodStreak >= 2 {
 				st.alerted = false
 				st.throttleAlerted = false
+				st.upThrottleAlerted = false
 				alerts = append(alerts, Alert{
 					Time: now, Kind: KindRecovered, NodeID: k.NodeID, InboundID: k.InboundID,
 					Protocol: ibMeta.Protocol, Transport: ibMeta.Transport, Security: sec,
 					ASN: k.ASN, Province: prov, ISP: isp,
 					Success: success, P50: w.P50, P95: w.P95, EarlyDrop: early,
 					RetransPct: retrans, ThrottlePct: throttle, GoodputKBps: w.GoodputKBps,
+					UpRetransPct: upRetrans, UpThrottlePct: upThrottle, UpGoodputKBps: w.UpGoodputKBps,
 				})
 			}
 		}
 		active = append(active, eval{
 			w: w, success: success, early: early, retrans: retrans, throttle: throttle,
-			bad: bad, throttled: throttled, isp: isp, province: prov,
+			upRetrans: upRetrans, upThrottle: upThrottle,
+			bad: bad, throttled: throttled, upThrottled: upThrottled,
+			isp: isp, province: prov,
 			protocol: ibMeta.Protocol, transport: ibMeta.Transport, security: sec,
 		})
 	}
@@ -434,10 +535,11 @@ func (a *Analyzer) Evaluate(windows []storage.RouteWindow, inbounds []InboundInf
 			ASN: k.ASN, Province: e.province, ISP: e.isp,
 			Success: e.success, P50: e.w.P50, P95: e.w.P95, EarlyDrop: e.early,
 			RetransPct: e.retrans, ThrottlePct: e.throttle, GoodputKBps: e.w.GoodputKBps,
+			UpRetransPct: e.upRetrans, UpThrottlePct: e.upThrottle, UpGoodputKBps: e.w.UpGoodputKBps,
 			Alternatives: alts,
 		})
 	}
-	// 4) DPI_THROTTLING: mid-stream retransmit loss or burst-then-throttle even when handshake is 100%.
+	// 4) DPI_THROTTLING: downstream retransmit loss or burst-then-throttle even when handshake is 100%.
 	for _, e := range active {
 		k := keyOf(e.w)
 		if !newlyThrottled[k] || handled[k] {
@@ -450,11 +552,29 @@ func (a *Analyzer) Evaluate(windows []storage.RouteWindow, inbounds []InboundInf
 			ASN: k.ASN, Province: e.province, ISP: e.isp,
 			Success: e.success, P50: e.w.P50, P95: e.w.P95, EarlyDrop: e.early,
 			RetransPct: e.retrans, ThrottlePct: e.throttle, GoodputKBps: e.w.GoodputKBps,
+			UpRetransPct: e.upRetrans, UpThrottlePct: e.upThrottle, UpGoodputKBps: e.w.UpGoodputKBps,
+			Alternatives: alts,
+		})
+	}
+	// 4b) UPLOAD_THROTTLED: asymmetric client->server upload retransmits or burst-then-throttle.
+	for _, e := range active {
+		k := keyOf(e.w)
+		if !newlyUpThrottled[k] || handled[k] {
+			continue
+		}
+		alts := healthyAlternatives(active, k, direct, probeScores)
+		alerts = append(alerts, Alert{
+			Time: now, Kind: KindUploadThrottled, NodeID: k.NodeID, InboundID: k.InboundID,
+			Protocol: e.protocol, Transport: e.transport, Security: e.security,
+			ASN: k.ASN, Province: e.province, ISP: e.isp,
+			Success: e.success, P50: e.w.P50, P95: e.w.P95, EarlyDrop: e.early,
+			RetransPct: e.retrans, ThrottlePct: e.throttle, GoodputKBps: e.w.GoodputKBps,
+			UpRetransPct: e.upRetrans, UpThrottlePct: e.upThrottle, UpGoodputKBps: e.w.UpGoodputKBps,
 			Alternatives: alts,
 		})
 	}
 
-	// 5) Probing warnings (cooldown/dedup handled by notify).
+	// 5) Probing warnings (4h cooldown/dedup handled by notify).
 	for ibKey, score := range probeScores {
 		if score < 40 {
 			continue
@@ -478,7 +598,7 @@ func healthyAlternatives(active []routeEval, k RouteKey, direct map[string]bool,
 	var alts []Alternative
 	for _, h := range active {
 		hk := keyOf(h.w)
-		if hk.ASN != k.ASN || hk.Province != k.Province || hk == k || h.bad || h.throttled {
+		if hk.ASN != k.ASN || hk.Province != k.Province || hk == k || h.bad || h.throttled || h.upThrottled {
 			continue
 		}
 		ibKey := fmt.Sprintf("%s|%d", h.w.NodeID, h.w.InboundID)
@@ -486,16 +606,25 @@ func healthyAlternatives(active []routeEval, k RouteKey, direct map[string]bool,
 			continue
 		}
 		ps := probeScores[ibKey]
+		score := ScoreRoute(QualityInput{
+			SuccessPct: h.success, EarlyDropPct: h.early,
+			RetransPct: h.retrans, UpRetransPct: h.upRetrans,
+			ThrottlePct: h.throttle, UpThrottlePct: h.upThrottle,
+			P50RTT: h.w.P50, P95RTT: h.w.P95, ProbeScore: ps,
+		})
 		alts = append(alts, Alternative{
 			NodeID: h.w.NodeID, InboundID: h.w.InboundID,
 			Protocol: h.protocol, Transport: h.transport, Security: h.security,
-			Score:       QualityScore(h.success, h.early, h.retrans, h.throttle, h.w.P50, h.w.P95, ps),
-			Success:     h.success,
-			P50:         h.w.P50,
-			EarlyDrop:   h.early,
-			RetransPct:  h.retrans,
-			ThrottlePct: h.throttle,
-			GoodputKBps: h.w.GoodputKBps,
+			Score:         score,
+			Success:       h.success,
+			P50:           h.w.P50,
+			EarlyDrop:     h.early,
+			RetransPct:    h.retrans,
+			ThrottlePct:   h.throttle,
+			GoodputKBps:   h.w.GoodputKBps,
+			UpRetransPct:  h.upRetrans,
+			UpThrottlePct: h.upThrottle,
+			UpGoodputKBps: h.w.UpGoodputKBps,
 		})
 	}
 	sort.Slice(alts, func(i, j int) bool { return alts[i].Score > alts[j].Score })
@@ -507,18 +636,21 @@ func healthyAlternatives(active []routeEval, k RouteKey, direct map[string]bool,
 
 // routeEval is one evaluated route window.
 type routeEval struct {
-	w         storage.RouteWindow
-	success   float64
-	early     float64
-	retrans   float64
-	throttle  float64
-	bad       bool
-	throttled bool
-	isp       string
-	province  string
-	protocol  string
-	transport string
-	security  string
+	w           storage.RouteWindow
+	success     float64
+	early       float64
+	retrans     float64
+	throttle    float64
+	upRetrans   float64
+	upThrottle  float64
+	bad         bool
+	throttled   bool
+	upThrottled bool
+	isp         string
+	province    string
+	protocol    string
+	transport   string
+	security    string
 }
 
 // rankings publishes ISP-specific rankings only when the ISP is observed
@@ -547,9 +679,15 @@ func (a *Analyzer) rankings(active []routeEval, direct map[string]bool, probeSco
 		}
 		for _, e := range es {
 			ps := probeScores[fmt.Sprintf("%s|%d", e.w.NodeID, e.w.InboundID)]
+			score := ScoreRoute(QualityInput{
+				SuccessPct: e.success, EarlyDropPct: e.early,
+				RetransPct: e.retrans, UpRetransPct: e.upRetrans,
+				ThrottlePct: e.throttle, UpThrottlePct: e.upThrottle,
+				P50RTT: e.w.P50, P95RTT: e.w.P95, ProbeScore: ps,
+			})
 			out = append(out, storage.Ranking{
 				ASN: k.asn, Province: k.province, NodeID: e.w.NodeID, InboundID: e.w.InboundID,
-				Score:     QualityScore(e.success, e.early, e.retrans, e.throttle, e.w.P50, e.w.P95, ps),
+				Score:     score,
 				Success:   e.success,
 				P50:       e.w.P50,
 				EarlyDrop: e.early,

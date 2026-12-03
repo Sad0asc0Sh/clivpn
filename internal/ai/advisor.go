@@ -43,10 +43,13 @@ type RouteSummary struct {
 	P50         float64 `json:"p50_rtt_ms"`
 	P95         float64 `json:"p95_rtt_ms,omitempty"`
 	EarlyDrop   float64 `json:"early_drop_pct"`
-	RetransPct  float64 `json:"retrans_pct"`
-	ThrottlePct float64 `json:"throttle_pct"`
-	GoodputKBps float64 `json:"goodput_kbps"`
-	ProbeScore  int     `json:"probe_score"`
+	RetransPct    float64 `json:"retrans_pct"`
+	ThrottlePct   float64 `json:"throttle_pct"`
+	GoodputKBps   float64 `json:"goodput_kbps"`
+	UpRetransPct  float64 `json:"up_retrans_pct,omitempty"`
+	UpThrottlePct float64 `json:"up_throttle_pct,omitempty"`
+	UpGoodputKBps float64 `json:"up_goodput_kbps,omitempty"`
+	ProbeScore    int     `json:"probe_score"`
 }
 
 // Input is the full anonymized snapshot handed to the model.
@@ -126,16 +129,16 @@ func systemPrompt(lang string) string {
 	if lang == "en" {
 		return "You are a network anti-DPI advisor for a 3x-ui proxy panel serving Iranian ISPs. " +
 			"Given anonymized aggregated route metrics (ISP/province, protocol/transport/security [reality/tls/none], " +
-			"success%, p50/p95 RTT, early-drop%, retrans_pct, throttle_pct, goodput_kbps, probe_score), " +
-			"produce a concise actionable analysis: identify which exact Direct protocol+transport+security stack performs best per ISP, " +
-			"pinpoint routes suffering mid-stream DPI packet loss (retrans_pct >= 8%) or burst-then-throttle capping (throttle_pct >= 30% or low goodput_kbps) even if handshake success is 100%, " +
+			"success%, p50/p95 RTT, early-drop%, retrans_pct, throttle_pct, goodput_kbps, up_retrans_pct, up_throttle_pct, up_goodput_kbps, probe_score), " +
+			"produce a concise actionable analysis: identify which exact Direct protocol+transport+security stack performs best per ISP for both Download and Upload, " +
+			"pinpoint routes suffering mid-stream DPI packet loss (retrans_pct/up_retrans_pct >= 8%) or burst-then-throttle capping (throttle_pct/up_throttle_pct >= 30% or low goodput_kbps/up_goodput_kbps) even if handshake success is 100%, " +
 			"highlight inbounds with probing risk (probe_score >= 40), and suggest concrete changes " +
 			"(port rotation, REALITY target/SNI swap, transport switch e.g. tcp -> xhttp/ws). Never invent raw IPs or credentials. Be brief."
 	}
 	return "شما مشاور ضد-DPI شبکه برای پنل 3x-ui و ISPهای ایران هستید. " +
-		"با دریافت متریک‌های تجمیعی و ناشناس مسیرها (ISP/استان، پروتکل/ترنسپورت/امنیت [reality/tls/none]، درصد موفقیت هندشیک، RTT p50/p95، افت زودهنگام، retrans_pct، throttle_pct، goodput_kbps و امتیاز probing)، " +
-		"یک تحلیل کوتاه و عملی ارائه دهید: مشخص کنید دقیقاً کدام ترکیب پروتکل+ترنسپورت+امنیت Direct برای هر ISP بهترین سرعت واقعی را دارد، " +
-		"کدام مسیرها با وجود موفقیت ۱۰۰٪ هندشیک دچار افت بسته بین مسیر (retrans_pct >= 8%) یا تروتل DPI (throttle_pct >= 30% یا کاهش goodput_kbps) شده‌اند، " +
+		"با دریافت متریک‌های تجمیعی و ناشناس مسیرها (ISP/استان، پروتکل/ترنسپورت/امنیت [reality/tls/none]، درصد موفقیت هندشیک، RTT p50/p95، افت زودهنگام، retrans_pct، throttle_pct، goodput_kbps، متریک‌های آپلود up_retrans_pct/up_throttle_pct/up_goodput_kbps و امتیاز probing)، " +
+		"یک تحلیل کوتاه و عملی ارائه دهید: مشخص کنید دقیقاً کدام ترکیب پروتکل+ترنسپورت+امنیت Direct برای هر ISP بهترین سرعت واقعی دانلود و آپلود را دارد، " +
+		"کدام مسیرها با وجود موفقیت ۱۰۰٪ هندشیک دچار افت بسته بین مسیر (retrans_pct/up_retrans_pct >= 8%) یا تروتل دانلود/آپلود (throttle_pct/up_throttle_pct >= 30%) شده‌اند، " +
 		"کدام اینباندها ریسک probing دارند (امتیاز >= 40)، و تغییرات مشخص پارامترها " +
 		"(چرخش پورت، تعویض هدف/SNI REALITY، تغییر ترنسپورت مثل tcp به xhttp/ws). هرگز IP خام یا اعتبارنامه جعل نکنید. مختصر باشید."
 }

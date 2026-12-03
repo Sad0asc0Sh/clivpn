@@ -220,3 +220,26 @@ func TestDPIThrottlingFormattingAndKeyboard(t *testing.T) {
 		t.Fatal("DPI_THROTTLING alert must attach actionable inline keyboard")
 	}
 }
+
+func TestUploadThrottledAndNodeLabelsFormatting(t *testing.T) {
+	n := New(Config{Language: "fa"})
+	n.SetNodeLabels(map[string]string{"master": "🇩🇪 آلمان", "1": "🇺🇸 آمریکا"})
+	alert := analyzer.Alert{
+		Time: time.Now(), Kind: analyzer.KindUploadThrottled,
+		NodeID: "master", InboundID: 40, Protocol: "vless", Transport: "ws", Security: "tls",
+		ASN: 58224, ISP: "TCI (مخابرات)",
+		Success: 100, P50: 0, UpRetransPct: 12.5, UpThrottlePct: 50, UpGoodputKBps: 16,
+		Alternatives: []analyzer.Alternative{
+			{NodeID: "1", InboundID: 27, Protocol: "vless", Transport: "xhttp", Security: "reality", Score: 92.0, UpRetransPct: 0.3, UpGoodputKBps: 240, P50: 65},
+		},
+	}
+	msg := n.Format(alert)
+	for _, want := range []string{"UPLOAD_THROTTLED", "🇩🇪 آلمان #40", "🇺🇸 آمریکا #27", "Up Retrans: 12.5%", "16 KB/s", "RTT p50: -"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("FA UPLOAD_THROTTLED missing %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "0ms") {
+		t.Fatalf("0ms must render '-' instead: %s", msg)
+	}
+}

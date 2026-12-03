@@ -256,3 +256,93 @@ func TestDeleteUnknownISPMetrics(t *testing.T) {
 		t.Fatalf("expected only real ISP row to remain, got: %+v", cells)
 	}
 }
+
+func TestV130UploadColumnsMigrationAndCellsRange(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v117.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v117DDL := `
+	CREATE TABLE nodes (
+		id TEXT PRIMARY KEY, name TEXT, addr TEXT,
+		last_heartbeat INTEGER, online INTEGER,
+		ports_observed INTEGER, pps REAL, collector_status TEXT,
+		scanner_packets_filtered INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE route_metrics_5m (
+		window_start INTEGER, node_id TEXT, inbound_id INTEGER, port INTEGER,
+		protocol TEXT, transport TEXT, asn INTEGER, isp TEXT, province TEXT,
+		attempts INTEGER, handshake_ok INTEGER, handshake_fail INTEGER, early_drops INTEGER,
+		rtt_samples TEXT, rtt_p50 REAL, rtt_p95 REAL,
+		security TEXT NOT NULL DEFAULT '',
+		data_pkts INTEGER NOT NULL DEFAULT 0,
+		retrans_pkts INTEGER NOT NULL DEFAULT 0,
+		active_flows INTEGER NOT NULL DEFAULT 0,
+		throttled_flows INTEGER NOT NULL DEFAULT 0,
+		goodput_kbps REAL NOT NULL DEFAULT 0,
+		PRIMARY KEY (window_start, node_id, inbound_id, port, protocol, transport, asn, isp, province)
+	);`
+	if _, err := rawDB.Exec(v117DDL); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	baseWS := now.Add(-6 * time.Hour).Truncate(5 * time.Minute)
+	if _, err := rawDB.Exec(`INSERT INTO route_metrics_5m VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		baseWS.Unix(), "master", 44, 2053, "vless", "xhttp", 197207, "MCI (همراه اول)", "Tehran",
+		20, 20, 0, 0, "[40]", 40, 40, "reality", 100, 1, 4, 0, 400); err != nil {
+		t.Fatal(err)
+	}
+	rawDB.Close()
+
+	// Idempotent startup migration.
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("first Open migration failed: %v", err)
+	}
+	s.Close()
+	s, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("second Open migration failed: %v", err)
+	}
+	defer s.Close()
+
+	recentWS := now.Add(-15 * time.Minute).Truncate(5 * time.Minute)
+	if err := s.MergeBuckets([]Bucket{
+		{
+			NodeID: "master", InboundID: 44, Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality",
+			ASN: 197207, ISP: "MCI (همراه اول)", Province: "Tehran", WindowStart: recentWS,
+			Attempts: 30, OK: 30, Samples: []float64{35, 45},
+			DataPkts: 200, RetransPkts: 2, ActiveFlows: 6, ThrottledFlows: 0, GoodputKBps: 500,
+			UpDataPkts: 150, UpRetransPkts: 15, UpThrottledFlows: 3, UpGoodputKBps: 140,
+		},
+		{
+			NodeID: "master", InboundID: 44, Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality",
+			ASN: 197207, ISP: "MCI (همراه اول)", Province: "Tehran", WindowStart: recentWS.Add(time.Minute),
+			Attempts: 10, OK: 10, Samples: []float64{45},
+			DataPkts: 100, RetransPkts: 0, ActiveFlows: 2, ThrottledFlows: 0, GoodputKBps: 520,
+			UpDataPkts: 50, UpRetransPkts: 5, UpThrottledFlows: 1, UpGoodputKBps: 160,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	recentCells, err := s.Cells(now.Add(-time.Hour))
+	if err != nil || len(recentCells) != 1 {
+		t.Fatalf("recent cells wrong: %+v err=%v", recentCells, err)
+	}
+	rc := recentCells[0]
+	if rc.UpDataPkts != 200 || rc.UpRetransPkts != 20 || rc.UpThrottledFlows != 4 || rc.UpGoodputKBps < 144 || rc.UpGoodputKBps > 146 {
+		t.Fatalf("upload metrics merge wrong: %+v", rc)
+	}
+
+	baseCells, err := s.CellsRange(now.Add(-25*time.Hour), now.Add(-time.Hour))
+	if err != nil || len(baseCells) != 1 || baseCells[0].Attempts != 20 || baseCells[0].UpDataPkts != 0 {
+		t.Fatalf("CellsRange baseline wrong: %+v err=%v", baseCells, err)
+	}
+
+	rw, err := s.RouteWindowsAt(recentWS.Truncate(5 * time.Minute))
+	if err != nil || len(rw) != 1 || rw[0].UpDataPkts != 200 || rw[0].UpRetransPkts != 20 || rw[0].UpThrottledFlows != 4 {
+		t.Fatalf("RouteWindowsAt upload fields wrong: %+v err=%v", rw, err)
+	}
+}

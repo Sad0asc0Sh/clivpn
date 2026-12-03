@@ -216,13 +216,90 @@ func TestQualityScoreProbeAndPhase6Penalties(t *testing.T) {
 	if QualityScore(0, 100, 20, 50, 5000, 6000, 80) != 0 {
 		t.Fatal("score must clamp at 0")
 	}
-	if QualityScore(100, 0, 0, 0, 0, 0, 0) != 100 {
-		t.Fatal("perfect route must score 100")
+	// Unmeasured RTT (0ms) must NOT award a fake 100.0 speed bonus.
+	unmeasured := QualityScore(100, 0, 0, 0, 0, 0, 0)
+	if unmeasured >= 99.0 || unmeasured != 100-NeutralUnknownRTTPenalty {
+		t.Fatalf("0ms unmeasured RTT got %v, want %v (no artificial bonus)", unmeasured, 100-NeutralUnknownRTTPenalty)
 	}
-	// Check exact penalties: 100 - 3*5 - 1.5*20 - 2*1 - 0.08*50 - 0.05*(150-50) = 100 - 15 - 30 - 2 - 4 - 5 = 44.
-	got := QualityScore(100, 1, 5, 20, 50, 150, 0)
-	if got < 43.99 || got > 44.01 {
-		t.Fatalf("QualityScore = %v, want 44.0", got)
+	// Check exact symmetric weights:
+	// 100 - 2.5*4 (downRetrans) - 3.0*5 (upRetrans) - 1.2*10 (downThrottle) - 1.5*20 (upThrottle) - 2*1 (early) - 0.08*50 (p50) - 0.05*(150-50) (jitter)
+	// = 100 - 10 - 15 - 12 - 30 - 2 - 4 - 5 = 22.0.
+	got := ScoreRoute(QualityInput{
+		SuccessPct: 100, EarlyDropPct: 1,
+		RetransPct: 4, UpRetransPct: 5,
+		ThrottlePct: 10, UpThrottlePct: 20,
+		P50RTT: 50, P95RTT: 150, ProbeScore: 0,
+	})
+	if got < 21.99 || got > 22.01 {
+		t.Fatalf("ScoreRoute = %v, want 22.0", got)
+	}
+}
+
+func TestClassifyRouteHealthyProbedNotMislabeled(t *testing.T) {
+	level, probed := ClassifyRoute(QualityInput{
+		SuccessPct: 99, EarlyDropPct: 0,
+		RetransPct: 0.4, UpRetransPct: 0.2,
+		ThrottlePct: 0, UpThrottlePct: 0,
+		P50RTT: 55, P95RTT: 80, ProbeScore: 100,
+	})
+	if level != StatusExcellent || !probed {
+		t.Fatalf("healthy route with probe_score=100 must stay StatusExcellent + probed=true, got level=%v probed=%v", level, probed)
+	}
+	// Pure upload throttle (download healthy) -> StatusUploadThrottled.
+	upLevel, upProbed := ClassifyRoute(QualityInput{
+		SuccessPct: 100, RetransPct: 0.5, UpRetransPct: 11.0,
+		ThrottlePct: 0, UpThrottlePct: 40, P50RTT: 45, P95RTT: 60,
+	})
+	if upLevel != StatusUploadThrottled || upProbed {
+		t.Fatalf("pure upload throttling got level=%v probed=%v", upLevel, upProbed)
+	}
+}
+
+func TestUploadThrottledAlertAndRecovery(t *testing.T) {
+	a := New(DefaultConfig(), zeroBaseline)
+	mk := func(ws time.Time, upRetrans, upThrottled int) []storage.RouteWindow {
+		return []storage.RouteWindow{
+			{
+				NodeID: "master", InboundID: 1, ASN: 58224, ISP: "TCI (مخابرات)", Province: "Tehran",
+				Security: "reality", WindowStart: ws, Attempts: 20, OK: 20, EarlyDrops: 0, P50: 48, P95: 90,
+				DataPkts: 200, RetransPkts: 1, ActiveFlows: 10, ThrottledFlows: 0, GoodputKBps: 420,
+				UpDataPkts: 100, UpRetransPkts: upRetrans, UpThrottledFlows: upThrottled, UpGoodputKBps: 18,
+			},
+			{
+				NodeID: "master", InboundID: 44, ASN: 58224, ISP: "TCI (مخابرات)", Province: "Tehran",
+				Security: "reality", WindowStart: ws, Attempts: 20, OK: 20, EarlyDrops: 0, P50: 42, P95: 65,
+				DataPkts: 200, RetransPkts: 1, ActiveFlows: 10, ThrottledFlows: 0, GoodputKBps: 480,
+				UpDataPkts: 150, UpRetransPkts: 1, UpThrottledFlows: 0, UpGoodputKBps: 260,
+			},
+		}
+	}
+
+	alerts, _ := a.Evaluate(mk(t0, 12, 4), testInbounds(), nil, t0)
+	if countKind(alerts, KindUploadThrottled) != 0 {
+		t.Fatalf("1 upload-throttled window must not alert: %+v", alerts)
+	}
+	alerts, _ = a.Evaluate(mk(t0.Add(5*time.Minute), 12, 4), testInbounds(), nil, t0.Add(5*time.Minute))
+	if countKind(alerts, KindDPIThrottling) != 0 || countKind(alerts, KindRouteDisrupted) != 0 {
+		t.Fatalf("pure upload throttling must emit UPLOAD_THROTTLED only: %+v", alerts)
+	}
+	if countKind(alerts, KindUploadThrottled) != 1 {
+		t.Fatalf("want 1 UPLOAD_THROTTLED alert, got %+v", alerts)
+	}
+	for _, al := range alerts {
+		if al.Kind == KindUploadThrottled {
+			if al.UpRetransPct != 12 || al.UpThrottlePct != 40 || al.UpGoodputKBps != 18 {
+				t.Fatalf("UPLOAD_THROTTLED metrics wrong: %+v", al)
+			}
+			if len(al.Alternatives) != 1 || al.Alternatives[0].InboundID != 44 {
+				t.Fatalf("UPLOAD_THROTTLED must attach healthy Direct alternative master/44: %+v", al.Alternatives)
+			}
+		}
+	}
+
+	a.Evaluate(mk(t0.Add(10*time.Minute), 1, 0), testInbounds(), nil, t0.Add(10*time.Minute))
+	alerts, _ = a.Evaluate(mk(t0.Add(15*time.Minute), 1, 0), testInbounds(), nil, t0.Add(15*time.Minute))
+	if countKind(alerts, KindRecovered) != 1 {
+		t.Fatalf("want 1 RECOVERED alert after upload throttling clears: %+v", alerts)
 	}
 }
 

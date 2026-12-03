@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -9,16 +10,16 @@ func TestReplayScoring(t *testing.T) {
 	d := NewProbeDetector("master")
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-	d.ObserveClientHello(1, "fpA", t0)
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50000->443", t0)
 	if s, r, _ := d.Score(1, t0); s != 0 || r != 0 {
 		t.Fatalf("first hello must not score: %d %d", s, r)
 	}
-	d.ObserveClientHello(1, "fpA", t0.Add(time.Minute))
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50001->443", t0.Add(time.Minute))
 	if s, r, _ := d.Score(1, t0.Add(time.Minute)); s != 20 || r != 1 {
-		t.Fatalf("one replay = 20, got %d (r=%d)", s, r)
+		t.Fatalf("one replay on new port = 20, got %d (r=%d)", s, r)
 	}
 	for i := 2; i <= 6; i++ {
-		d.ObserveClientHello(1, "fpA", t0.Add(time.Duration(i)*time.Minute))
+		d.ObserveClientHello(1, "fpA", fmt.Sprintf("203.0.113.0:%d->443", 50000+i), t0.Add(time.Duration(i)*time.Minute))
 	}
 	s, r, _ := d.Score(1, t0.Add(7*time.Minute))
 	if s != 80 {
@@ -29,11 +30,34 @@ func TestReplayScoring(t *testing.T) {
 	}
 }
 
+func TestSameTupleRetransmitDoesNotScoreAndDifferentPortReplayScores(t *testing.T) {
+	d := NewProbeDetector("master")
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	// Same 4-tuple TCP retransmission of identical ClientHello (same 32-byte random) must NOT score.
+	d.ObserveClientHello(44, "fpSameRandom", "203.0.113.0:51234->2053", t0)
+	d.ObserveClientHello(44, "fpSameRandom", "203.0.113.0:51234->2053", t0.Add(200*time.Millisecond))
+	d.ObserveClientHello(44, "fpSameRandom", "203.0.113.0:51234->2053", t0.Add(600*time.Millisecond))
+	d.ObserveClientHello(44, "fpSameRandom", "203.0.113.0:51234->2053", t0.Add(2*time.Second))
+	if s, r, _ := d.Score(44, t0.Add(3*time.Second)); s != 0 || r != 0 {
+		t.Fatalf("same 4-tuple TCP retransmissions must NOT score as replay: score=%d replays=%d", s, r)
+	}
+	if ev := d.DrainEvents(); len(ev) != 0 {
+		t.Fatalf("same 4-tuple retransmissions must emit no events: %+v", ev)
+	}
+
+	// Replay of exact ClientHello on a DIFFERENT client port (DPI active prober) MUST score +20.
+	d.ObserveClientHello(44, "fpSameRandom", "203.0.113.0:59999->2053", t0.Add(10*time.Second))
+	if s, r, _ := d.Score(44, t0.Add(10*time.Second)); s != 20 || r != 1 {
+		t.Fatalf("different-port replay must score 20, got score=%d replays=%d", s, r)
+	}
+}
+
 func TestReplayTTLExpiry(t *testing.T) {
 	d := NewProbeDetector("master")
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	d.ObserveClientHello(1, "fpA", t0)
-	d.ObserveClientHello(1, "fpA", t0.Add(11*time.Minute)) // TTL 10m expired
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50000->443", t0)
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50001->443", t0.Add(11*time.Minute)) // TTL 10m expired
 	if s, _, _ := d.Score(1, t0.Add(11*time.Minute)); s != 0 {
 		t.Fatalf("expired fingerprint must not count as replay, score=%d", s)
 	}
@@ -78,9 +102,9 @@ func TestBurstOutsideWindowIgnored(t *testing.T) {
 func TestWarningThresholdAndCombinedCap(t *testing.T) {
 	d := NewProbeDetector("master")
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	d.ObserveClientHello(1, "fpA", t0)
-	d.ObserveClientHello(1, "fpA", t0.Add(time.Minute))
-	d.ObserveClientHello(1, "fpA", t0.Add(2*time.Minute))
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50000->443", t0)
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50001->443", t0.Add(time.Minute))
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50002->443", t0.Add(2*time.Minute))
 	s, _, _ := d.Score(1, t0.Add(2*time.Minute))
 	if s < WarningThreshold {
 		t.Fatalf("2 replays = 40 must reach warning threshold, got %d", s)
@@ -98,8 +122,8 @@ func TestWarningThresholdAndCombinedCap(t *testing.T) {
 func TestRollingWindowPrune(t *testing.T) {
 	d := NewProbeDetector("master")
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	d.ObserveClientHello(1, "fpA", t0)
-	d.ObserveClientHello(1, "fpA", t0.Add(time.Minute))
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50000->443", t0)
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50001->443", t0.Add(time.Minute))
 	if s, _, _ := d.Score(1, t0.Add(7*time.Hour)); s != 0 {
 		t.Fatalf("6h rolling window must prune old replays, got %d", s)
 	}
@@ -108,8 +132,8 @@ func TestRollingWindowPrune(t *testing.T) {
 func TestDrainEvents(t *testing.T) {
 	d := NewProbeDetector("master")
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	d.ObserveClientHello(1, "fpA", t0)
-	d.ObserveClientHello(1, "fpA", t0.Add(time.Minute))
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50000->443", t0)
+	d.ObserveClientHello(1, "fpA", "203.0.113.0:50001->443", t0.Add(time.Minute))
 	ev := d.DrainEvents()
 	if len(ev) != 1 || ev[0].Kind != "replay" || ev[0].NodeID != "master" || ev[0].InboundID != 1 {
 		t.Fatalf("bad events: %+v", ev)

@@ -10,11 +10,13 @@ import (
 	"unicode/utf8"
 
 	"clivpn/internal/analyzer"
+	"clivpn/internal/config"
 	"clivpn/internal/doctor"
 	"clivpn/internal/geoip"
 	"clivpn/internal/remediate"
 	"clivpn/internal/stats"
 	"clivpn/internal/storage"
+	"clivpn/internal/tuner"
 )
 
 func localized(language, fa, en string) string {
@@ -41,22 +43,52 @@ func navigationKeyboard(language, refresh string) *InlineKeyboardMarkup {
 	}}}
 }
 
+func ispFilterKeyboard(language, view, active string) *InlineKeyboardMarkup {
+	if active == "" {
+		active = "all"
+	}
+	lbl := func(code, fa, en string) string {
+		text := localized(language, fa, en)
+		if active == code {
+			return "✓ " + text
+		}
+		return text
+	}
+	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
+		{
+			button(lbl("mci", "همراه اول", "MCI"), view+":mci"),
+			button(lbl("irancell", "ایرانسل", "Irancell"), view+":irancell"),
+			button(lbl("tci", "مخابرات", "TCI"), view+":tci"),
+		},
+		{
+			button(lbl("shatel", "شاتل", "Shatel"), view+":shatel"),
+			button(lbl("all", "همه", "All"), view+":all"),
+		},
+		{
+			button(localized(language, "🏠 منو", "🏠 Menu"), "menu"),
+			button(localized(language, "♻️ بروزرسانی", "♻️ Refresh"), view+":"+active),
+		},
+	}}
+}
+
 func mainKeyboard(language string) *InlineKeyboardMarkup {
 	if language == "en" {
 		return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 			{button("📊 Health matrix", "matrix"), button("⚡ Protocol speed", "speed")},
+			{button("📍 Compare locations", "locations"), button("⬆️⬇️ Upload & Download", "updown")},
 			{button("🛡️ Probing", "probes"), button("🖥️ Nodes", "nodes")},
+			{button("⚙️ Kernel (BBR)", "kernel"), button("🩺 Health check", "doctor")},
 			{button("🤖 AI analysis", "ai"), button("🔧 Anti-DPI (MCP)", "plan")},
-			{button("🔔 Alerts", "alerts"), button("🩺 Health check", "doctor")},
-			{button("🔄 Sync 3x-ui", "sync"), button("♻️ Refresh", "refresh")},
+			{button("🔔 Alerts", "alerts"), button("🔄 Sync 3x-ui", "sync"), button("♻️ Refresh", "refresh")},
 		}}
 	}
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 		{button("📊 ماتریس سلامت", "matrix"), button("⚡ سرعت پروتکل‌ها", "speed")},
+		{button("📍 مقایسه لوکیشن‌ها", "locations"), button("⬆️⬇️ آپلود و دانلود", "updown")},
 		{button("🛡️ Probing", "probes"), button("🖥️ وضعیت نودها", "nodes")},
+		{button("⚙️ وضعیت کرنل (BBR)", "kernel"), button("🩺 چک سلامت", "doctor")},
 		{button("🤖 تحلیل هوش مصنوعی", "ai"), button("🔧 ضد-DPI (MCP)", "plan")},
-		{button("🔔 هشدارها", "alerts"), button("🩺 چک سلامت", "doctor")},
-		{button("🔄 سینک 3x-ui", "sync"), button("♻️ بروزرسانی", "refresh")},
+		{button("🔔 هشدارها", "alerts"), button("🔄 سینک 3x-ui", "sync"), button("♻️ بروزرسانی", "refresh")},
 	}}
 }
 
@@ -88,7 +120,7 @@ func SplitMessage(text string) []string {
 		text = " "
 	}
 	if !utf8.ValidString(text) {
-		text = strings.ToValidUTF8(text, "�")
+		text = strings.ToValidUTF8(text, "\ufffd")
 	}
 	if len(text) <= MaxMessageBytes {
 		return []string{text}
@@ -137,6 +169,271 @@ func (b *Bot) errorView(err error) string {
 	return "<b>⚠️ عملیات ناموفق بود</b>\n" + html.EscapeString(err.Error())
 }
 
+func (b *Bot) routeDisplay(nodeID string, inboundID int) string {
+	return config.NodeInboundLabel(b.cfg.NodeLabels, nodeID, inboundID)
+}
+
+func (b *Bot) nodeDisplay(nodeID string) string {
+	lbl := config.NodeLabel(b.cfg.NodeLabels, nodeID)
+	if lbl != nodeID {
+		return fmt.Sprintf("%s (%s)", lbl, nodeID)
+	}
+	return nodeID
+}
+
+func formatGoodput(_ int, kbps float64) string {
+	if kbps <= 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.0f KB/s", kbps)
+}
+
+func formatRTT(ms float64) string {
+	if ms <= 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.0fms", ms)
+}
+
+func stackLabel(protocol, transport, security string) string {
+	parts := make([]string, 0, 3)
+	for _, p := range []string{protocol, transport, security} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
+		return "?+?"
+	}
+	return strings.Join(parts, "+")
+}
+
+func statusBadge(language string, success, earlyDrop, retrans, upRetrans, throttle, upThrottle, p50, p95 float64, probeScore int) string {
+	level, probed := analyzer.ClassifyRoute(analyzer.QualityInput{
+		SuccessPct:    success,
+		EarlyDropPct:  earlyDrop,
+		RetransPct:    retrans,
+		UpRetransPct:  upRetrans,
+		ThrottlePct:   throttle,
+		UpThrottlePct: upThrottle,
+		P50RTT:        p50,
+		P95RTT:        p95,
+		ProbeScore:    probeScore,
+	})
+	var badge string
+	switch level {
+	case analyzer.StatusDisrupted:
+		badge = localized(language, "🔴 مختل", "🔴 Disrupted")
+	case analyzer.StatusUploadThrottled:
+		badge = localized(language, "🟡 تروتل آپلود", "🟡 Upload Throttled")
+	case analyzer.StatusThrottled:
+		badge = localized(language, "🟡 تروتل", "🟡 Throttled")
+	default:
+		badge = localized(language, "🟢 عالی", "🟢 Excellent")
+	}
+	if probed {
+		badge += " 🛡️"
+	}
+	return badge
+}
+
+func cleanCellISPLabel(cell storage.Cell) string {
+	return geoip.FormatISPLabel(geoip.NormalizeISP(cell.ASN, cell.ISP, ""), cell.Province)
+}
+
+func isCellUnknownISP(cell storage.Cell) bool {
+	return geoip.IsUnknownISP(geoip.NormalizeISP(cell.ASN, cell.ISP, ""))
+}
+
+func matchesISPFilter(cell storage.Cell, filter string) bool {
+	f := strings.ToLower(strings.TrimSpace(filter))
+	if f == "" || f == "all" {
+		return true
+	}
+	norm := strings.ToLower(geoip.NormalizeISP(cell.ASN, cell.ISP, ""))
+	switch f {
+	case "mci":
+		return cell.ASN == 197207 || cell.ASN == 49666 || strings.Contains(norm, "mci") || strings.Contains(norm, "همراه اول")
+	case "irancell":
+		return cell.ASN == 44244 || strings.Contains(norm, "irancell") || strings.Contains(norm, "ایرانسل")
+	case "tci":
+		return cell.ASN == 58224 || cell.ASN == 12880 || cell.ASN == 48159 || cell.ASN == 25124 || strings.Contains(norm, "tci") || strings.Contains(norm, "مخابرات")
+	case "shatel":
+		return cell.ASN == 31549 || strings.Contains(norm, "shatel") || strings.Contains(norm, "شاتل")
+	default:
+		return strings.Contains(norm, f)
+	}
+}
+
+func (b *Bot) loadTelemetryContext(since time.Duration) (recent, baseline []storage.Cell, inbounds []storage.Inbound, probeScores map[string]int, err error) {
+	now := time.Now()
+	recent, err = b.deps.Store.Cells(now.Add(-since))
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	baseline, _ = b.deps.Store.CellsRange(now.Add(-25*time.Hour), now.Add(-since))
+	inbounds, _ = b.deps.Store.Inbounds()
+	probeScores = map[string]int{}
+	if sums, err := b.deps.Store.ProbeSummaries(now.Add(-6 * time.Hour)); err == nil {
+		for _, ps := range sums {
+			probeScores[fmt.Sprintf("%s|%d", ps.NodeID, ps.InboundID)] = ps.Score
+		}
+	}
+	return recent, baseline, inbounds, probeScores, nil
+}
+
+// executiveVerdict renders the 2-line plain-language summary at the top of
+// dashboard, matrix, speed, locations, and updown views.
+func (b *Bot) executiveVerdict(recent, baseline []storage.Cell, inbounds []storage.Inbound, probeScores map[string]int) string {
+	direct := map[string]bool{}
+	secByKey := map[string]string{}
+	for _, ib := range inbounds {
+		k := fmt.Sprintf("%s|%d", ib.NodeID, ib.ID)
+		secByKey[k] = ib.Security
+		if ib.Direct {
+			direct[k] = true
+		}
+	}
+	hasKnown := false
+	for _, c := range recent {
+		if (c.Attempts > 0 || c.DataPkts > 0 || c.UpDataPkts > 0 || c.ActiveFlows > 0) && !isCellUnknownISP(c) {
+			hasKnown = true
+			break
+		}
+	}
+	nodeTrends := analyzer.ComputeNodeTrends(recent, baseline)
+
+	type candidate struct {
+		cell       storage.Cell
+		sec        string
+		score      float64
+		success    float64
+		early      float64
+		retrans    float64
+		upRetrans  float64
+		throttle   float64
+		upThrottle float64
+		direct     bool
+	}
+	var bestDirect, bestAny *candidate
+	var uploadWarn, downWarn *candidate
+	for _, c := range recent {
+		if c.Attempts == 0 && c.DataPkts == 0 && c.UpDataPkts == 0 && c.ActiveFlows == 0 {
+			continue
+		}
+		if hasKnown && isCellUnknownISP(c) {
+			continue
+		}
+		ibKey := fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)
+		sec := c.Security
+		if sec == "" {
+			sec = secByKey[ibKey]
+		}
+		s := percentage(c.OK, c.Attempts)
+		e := percentage(c.EarlyDrops, c.Attempts)
+		r := percentage(c.RetransPkts, c.DataPkts)
+		ur := percentage(c.UpRetransPkts, c.UpDataPkts)
+		th := percentage(c.ThrottledFlows, c.ActiveFlows)
+		uth := percentage(c.UpThrottledFlows, c.ActiveFlows)
+		sc := analyzer.ScoreRoute(analyzer.QualityInput{
+			SuccessPct: s, EarlyDropPct: e,
+			RetransPct: r, UpRetransPct: ur,
+			ThrottlePct: th, UpThrottlePct: uth,
+			P50RTT: c.P50, P95RTT: c.P95, ProbeScore: probeScores[ibKey],
+		})
+		cand := candidate{
+			cell: c, sec: sec, score: sc,
+			success: s, early: e, retrans: r, upRetrans: ur,
+			throttle: th, upThrottle: uth, direct: direct[ibKey],
+		}
+		if cand.direct && (bestDirect == nil || cand.score > bestDirect.score) {
+			cp := cand
+			bestDirect = &cp
+		}
+		if bestAny == nil || cand.score > bestAny.score {
+			cp := cand
+			bestAny = &cp
+		}
+		if (ur >= 8 || uth >= 30) && (uploadWarn == nil || ur > uploadWarn.upRetrans) {
+			cp := cand
+			uploadWarn = &cp
+		}
+		if (s < 60 || e >= 25 || r >= 8 || th >= 30) && (downWarn == nil || cand.score < downWarn.score) {
+			cp := cand
+			downWarn = &cp
+		}
+	}
+	best := bestDirect
+	if best == nil {
+		best = bestAny
+	}
+	if best == nil {
+		return ""
+	}
+	stack := stackLabel(best.cell.Protocol, best.cell.Transport, best.sec)
+	route := b.routeDisplay(best.cell.NodeID, best.cell.InboundID)
+	trend := analyzer.FormatTrendBadge(nodeTrends[best.cell.NodeID], b.cfg.Language)
+	if trend != "" {
+		trend = " " + trend
+	}
+	line1 := fmt.Sprintf(
+		localized(b.cfg.Language,
+			"🏆 <b>بهترین مسیر الان:</b> %s (%s) — ⬇️ %s | ⬆️ %s | RTT %s%s",
+			"🏆 <b>Best route now:</b> %s (%s) — ⬇️ %s | ⬆️ %s | RTT %s%s"),
+		html.EscapeString(route), html.EscapeString(stack),
+		formatGoodput(best.cell.ActiveFlows, best.cell.GoodputKBps),
+		formatGoodput(best.cell.ActiveFlows, best.cell.UpGoodputKBps),
+		formatRTT(best.cell.P50), trend,
+	)
+
+	var line2 string
+	switch {
+	case uploadWarn != nil:
+		isp := cleanCellISPLabel(uploadWarn.cell)
+		wRoute := b.routeDisplay(uploadWarn.cell.NodeID, uploadWarn.cell.InboundID)
+		line2 = fmt.Sprintf(
+			localized(b.cfg.Language,
+				"⚠️ <b>هشدار آپلود:</b> تروتل/افت آپلود در %s روی %s (Up Retrans %.1f%%)",
+				"⚠️ <b>Upload alert:</b> upload throttling for %s on %s (Up Retrans %.1f%%)"),
+			html.EscapeString(isp), html.EscapeString(wRoute), uploadWarn.upRetrans,
+		)
+	case downWarn != nil:
+		isp := cleanCellISPLabel(downWarn.cell)
+		wRoute := b.routeDisplay(downWarn.cell.NodeID, downWarn.cell.InboundID)
+		line2 = fmt.Sprintf(
+			localized(b.cfg.Language,
+				"⚠️ <b>هشدار مسیر:</b> افت/تروتل در %s روی %s (موفقیت %.0f%%، Retrans %.1f%%)",
+				"⚠️ <b>Route alert:</b> drop/throttling for %s on %s (Success %.0f%%, Retrans %.1f%%)"),
+			html.EscapeString(isp), html.EscapeString(wRoute), downWarn.success, downWarn.retrans,
+		)
+	default:
+		var probedRoute string
+		var maxProbe int
+		for k, sc := range probeScores {
+			if sc >= 40 && sc > maxProbe {
+				maxProbe = sc
+				probedRoute = k
+			}
+		}
+		if probedRoute != "" {
+			parts := strings.SplitN(probedRoute, "|", 2)
+			var ib int
+			fmt.Sscanf(parts[1], "%d", &ib)
+			line2 = fmt.Sprintf(
+				localized(b.cfg.Language,
+					"🛡️ <b>وضعیت کلی:</b> ترافیک دانلود و آپلود سالم است؛ %s پایش probing (%d/100) دارد.",
+					"🛡️ <b>Overall:</b> Download & Upload are healthy; %s has probing score %d/100."),
+				html.EscapeString(b.routeDisplay(parts[0], ib)), maxProbe,
+			)
+		} else {
+			line2 = localized(b.cfg.Language,
+				"✅ <b>وضعیت کلی:</b> همه مسیرهای فعال در دانلود و آپلود پایدار و بدون تروتل هستند.",
+				"✅ <b>Overall:</b> all active routes are stable with zero Download/Upload throttling.")
+		}
+	}
+	return line1 + "\n" + line2
+}
+
 func (b *Bot) dashboard(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
 	if b.deps.Store == nil {
 		return "", nil, fmt.Errorf("panel store is unavailable")
@@ -174,94 +471,68 @@ func (b *Bot) dashboard(ctx context.Context) (string, *InlineKeyboardMarkup, err
 			mcpStatus = "disabled"
 		}
 	}
+	recent, base, _, probeScores, _ := b.loadTelemetryContext(time.Hour)
+	verdict := b.executiveVerdict(recent, base, inbounds, probeScores)
 	var text string
 	if b.cfg.Language == "en" {
-		text = fmt.Sprintf("<b>clivpn %s — Admin Panel</b>\n\n🟢 Nodes online: <b>%d/%d</b>\n📡 Direct inbounds: <b>%d</b>\n🔧 MCP: <b>%s</b>\n🔔 Alerts (24h): <b>%d</b>",
-			html.EscapeString(b.cfg.Version), online, len(nodes), direct, html.EscapeString(mcpStatus), alerts)
+		text = fmt.Sprintf("<b>clivpn %s — Admin Panel</b>\n", html.EscapeString(b.cfg.Version))
+		if verdict != "" {
+			text += verdict + "\n"
+		}
+		text += fmt.Sprintf("\n🟢 Nodes online: <b>%d/%d</b>\n📡 Direct inbounds: <b>%d</b>\n🔧 MCP: <b>%s</b>\n🔔 Alerts (24h): <b>%d</b>",
+			online, len(nodes), direct, html.EscapeString(mcpStatus), alerts)
 	} else {
-		text = fmt.Sprintf("<b>clivpn %s — پنل مدیریت</b>\n\n🟢 نودهای آنلاین: <b>%d/%d</b>\n📡 اینباند Direct: <b>%d</b>\n🔧 وضعیت MCP: <b>%s</b>\n🔔 هشدارهای ۲۴ ساعت: <b>%d</b>",
-			html.EscapeString(b.cfg.Version), online, len(nodes), direct, html.EscapeString(mcpStatus), alerts)
+		text = fmt.Sprintf("<b>clivpn %s — پنل مدیریت</b>\n", html.EscapeString(b.cfg.Version))
+		if verdict != "" {
+			text += verdict + "\n"
+		}
+		text += fmt.Sprintf("\n🟢 نودهای آنلاین: <b>%d/%d</b>\n📡 اینباند Direct: <b>%d</b>\n🔧 وضعیت MCP: <b>%s</b>\n🔔 هشدارهای ۲۴ ساعت: <b>%d</b>",
+			online, len(nodes), direct, html.EscapeString(mcpStatus), alerts)
 	}
 	return text, mainKeyboard(b.cfg.Language), nil
 }
 
-func stackLabel(protocol, transport, security string) string {
-	parts := make([]string, 0, 3)
-	for _, p := range []string{protocol, transport, security} {
-		if p != "" {
-			parts = append(parts, p)
-		}
-	}
-	if len(parts) == 0 {
-		return "?+?"
-	}
-	return strings.Join(parts, "+")
-}
-
-func statusBadge(language string, success, earlyDrop, retrans, throttle, score float64) string {
-	if success < 60 || earlyDrop >= 25 || score < 50 {
-		return localized(language, "🔴 مختل", "🔴 Disrupted")
-	}
-	if retrans >= 8 || throttle >= 30 || score < 75 {
-		return localized(language, "🟡 تروتل", "🟡 Throttled")
-	}
-	return localized(language, "🟢 عالی", "🟢 Excellent")
-}
-
-func formatGoodput(_ int, kbps float64) string {
-	if kbps <= 0 {
-		return "-"
-	}
-	return fmt.Sprintf("%.0f KB/s", kbps)
-}
-
-func cleanCellISPLabel(cell storage.Cell) string {
-	return geoip.FormatISPLabel(geoip.NormalizeISP(cell.ASN, cell.ISP, ""), cell.Province)
-}
-
-func isCellUnknownISP(cell storage.Cell) bool {
-	return geoip.IsUnknownISP(geoip.NormalizeISP(cell.ASN, cell.ISP, ""))
-}
-
 func (b *Bot) matrix(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
+	return b.matrixFiltered(ctx, "all")
+}
+
+func (b *Bot) matrixFiltered(ctx context.Context, filter string) (string, *InlineKeyboardMarkup, error) {
 	if b.deps.Store == nil {
 		return "", nil, fmt.Errorf("panel store is unavailable")
 	}
-	cells, err := b.deps.Store.Cells(time.Now().Add(-time.Hour))
+	cells, baseCells, inbounds, probeScores, err := b.loadTelemetryContext(time.Hour)
 	if err != nil {
 		return "", nil, err
 	}
 	secByKey := map[string]string{}
-	if inbounds, err := b.deps.Store.Inbounds(); err == nil {
-		for _, ib := range inbounds {
-			secByKey[fmt.Sprintf("%s|%d", ib.NodeID, ib.ID)] = ib.Security
-		}
-	}
-	probeScores := map[string]int{}
-	if sums, err := b.deps.Store.ProbeSummaries(time.Now().Add(-6 * time.Hour)); err == nil {
-		for _, ps := range sums {
-			probeScores[fmt.Sprintf("%s|%d", ps.NodeID, ps.InboundID)] = ps.Score
-		}
+	for _, ib := range inbounds {
+		secByKey[fmt.Sprintf("%s|%d", ib.NodeID, ib.ID)] = ib.Security
 	}
 	hasKnown := false
 	for _, cell := range cells {
-		if (cell.Attempts > 0 || cell.DataPkts > 0 || cell.ActiveFlows > 0) && !isCellUnknownISP(cell) {
+		if (cell.Attempts > 0 || cell.DataPkts > 0 || cell.UpDataPkts > 0 || cell.ActiveFlows > 0) && !isCellUnknownISP(cell) {
 			hasKnown = true
 			break
 		}
 	}
+	ispTrends := analyzer.ComputeISPTrends(cells, baseCells)
 	type matrixRow struct {
-		ispLabel                                 string
-		cell                                     storage.Cell
-		sec                                      string
-		success, early, retrans, throttle, score float64
+		ispLabel                                               string
+		cell                                                   storage.Cell
+		sec                                                    string
+		success, early, retrans, upRetrans, throttle, upThrot  float64
+		score                                                  float64
+		probeScore                                             int
 	}
 	rows := make([]matrixRow, 0, len(cells))
 	for _, cell := range cells {
-		if cell.Attempts == 0 && cell.DataPkts == 0 && cell.ActiveFlows == 0 {
+		if cell.Attempts == 0 && cell.DataPkts == 0 && cell.UpDataPkts == 0 && cell.ActiveFlows == 0 {
 			continue
 		}
 		if hasKnown && isCellUnknownISP(cell) {
+			continue
+		}
+		if !matchesISPFilter(cell, filter) {
 			continue
 		}
 		ibKey := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
@@ -270,14 +541,19 @@ func (b *Bot) matrix(ctx context.Context) (string, *InlineKeyboardMarkup, error)
 			sec = secByKey[ibKey]
 		}
 		success, early := percentage(cell.OK, cell.Attempts), percentage(cell.EarlyDrops, cell.Attempts)
-		retrans, throttle := percentage(cell.RetransPkts, cell.DataPkts), percentage(cell.ThrottledFlows, cell.ActiveFlows)
+		retrans, upRetrans := percentage(cell.RetransPkts, cell.DataPkts), percentage(cell.UpRetransPkts, cell.UpDataPkts)
+		throttle, upThrot := percentage(cell.ThrottledFlows, cell.ActiveFlows), percentage(cell.UpThrottledFlows, cell.ActiveFlows)
+		ps := probeScores[ibKey]
 		score := analyzer.ScoreRoute(analyzer.QualityInput{
-			SuccessPct: success, EarlyDropPct: early, RetransPct: retrans, ThrottlePct: throttle,
-			P50RTT: cell.P50, P95RTT: cell.P95, ProbeScore: probeScores[ibKey],
+			SuccessPct: success, EarlyDropPct: early,
+			RetransPct: retrans, UpRetransPct: upRetrans,
+			ThrottlePct: throttle, UpThrottlePct: upThrot,
+			P50RTT: cell.P50, P95RTT: cell.P95, ProbeScore: ps,
 		})
 		rows = append(rows, matrixRow{
 			ispLabel: cleanCellISPLabel(cell), cell: cell, sec: sec,
-			success: success, early: early, retrans: retrans, throttle: throttle, score: score,
+			success: success, early: early, retrans: retrans, upRetrans: upRetrans,
+			throttle: throttle, upThrot: upThrot, score: score, probeScore: ps,
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool {
@@ -294,24 +570,44 @@ func (b *Bot) matrix(ctx context.Context) (string, *InlineKeyboardMarkup, error)
 	})
 	var out strings.Builder
 	out.WriteString(localized(b.cfg.Language, "<b>📊 ماتریس سلامت — ۱ ساعت اخیر</b>\n", "<b>📊 Health matrix — last hour</b>\n"))
+	if verdict := b.executiveVerdict(cells, baseCells, inbounds, probeScores); verdict != "" {
+		out.WriteString(verdict + "\n")
+	}
 	out.WriteString("<code>Success% | RTT p50 | Retrans% | Throttle% | Goodput | Score</code>")
 	if len(rows) == 0 {
 		out.WriteString("\n\n")
-		out.WriteString(localized(b.cfg.Language, "هنوز داده‌ای ثبت نشده است؛ اولین flush پس از حدود ۶۰ ثانیه انجام می‌شود.", "No telemetry yet. The first flush arrives after about 60 seconds."))
+		out.WriteString(localized(b.cfg.Language, "داده‌ای برای این فیلتر یافت نشد.", "No telemetry found for this filter yet."))
 	}
 	lastRoute := ""
 	for _, r := range rows {
 		if r.ispLabel != lastRoute {
-			fmt.Fprintf(&out, "\n\n<b>%s</b>", html.EscapeString(r.ispLabel))
+			trend := analyzer.FormatTrendBadge(ispTrends[r.ispLabel], b.cfg.Language)
+			if trend != "" {
+				fmt.Fprintf(&out, "\n\n<b>%s</b>  %s", html.EscapeString(r.ispLabel), trend)
+			} else {
+				fmt.Fprintf(&out, "\n\n<b>%s</b>", html.EscapeString(r.ispLabel))
+			}
 			lastRoute = r.ispLabel
 		}
-		badge := statusBadge(b.cfg.Language, r.success, r.early, r.retrans, r.throttle, r.score)
+		badge := statusBadge(b.cfg.Language, r.success, r.early, r.retrans, r.upRetrans, r.throttle, r.upThrot, r.cell.P50, r.cell.P95, r.probeScore)
 		stack := stackLabel(r.cell.Protocol, r.cell.Transport, r.sec)
-		fmt.Fprintf(&out, "\n• %s <b>%s/%d</b> (%s)\n  %.0f%% | %.0fms | %.1f%% | %.0f%% | %s | %.1f",
-			badge, html.EscapeString(r.cell.NodeID), r.cell.InboundID, html.EscapeString(stack),
-			r.success, r.cell.P50, r.retrans, r.throttle, formatGoodput(r.cell.ActiveFlows, r.cell.GoodputKBps), r.score)
+		goodputStr := formatGoodput(r.cell.ActiveFlows, r.cell.GoodputKBps)
+		if r.cell.UpGoodputKBps > 0 {
+			if r.cell.GoodputKBps > 0 {
+				goodputStr = fmt.Sprintf("⬇️%s / ⬆️%s", formatGoodput(r.cell.ActiveFlows, r.cell.GoodputKBps), formatGoodput(r.cell.ActiveFlows, r.cell.UpGoodputKBps))
+			} else {
+				goodputStr = fmt.Sprintf("- / ⬆️%s", formatGoodput(r.cell.ActiveFlows, r.cell.UpGoodputKBps))
+			}
+		}
+		retransStr := fmt.Sprintf("%.1f%%", r.retrans)
+		if r.upRetrans > 0 {
+			retransStr = fmt.Sprintf("%.1f%%/⬆️%.1f%%", r.retrans, r.upRetrans)
+		}
+		fmt.Fprintf(&out, "\n• %s <b>%s</b> (%s)\n  %.0f%% | %s | %s | %.0f%% | %s | %.1f",
+			badge, html.EscapeString(b.routeDisplay(r.cell.NodeID, r.cell.InboundID)), html.EscapeString(stack),
+			r.success, formatRTT(r.cell.P50), retransStr, r.throttle, goodputStr, r.score)
 	}
-	return out.String(), navigationKeyboard(b.cfg.Language, "matrix"), nil
+	return out.String(), ispFilterKeyboard(b.cfg.Language, "matrix", filter), nil
 }
 
 func percentage(value, total int) float64 {
@@ -322,36 +618,39 @@ func percentage(value, total int) float64 {
 }
 
 type speedRow struct {
-	ispLabel                                 string
-	nodeID                                   string
-	inboundID                                int
-	protocol, transport, security            string
-	activeFlows                              int
-	success, p50, early, retrans, throttle   float64
-	goodputKBps                              float64
-	score                                    float64
+	ispLabel                                             string
+	nodeID                                               string
+	inboundID                                            int
+	protocol, transport, security                        string
+	activeFlows                                          int
+	success, p50, early, retrans, upRetrans              float64
+	throttle, upThrottle                                 float64
+	goodputKBps, upGoodputKBps                           float64
+	score                                                float64
+	probeScore                                           int
 }
 
 type protocolSummary struct {
 	name                                       string
 	attempts, ok, earlyDrops                   int
 	dataPkts, retransPkts                      int
-	activeFlows, throttledFlows                int
+	upDataPkts, upRetransPkts                  int
+	activeFlows, throttledFlows, upThrotFlows  int
 	weightedP50, weightedP95, weightedTotal    float64
-	goodputs                                   []float64
+	goodputs, upGoodputs                       []float64
 	maxProbeScore                              int
 	isps                                       map[string]bool
 }
 
 func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
+	return b.speedFiltered(ctx, "all")
+}
+
+func (b *Bot) speedFiltered(ctx context.Context, filter string) (string, *InlineKeyboardMarkup, error) {
 	if b.deps.Store == nil {
 		return "", nil, fmt.Errorf("panel store is unavailable")
 	}
-	cells, err := b.deps.Store.Cells(time.Now().Add(-time.Hour))
-	if err != nil {
-		return "", nil, err
-	}
-	inbounds, err := b.deps.Store.Inbounds()
+	cells, baseCells, inbounds, probeScores, err := b.loadTelemetryContext(time.Hour)
 	if err != nil {
 		return "", nil, err
 	}
@@ -364,16 +663,10 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 			direct[k] = true
 		}
 	}
-	probeScores := map[string]int{}
-	if sums, err := b.deps.Store.ProbeSummaries(time.Now().Add(-6 * time.Hour)); err == nil {
-		for _, ps := range sums {
-			probeScores[fmt.Sprintf("%s|%d", ps.NodeID, ps.InboundID)] = ps.Score
-		}
-	}
 	hasKnown := false
 	for _, cell := range cells {
 		ibKey := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
-		if direct[ibKey] && (cell.Attempts > 0 || cell.DataPkts > 0 || cell.ActiveFlows > 0) && !isCellUnknownISP(cell) {
+		if direct[ibKey] && (cell.Attempts > 0 || cell.DataPkts > 0 || cell.UpDataPkts > 0 || cell.ActiveFlows > 0) && !isCellUnknownISP(cell) {
 			hasKnown = true
 			break
 		}
@@ -382,10 +675,13 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 	aggregates := map[string]*protocolSummary{}
 	for _, cell := range cells {
 		ibKey := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
-		if !direct[ibKey] || (cell.Attempts == 0 && cell.DataPkts == 0 && cell.ActiveFlows == 0) {
+		if !direct[ibKey] || (cell.Attempts == 0 && cell.DataPkts == 0 && cell.UpDataPkts == 0 && cell.ActiveFlows == 0) {
 			continue
 		}
 		if hasKnown && isCellUnknownISP(cell) {
+			continue
+		}
+		if !matchesISPFilter(cell, filter) {
 			continue
 		}
 		sec := cell.Security
@@ -393,10 +689,13 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 			sec = secByKey[ibKey]
 		}
 		success, early := percentage(cell.OK, cell.Attempts), percentage(cell.EarlyDrops, cell.Attempts)
-		retrans, throttle := percentage(cell.RetransPkts, cell.DataPkts), percentage(cell.ThrottledFlows, cell.ActiveFlows)
+		retrans, upRetrans := percentage(cell.RetransPkts, cell.DataPkts), percentage(cell.UpRetransPkts, cell.UpDataPkts)
+		throttle, upThrottle := percentage(cell.ThrottledFlows, cell.ActiveFlows), percentage(cell.UpThrottledFlows, cell.ActiveFlows)
 		ps := probeScores[ibKey]
 		score := analyzer.ScoreRoute(analyzer.QualityInput{
-			SuccessPct: success, EarlyDropPct: early, RetransPct: retrans, ThrottlePct: throttle,
+			SuccessPct: success, EarlyDropPct: early,
+			RetransPct: retrans, UpRetransPct: upRetrans,
+			ThrottlePct: throttle, UpThrottlePct: upThrottle,
 			P50RTT: cell.P50, P95RTT: cell.P95, ProbeScore: ps,
 		})
 		ispLabel := cleanCellISPLabel(cell)
@@ -404,7 +703,9 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 			ispLabel: ispLabel, nodeID: cell.NodeID, inboundID: cell.InboundID,
 			protocol: cell.Protocol, transport: cell.Transport, security: sec,
 			activeFlows: cell.ActiveFlows, success: success, p50: cell.P50, early: early,
-			retrans: retrans, throttle: throttle, goodputKBps: cell.GoodputKBps, score: score,
+			retrans: retrans, upRetrans: upRetrans, throttle: throttle, upThrottle: upThrottle,
+			goodputKBps: cell.GoodputKBps, upGoodputKBps: cell.UpGoodputKBps,
+			score: score, probeScore: ps,
 		}
 		if current, ok := best[ispLabel]; !ok || row.score > current.score {
 			best[ispLabel] = row
@@ -420,17 +721,25 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 		aggregate.earlyDrops += cell.EarlyDrops
 		aggregate.dataPkts += cell.DataPkts
 		aggregate.retransPkts += cell.RetransPkts
+		aggregate.upDataPkts += cell.UpDataPkts
+		aggregate.upRetransPkts += cell.UpRetransPkts
 		aggregate.activeFlows += cell.ActiveFlows
 		aggregate.throttledFlows += cell.ThrottledFlows
-		weight := float64(cell.Attempts)
-		if weight == 0 {
-			weight = 1
+		aggregate.upThrotFlows += cell.UpThrottledFlows
+		if cell.P50 > 0 {
+			weight := float64(cell.Attempts)
+			if weight == 0 {
+				weight = 1
+			}
+			aggregate.weightedP50 += cell.P50 * weight
+			aggregate.weightedP95 += cell.P95 * weight
+			aggregate.weightedTotal += weight
 		}
-		aggregate.weightedP50 += cell.P50 * weight
-		aggregate.weightedP95 += cell.P95 * weight
-		aggregate.weightedTotal += weight
 		if cell.GoodputKBps > 0 {
 			aggregate.goodputs = append(aggregate.goodputs, cell.GoodputKBps)
+		}
+		if cell.UpGoodputKBps > 0 {
+			aggregate.upGoodputs = append(aggregate.upGoodputs, cell.UpGoodputKBps)
 		}
 		if ps > aggregate.maxProbeScore {
 			aggregate.maxProbeScore = ps
@@ -448,26 +757,36 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 		return rows[i].ispLabel < rows[j].ispLabel
 	})
 	type aggregateRow struct {
-		name                                string
-		activeFlows                         int
-		success, p50, early, retrans, throt float64
-		goodputKBps, score                  float64
-		isps                                int
+		name                                                string
+		activeFlows                                         int
+		success, p50, p95, early, retrans, upRetrans, throt float64
+		upThrot, goodputKBps, upGoodputKBps, score          float64
+		maxProbeScore                                       int
+		isps                                                int
 	}
 	summaries := make([]aggregateRow, 0, len(aggregates))
 	for _, aggregate := range aggregates {
 		success, early := percentage(aggregate.ok, aggregate.attempts), percentage(aggregate.earlyDrops, aggregate.attempts)
-		retrans, throt := percentage(aggregate.retransPkts, aggregate.dataPkts), percentage(aggregate.throttledFlows, aggregate.activeFlows)
-		p50 := aggregate.weightedP50 / aggregate.weightedTotal
-		p95 := aggregate.weightedP95 / aggregate.weightedTotal
+		retrans, upRetrans := percentage(aggregate.retransPkts, aggregate.dataPkts), percentage(aggregate.upRetransPkts, aggregate.upDataPkts)
+		throt, upThrot := percentage(aggregate.throttledFlows, aggregate.activeFlows), percentage(aggregate.upThrotFlows, aggregate.activeFlows)
+		var p50, p95 float64
+		if aggregate.weightedTotal > 0 {
+			p50 = aggregate.weightedP50 / aggregate.weightedTotal
+			p95 = aggregate.weightedP95 / aggregate.weightedTotal
+		}
 		score := analyzer.ScoreRoute(analyzer.QualityInput{
-			SuccessPct: success, EarlyDropPct: early, RetransPct: retrans, ThrottlePct: throt,
+			SuccessPct: success, EarlyDropPct: early,
+			RetransPct: retrans, UpRetransPct: upRetrans,
+			ThrottlePct: throt, UpThrottlePct: upThrot,
 			P50RTT: p50, P95RTT: p95, ProbeScore: aggregate.maxProbeScore,
 		})
 		summaries = append(summaries, aggregateRow{
 			name: aggregate.name, activeFlows: aggregate.activeFlows,
-			success: success, p50: p50, early: early, retrans: retrans, throt: throt,
-			goodputKBps: stats.Percentile(aggregate.goodputs, 50), score: score, isps: len(aggregate.isps),
+			success: success, p50: p50, p95: p95, early: early, retrans: retrans, upRetrans: upRetrans,
+			throt: throt, upThrot: upThrot,
+			goodputKBps: stats.Percentile(aggregate.goodputs, 50),
+			upGoodputKBps: stats.Percentile(aggregate.upGoodputs, 50),
+			score: score, maxProbeScore: aggregate.maxProbeScore, isps: len(aggregate.isps),
 		})
 	}
 	sort.Slice(summaries, func(i, j int) bool {
@@ -478,30 +797,303 @@ func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 	})
 	var out strings.Builder
 	out.WriteString(localized(b.cfg.Language,
-		"<b>⚡ مقایسه Direct پروتکل/ترنسپورت — ۱ ساعت اخیر</b>\n<code>Success% | RTT p50 | Retrans% | Throttle% | Goodput | Score</code>",
-		"<b>⚡ Direct protocol/transport comparison — last hour</b>\n<code>Success% | RTT p50 | Retrans% | Throttle% | Goodput | Score</code>"))
+		"<b>⚡ مقایسه Direct پروتکل/ترنسپورت — ۱ ساعت اخیر</b>\n",
+		"<b>⚡ Direct protocol/transport comparison — last hour</b>\n"))
+	if verdict := b.executiveVerdict(cells, baseCells, inbounds, probeScores); verdict != "" {
+		out.WriteString(verdict + "\n")
+	}
+	out.WriteString("<code>Success% | RTT p50 | Retrans% | Throttle% | Down / Up | Score</code>")
 	if len(rows) == 0 {
 		out.WriteString("\n\n")
 		out.WriteString(localized(b.cfg.Language, "داده Direct کافی برای مقایسه وجود ندارد.", "No Direct telemetry is available for comparison."))
 	}
 	out.WriteString(localized(b.cfg.Language, "\n\n<b>بهترین مسیر هر ISP</b>", "\n\n<b>Best route per ISP</b>"))
 	for _, row := range rows {
-		badge := statusBadge(b.cfg.Language, row.success, row.early, row.retrans, row.throttle, row.score)
+		badge := statusBadge(b.cfg.Language, row.success, row.early, row.retrans, row.upRetrans, row.throttle, row.upThrottle, row.p50, row.p50, row.probeScore)
 		stack := stackLabel(row.protocol, row.transport, row.security)
-		fmt.Fprintf(&out, "\n\n<b>%s</b>\n%s <b>%s/%d</b> (%s)\nSuccess %.0f%% | p50 %.0fms | Retrans %.1f%% | Throttle %.0f%% | %s | Score %.1f",
-			html.EscapeString(row.ispLabel), badge, html.EscapeString(row.nodeID), row.inboundID, html.EscapeString(stack),
-			row.success, row.p50, row.retrans, row.throttle, formatGoodput(row.activeFlows, row.goodputKBps), row.score)
+		fmt.Fprintf(&out, "\n\n<b>%s</b>\n%s <b>%s</b> (%s)\nSuccess %.0f%% | p50 %s | Retrans %.1f%% (⬆️%.1f%%) | Throttle %.0f%% | ⬇️ %s | ⬆️ %s | Score %.1f",
+			html.EscapeString(row.ispLabel), badge, html.EscapeString(b.routeDisplay(row.nodeID, row.inboundID)), html.EscapeString(stack),
+			row.success, formatRTT(row.p50), row.retrans, row.upRetrans, row.throttle,
+			formatGoodput(row.activeFlows, row.goodputKBps), formatGoodput(row.activeFlows, row.upGoodputKBps), row.score)
 	}
 	if len(summaries) > 0 {
 		out.WriteString(localized(b.cfg.Language, "\n\n<b>جمع‌بندی کارایی پروتکل‌ها بین ISPها</b>\np50 میانگین وزنی مسیرهاست.", "\n\n<b>Protocol efficiency across ISPs</b>\np50 is attempt-weighted across routes."))
 		for i, summary := range summaries {
-			badge := statusBadge(b.cfg.Language, summary.success, summary.early, summary.retrans, summary.throt, summary.score)
-			fmt.Fprintf(&out, "\n%d. %s <b>%s</b> — Score %.1f\nSuccess %.0f%% | p50~%.0fms | Retrans %.1f%% | Throttle %.0f%% | %s | ISPs %d",
-				i+1, badge, html.EscapeString(summary.name), summary.score, summary.success, summary.p50, summary.retrans, summary.throt,
-				formatGoodput(summary.activeFlows, summary.goodputKBps), summary.isps)
+			badge := statusBadge(b.cfg.Language, summary.success, summary.early, summary.retrans, summary.upRetrans, summary.throt, summary.upThrot, summary.p50, summary.p95, summary.maxProbeScore)
+			fmt.Fprintf(&out, "\n%d. %s <b>%s</b> — Score %.1f\nSuccess %.0f%% | p50~%s | Retrans %.1f%% (⬆️%.1f%%) | Throttle %.0f%% | ⬇️ %s | ⬆️ %s | ISPs %d",
+				i+1, badge, html.EscapeString(summary.name), summary.score, summary.success, formatRTT(summary.p50),
+				summary.retrans, summary.upRetrans, summary.throt,
+				formatGoodput(summary.activeFlows, summary.goodputKBps), formatGoodput(summary.activeFlows, summary.upGoodputKBps), summary.isps)
 		}
 	}
-	return out.String(), navigationKeyboard(b.cfg.Language, "speed"), nil
+	return out.String(), ispFilterKeyboard(b.cfg.Language, "speed", filter), nil
+}
+
+// locations renders side-by-side node/location comparison with 24h trend deltas.
+func (b *Bot) locations(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
+	if b.deps.Store == nil {
+		return "", nil, fmt.Errorf("panel store is unavailable")
+	}
+	cells, baseCells, inbounds, probeScores, err := b.loadTelemetryContext(time.Hour)
+	if err != nil {
+		return "", nil, err
+	}
+	nodes, _ := b.deps.Store.Nodes()
+	nodeOnline := map[string]bool{}
+	nowUnix := time.Now().Unix()
+	for _, n := range nodes {
+		nodeOnline[n.ID] = n.Online && nowUnix-n.LastHeartbeat.Unix() < 180
+	}
+	direct := map[string]bool{}
+	secByKey := map[string]string{}
+	for _, ib := range inbounds {
+		k := fmt.Sprintf("%s|%d", ib.NodeID, ib.ID)
+		secByKey[k] = ib.Security
+		if ib.Direct {
+			direct[k] = true
+		}
+	}
+	hasKnown := false
+	for _, c := range cells {
+		if (c.Attempts > 0 || c.DataPkts > 0 || c.UpDataPkts > 0 || c.ActiveFlows > 0) && !isCellUnknownISP(c) {
+			hasKnown = true
+			break
+		}
+	}
+	byNode := map[string][]storage.Cell{}
+	for _, c := range cells {
+		if c.Attempts == 0 && c.DataPkts == 0 && c.UpDataPkts == 0 && c.ActiveFlows == 0 {
+			continue
+		}
+		if hasKnown && isCellUnknownISP(c) {
+			continue
+		}
+		byNode[c.NodeID] = append(byNode[c.NodeID], c)
+	}
+	nodeTrends := analyzer.ComputeNodeTrends(cells, baseCells)
+
+	type locRow struct {
+		nodeID      string
+		label       string
+		online      bool
+		summary     analyzer.MetricSummary
+		trend       analyzer.TrendDelta
+		bestProto   string
+		bestInbound int
+	}
+	var locs []locRow
+	for nodeID, nCells := range byNode {
+		sum := analyzer.SummarizeCells(nCells)
+		if !sum.HasData {
+			continue
+		}
+		var bestScore float64 = -1
+		var bestProto string
+		var bestIB int
+		for _, c := range nCells {
+			ibKey := fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)
+			if len(direct) > 0 && !direct[ibKey] && bestIB != 0 {
+				continue
+			}
+			sec := c.Security
+			if sec == "" {
+				sec = secByKey[ibKey]
+			}
+			sc := analyzer.ScoreRoute(analyzer.QualityInput{
+				SuccessPct: percentage(c.OK, c.Attempts), EarlyDropPct: percentage(c.EarlyDrops, c.Attempts),
+				RetransPct: percentage(c.RetransPkts, c.DataPkts), UpRetransPct: percentage(c.UpRetransPkts, c.UpDataPkts),
+				ThrottlePct: percentage(c.ThrottledFlows, c.ActiveFlows), UpThrottlePct: percentage(c.UpThrottledFlows, c.ActiveFlows),
+				P50RTT: c.P50, P95RTT: c.P95, ProbeScore: probeScores[ibKey],
+			})
+			if bestIB == 0 || sc > bestScore {
+				bestScore = sc
+				bestProto = stackLabel(c.Protocol, c.Transport, sec)
+				bestIB = c.InboundID
+			}
+		}
+		locs = append(locs, locRow{
+			nodeID: nodeID, label: b.nodeDisplay(nodeID), online: nodeOnline[nodeID],
+			summary: sum, trend: nodeTrends[nodeID], bestProto: bestProto, bestInbound: bestIB,
+		})
+	}
+	sort.Slice(locs, func(i, j int) bool {
+		if locs[i].summary.Score != locs[j].summary.Score {
+			return locs[i].summary.Score > locs[j].summary.Score
+		}
+		return locs[i].nodeID < locs[j].nodeID
+	})
+
+	var out strings.Builder
+	out.WriteString(localized(b.cfg.Language, "<b>📍 مقایسه لوکیشن‌ها — ۱ ساعت اخیر در برابر ۲۴ ساعت گذشته</b>\n", "<b>📍 Location comparison — last 1h vs prior 24h</b>\n"))
+	if verdict := b.executiveVerdict(cells, baseCells, inbounds, probeScores); verdict != "" {
+		out.WriteString(verdict + "\n")
+	}
+	if len(locs) == 0 {
+		out.WriteString("\n" + localized(b.cfg.Language, "هنوز داده لوکیشنی ثبت نشده است.", "No location telemetry recorded yet."))
+	}
+	for _, loc := range locs {
+		stateIcon := "🟢"
+		if _, known := nodeOnline[loc.nodeID]; known && !loc.online {
+			stateIcon = "🔴"
+		}
+		trendStr := analyzer.FormatTrendBadge(loc.trend, b.cfg.Language)
+		if trendStr == "" {
+			trendStr = localized(b.cfg.Language, "➖ بدون سابقه ۲۴س", "➖ no 24h baseline")
+		}
+		fmt.Fprintf(&out, "\n\n%s <b>%s</b> — Score <b>%.1f</b> | %s\n⬇️ %s | ⬆️ %s | RTT %s\nRetrans ⬇️ %.1f%% / ⬆️ %.1f%% | Success %.0f%%",
+			stateIcon, html.EscapeString(loc.label), loc.summary.Score, trendStr,
+			formatGoodput(1, loc.summary.DownKBps), formatGoodput(1, loc.summary.UpKBps),
+			formatRTT(loc.summary.P50RTT), loc.summary.DownRetransPct, loc.summary.UpRetransPct, loc.summary.SuccessPct)
+		if loc.bestProto != "" {
+			fmt.Fprintf(&out, "\n%s: #%d (%s)",
+				localized(b.cfg.Language, "بهترین پروتکل", "Best stack"),
+				loc.bestInbound, html.EscapeString(loc.bestProto))
+		}
+	}
+	return out.String(), navigationKeyboard(b.cfg.Language, "locations"), nil
+}
+
+// updown renders per-ISP symmetric Download & Upload telemetry.
+func (b *Bot) updown(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
+	if b.deps.Store == nil {
+		return "", nil, fmt.Errorf("panel store is unavailable")
+	}
+	cells, baseCells, inbounds, probeScores, err := b.loadTelemetryContext(time.Hour)
+	if err != nil {
+		return "", nil, err
+	}
+	secByKey := map[string]string{}
+	for _, ib := range inbounds {
+		secByKey[fmt.Sprintf("%s|%d", ib.NodeID, ib.ID)] = ib.Security
+	}
+	hasKnown := false
+	for _, c := range cells {
+		if (c.Attempts > 0 || c.DataPkts > 0 || c.UpDataPkts > 0 || c.ActiveFlows > 0) && !isCellUnknownISP(c) {
+			hasKnown = true
+			break
+		}
+	}
+	ispTrends := analyzer.ComputeISPTrends(cells, baseCells)
+	type row struct {
+		ispLabel                                              string
+		cell                                                  storage.Cell
+		sec                                                   string
+		success, early, retrans, upRetrans, throttle, upThrot float64
+		score                                                 float64
+		probeScore                                            int
+	}
+	var rows []row
+	for _, c := range cells {
+		if c.Attempts == 0 && c.DataPkts == 0 && c.UpDataPkts == 0 && c.ActiveFlows == 0 {
+			continue
+		}
+		if hasKnown && isCellUnknownISP(c) {
+			continue
+		}
+		ibKey := fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)
+		sec := c.Security
+		if sec == "" {
+			sec = secByKey[ibKey]
+		}
+		s := percentage(c.OK, c.Attempts)
+		e := percentage(c.EarlyDrops, c.Attempts)
+		r := percentage(c.RetransPkts, c.DataPkts)
+		ur := percentage(c.UpRetransPkts, c.UpDataPkts)
+		th := percentage(c.ThrottledFlows, c.ActiveFlows)
+		uth := percentage(c.UpThrottledFlows, c.ActiveFlows)
+		ps := probeScores[ibKey]
+		sc := analyzer.ScoreRoute(analyzer.QualityInput{
+			SuccessPct: s, EarlyDropPct: e,
+			RetransPct: r, UpRetransPct: ur,
+			ThrottlePct: th, UpThrottlePct: uth,
+			P50RTT: c.P50, P95RTT: c.P95, ProbeScore: ps,
+		})
+		rows = append(rows, row{
+			ispLabel: cleanCellISPLabel(c), cell: c, sec: sec,
+			success: s, early: e, retrans: r, upRetrans: ur, throttle: th, upThrot: uth,
+			score: sc, probeScore: ps,
+		})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].ispLabel != rows[j].ispLabel {
+			return rows[i].ispLabel < rows[j].ispLabel
+		}
+		if rows[i].score != rows[j].score {
+			return rows[i].score > rows[j].score
+		}
+		return rows[i].cell.NodeID < rows[j].cell.NodeID
+	})
+
+	var out strings.Builder
+	out.WriteString(localized(b.cfg.Language, "<b>⬆️⬇️ وضعیت آپلود و دانلود به تفکیک ISP</b>\n", "<b>⬆️⬇️ Symmetric Upload & Download by ISP</b>\n"))
+	if verdict := b.executiveVerdict(cells, baseCells, inbounds, probeScores); verdict != "" {
+		out.WriteString(verdict + "\n")
+	}
+	out.WriteString("<code>⬇️ Down KB/s | ⬆️ Up KB/s | Retrans ⬇️/⬆️ | Status</code>")
+	if len(rows) == 0 {
+		out.WriteString("\n\n" + localized(b.cfg.Language, "هنوز داده آپلود/دانلود ثبت نشده است.", "No Download/Upload telemetry recorded yet."))
+	}
+	lastISP := ""
+	for _, r := range rows {
+		if r.ispLabel != lastISP {
+			trend := analyzer.FormatTrendBadge(ispTrends[r.ispLabel], b.cfg.Language)
+			if trend != "" {
+				fmt.Fprintf(&out, "\n\n<b>%s</b>  %s", html.EscapeString(r.ispLabel), trend)
+			} else {
+				fmt.Fprintf(&out, "\n\n<b>%s</b>", html.EscapeString(r.ispLabel))
+			}
+			lastISP = r.ispLabel
+		}
+		badge := statusBadge(b.cfg.Language, r.success, r.early, r.retrans, r.upRetrans, r.throttle, r.upThrot, r.cell.P50, r.cell.P95, r.probeScore)
+		stack := stackLabel(r.cell.Protocol, r.cell.Transport, r.sec)
+		fmt.Fprintf(&out, "\n• <b>%s</b> (%s) — RTT %s\n  ⬇️ %s | ⬆️ %s | Retrans %.1f%%/%.1f%% | %s",
+			html.EscapeString(b.routeDisplay(r.cell.NodeID, r.cell.InboundID)),
+			html.EscapeString(stack), formatRTT(r.cell.P50),
+			formatGoodput(r.cell.ActiveFlows, r.cell.GoodputKBps),
+			formatGoodput(r.cell.ActiveFlows, r.cell.UpGoodputKBps),
+			r.retrans, r.upRetrans, badge)
+	}
+	return out.String(), navigationKeyboard(b.cfg.Language, "updown"), nil
+}
+
+// kernelView renders `clivpn tune check` summary directly in Telegram.
+func (b *Bot) kernelView(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
+	checkFn := b.deps.KernelCheck
+	if checkFn == nil {
+		checkFn = tuner.Check
+	}
+	rep := checkFn()
+	var out strings.Builder
+	out.WriteString(localized(b.cfg.Language, "<b>⚙️ وضعیت بهینه‌سازی کرنل (BBR &amp; Upload)</b>\n", "<b>⚙️ Kernel Tuning Status (BBR &amp; Upload)</b>\n"))
+	if !rep.Supported {
+		out.WriteString("\n" + html.EscapeString(localized(b.cfg.Language, "این قابلیت فقط روی سرورهای لینوکس فعال است.", rep.Err)))
+		return out.String(), navigationKeyboard(b.cfg.Language, "kernel"), nil
+	}
+	bbrBadge := "✅"
+	if !rep.BBRAvailable {
+		bbrBadge = "⚠️"
+	}
+	fmt.Fprintf(&out, "\n%s BBR: <b>%v</b> | Drop-in: <b>%v</b> | Backup: <b>%v</b>\n",
+		bbrBadge, rep.BBRAvailable, rep.ConfigExists, rep.BackupExists)
+	for _, p := range rep.Params {
+		icon := "⚠️"
+		if p.OK {
+			icon = "✅"
+		}
+		fmt.Fprintf(&out, "\n%s <code>%s</code>\n   cur: <code>%s</code> | target: <code>%s</code>",
+			icon, html.EscapeString(p.Key), html.EscapeString(p.Current), html.EscapeString(p.Recommended))
+	}
+	if rep.AllOK() {
+		out.WriteString(localized(b.cfg.Language,
+			"\n\n✅ همه تنظیمات کرنل برای سرعت دانلود و آپلود Direct بهینه هستند.",
+			"\n\n✅ All kernel parameters are optimal for high-BDP Direct Upload & Download."))
+	} else {
+		fmt.Fprintf(&out, localized(b.cfg.Language,
+			"\n\n⚠️ %d مورد بهینه نیست. روی سرور اجرا کنید:\n<code>clivpn tune apply --yes</code>",
+			"\n\n⚠️ %d suboptimal parameter(s). Run on the host:\n<code>clivpn tune apply --yes</code>"),
+			rep.SuboptimalCount())
+	}
+	return out.String(), navigationKeyboard(b.cfg.Language, "kernel"), nil
 }
 
 func (b *Bot) probes(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
@@ -538,8 +1130,8 @@ func (b *Bot) probes(ctx context.Context) (string, *InlineKeyboardMarkup, error)
 		if protocol == "" {
 			protocol = "?+?"
 		}
-		fmt.Fprintf(&out, "\n\n<b>%s/%d</b> — %s\nScore %d/100 | Replays %d | Bursts %d\n%s",
-			html.EscapeString(summary.NodeID), summary.InboundID, html.EscapeString(protocol),
+		fmt.Fprintf(&out, "\n\n<b>%s</b> — %s\nScore %d/100 | Replays %d | Bursts %d\n%s",
+			html.EscapeString(b.routeDisplay(summary.NodeID, summary.InboundID)), html.EscapeString(protocol),
 			summary.Score, summary.Replays, summary.Bursts, html.EscapeString(status))
 	}
 	return out.String(), navigationKeyboard(b.cfg.Language, "probes"), nil
@@ -571,7 +1163,7 @@ func (b *Bot) nodes(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 			heartbeat = fmt.Sprintf("%ds", now-node.LastHeartbeat.Unix())
 		}
 		fmt.Fprintf(&out, "\n\n<b>%s</b> — %s\nHeartbeat: %s | Ports: %d | %.1f pkt/s | %s: %d\n%s",
-			html.EscapeString(node.ID), status, heartbeat, node.PortsObserved, node.PPS,
+			html.EscapeString(b.nodeDisplay(node.ID)), status, heartbeat, node.PortsObserved, node.PPS,
 			localized(b.cfg.Language, "اسکنر فیلترشده", "Scanner filtered"), node.ScannerPacketsFiltered,
 			html.EscapeString(node.CollectorStatus))
 	}
@@ -599,9 +1191,9 @@ func (b *Bot) alerts(ctx context.Context) (string, *InlineKeyboardMarkup, error)
 			isp = fmt.Sprintf("AS%d", record.ASN)
 		}
 		loc := geoip.FormatISPLabel(isp, record.Province)
-		fmt.Fprintf(&out, "\n\n<b>%s</b> — %s\n%s/%d | %s\n%s",
+		fmt.Fprintf(&out, "\n\n<b>%s</b> — %s\n%s | %s\n%s",
 			html.EscapeString(record.Kind), record.Time.Format("2006-01-02 15:04:05"),
-			html.EscapeString(record.NodeID), record.InboundID, html.EscapeString(loc), html.EscapeString(firstLine))
+			html.EscapeString(b.routeDisplay(record.NodeID, record.InboundID)), html.EscapeString(loc), html.EscapeString(firstLine))
 	}
 	return out.String(), navigationKeyboard(b.cfg.Language, "alerts"), nil
 }

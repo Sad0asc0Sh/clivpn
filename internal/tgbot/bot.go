@@ -24,13 +24,14 @@ import (
 	"clivpn/internal/notify"
 	"clivpn/internal/remediate"
 	"clivpn/internal/storage"
+	"clivpn/internal/tuner"
 )
 
 const (
 	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
 	MaxMessageBytes   = 4096
 	defaultAPIBase    = "https://api.telegram.org"
-	defaultVersion    = "v1.1.7"
+	defaultVersion    = "v1.3.0"
 	planTTL           = 15 * time.Minute
 	defaultPollSecond = 25
 )
@@ -71,6 +72,7 @@ type Config struct {
 	AdminChatIDs      []int64
 	Language          string
 	Version           string
+	NodeLabels        map[string]string
 	PollTimeoutSecond int
 	HTTPClient        *http.Client
 }
@@ -86,6 +88,7 @@ func FromConfig(cfg *config.Config) Config {
 		AdminChatIDs: cfg.TelegramAdminIDs(),
 		Language:     cfg.TelegramBot.Language,
 		Version:      defaultVersion,
+		NodeLabels:   cfg.NodeLabels,
 	}
 }
 
@@ -110,6 +113,7 @@ type Dependencies struct {
 	Advisor     Advisor
 	AIInput     func() (ai.Input, error)
 	Doctor      func(ctx context.Context) []doctor.Check
+	KernelCheck func() tuner.Report
 	Sync        func(ctx context.Context) (string, error)
 	MCPStatus   func(ctx context.Context) string
 }
@@ -403,15 +407,29 @@ func commandName(text string) string {
 
 func (b *Bot) handleMessage(ctx context.Context, msg *Message) error {
 	chatID := msg.Chat.ID
+	fields := strings.Fields(strings.TrimSpace(msg.Text))
+	arg := ""
+	if len(fields) > 1 {
+		arg = strings.ToLower(fields[1])
+	}
 	switch commandName(msg.Text) {
 	case "/start", "/menu":
 		text, keyboard, err := b.dashboard(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
 	case "/matrix":
-		text, keyboard, err := b.matrix(ctx)
+		text, keyboard, err := b.matrixFiltered(ctx, arg)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
 	case "/speed":
-		text, keyboard, err := b.speed(ctx)
+		text, keyboard, err := b.speedFiltered(ctx, arg)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/locations":
+		text, keyboard, err := b.locations(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/updown":
+		text, keyboard, err := b.updown(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/kernel", "/tune":
+		text, keyboard, err := b.kernelView(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
 	case "/probes":
 		text, keyboard, err := b.probes(ctx)
@@ -447,10 +465,19 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
 		text, keyboard, err := b.dashboard(ctx)
 		return b.reply(ctx, chatID, messageID, text, keyboard, err)
 	case "matrix":
-		text, keyboard, err := b.matrix(ctx)
+		text, keyboard, err := b.matrixFiltered(ctx, "all")
 		return b.reply(ctx, chatID, messageID, text, keyboard, err)
 	case "speed":
-		text, keyboard, err := b.speed(ctx)
+		text, keyboard, err := b.speedFiltered(ctx, "all")
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "locations":
+		text, keyboard, err := b.locations(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "updown":
+		text, keyboard, err := b.updown(ctx)
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "kernel":
+		text, keyboard, err := b.kernelView(ctx)
 		return b.reply(ctx, chatID, messageID, text, keyboard, err)
 	case "probes":
 		text, keyboard, err := b.probes(ctx)
@@ -474,6 +501,14 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
 		return b.runAI(ctx, chatID)
 	case "sync":
 		return b.runSync(ctx, chatID, messageID)
+	}
+	if strings.HasPrefix(cb.Data, "matrix:") {
+		text, keyboard, err := b.matrixFiltered(ctx, strings.TrimPrefix(cb.Data, "matrix:"))
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	}
+	if strings.HasPrefix(cb.Data, "speed:") {
+		text, keyboard, err := b.speedFiltered(ctx, strings.TrimPrefix(cb.Data, "speed:"))
+		return b.reply(ctx, chatID, messageID, text, keyboard, err)
 	}
 	if strings.HasPrefix(cb.Data, "diff:") {
 		return b.diffPlan(ctx, chatID, messageID, strings.TrimPrefix(cb.Data, "diff:"))
@@ -590,7 +625,7 @@ func buildAIInput(store *storage.Store, since time.Duration) (ai.Input, error) {
 	}
 	for _, cell := range cells {
 		key := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
-		if !direct[key] || (cell.Attempts == 0 && cell.DataPkts == 0 && cell.ActiveFlows == 0) {
+		if !direct[key] || (cell.Attempts == 0 && cell.DataPkts == 0 && cell.UpDataPkts == 0 && cell.ActiveFlows == 0) {
 			continue
 		}
 		sec := cell.Security
@@ -606,26 +641,35 @@ func buildAIInput(store *storage.Store, since time.Duration) (ai.Input, error) {
 		if cell.DataPkts > 0 {
 			retransPct = float64(cell.RetransPkts) / float64(cell.DataPkts) * 100
 		}
+		upRetransPct := 0.0
+		if cell.UpDataPkts > 0 {
+			upRetransPct = float64(cell.UpRetransPkts) / float64(cell.UpDataPkts) * 100
+		}
 		throttlePct := 0.0
+		upThrottlePct := 0.0
 		if cell.ActiveFlows > 0 {
 			throttlePct = float64(cell.ThrottledFlows) / float64(cell.ActiveFlows) * 100
+			upThrottlePct = float64(cell.UpThrottledFlows) / float64(cell.ActiveFlows) * 100
 		}
 		in.Routes = append(in.Routes, ai.RouteSummary{
-			ISP:         geoip.NormalizeISP(cell.ASN, cell.ISP, ""),
-			Province:    geoip.CleanProvince(cell.Province),
-			NodeID:      cell.NodeID,
-			InboundID:   cell.InboundID,
-			Protocol:    cell.Protocol,
-			Transport:   cell.Transport,
-			Security:    sec,
-			Success:     success,
-			P50:         cell.P50,
-			P95:         cell.P95,
-			EarlyDrop:   earlyDrop,
-			RetransPct:  retransPct,
-			ThrottlePct: throttlePct,
-			GoodputKBps: cell.GoodputKBps,
-			ProbeScore:  probes[key],
+			ISP:           geoip.NormalizeISP(cell.ASN, cell.ISP, ""),
+			Province:      geoip.CleanProvince(cell.Province),
+			NodeID:        cell.NodeID,
+			InboundID:     cell.InboundID,
+			Protocol:      cell.Protocol,
+			Transport:     cell.Transport,
+			Security:      sec,
+			Success:       success,
+			P50:           cell.P50,
+			P95:           cell.P95,
+			EarlyDrop:     earlyDrop,
+			RetransPct:    retransPct,
+			ThrottlePct:   throttlePct,
+			GoodputKBps:   cell.GoodputKBps,
+			UpRetransPct:  upRetransPct,
+			UpThrottlePct: upThrottlePct,
+			UpGoodputKBps: cell.UpGoodputKBps,
+			ProbeScore:    probes[key],
 		})
 	}
 	return in, nil

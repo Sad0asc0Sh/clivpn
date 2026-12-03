@@ -17,6 +17,7 @@ import (
 	"clivpn/internal/mcp"
 	"clivpn/internal/notify"
 	"clivpn/internal/storage"
+	"clivpn/internal/tuner"
 	"clivpn/internal/xui"
 )
 
@@ -90,6 +91,17 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 		add("GeoIP MMDB", Pass, "ASN + City databases readable")
 	} else {
 		add("GeoIP MMDB", Warn, "missing/invalid MMDB — collector runs in fallback mode (run geoip-update)")
+	}
+
+	// 3b. Kernel Tuning (BBR/Upload) — checked on both Master and Remote Nodes.
+	krep := tuner.Check()
+	switch {
+	case !krep.Supported:
+		add("Kernel Tuning (BBR/Upload)", Warn, "Linux-only sysctl check skipped")
+	case krep.AllOK():
+		add("Kernel Tuning (BBR/Upload)", Pass, "BBR + fq + high-BDP Upload/Download buffers active")
+	default:
+		add("Kernel Tuning (BBR/Upload)", Warn, fmt.Sprintf("%d suboptimal param(s) — run: clivpn tune apply", krep.SuboptimalCount()))
 	}
 
 	if cfg.Mode != "panel" {
@@ -243,6 +255,7 @@ func DemoChecks() []Check {
 		{"CAP_NET_RAW", Pass, "effective capability set includes CAP_NET_RAW"},
 		{"BPF Filter Self-Test", Pass, "filter valid for 3 assigned ports"},
 		{"GeoIP MMDB", Pass, "ASN + City databases readable"},
+		{"Kernel Tuning (BBR/Upload)", Pass, "BBR + fq + high-BDP Upload/Download buffers active"},
 		{"3x-ui REST API", Pass, "3 inbounds (2 Direct), 2 nodes"},
 		{"3x-ui MCP", Pass, "enabled, 5 tools"},
 		{"SQLite DB", Pass, "integrity ok, 4.2 MB"},

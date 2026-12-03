@@ -141,7 +141,7 @@ func PanelExternalURL(cfg *config.Config) string {
 // RunPanel runs the master-panel daemon. The optional version is displayed in
 // the Telegram dashboard and defaults to the Phase 5 release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.1.7"
+	panelVersion := "v1.3.0"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}
@@ -226,6 +226,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 
 	// --- Phase 2: anomaly engine, alerting, smart sub proxy ---
 	notifier := notify.New(cfg.Alerts)
+	notifier.SetNodeLabels(cfg.NodeLabels)
 	notifier.SetCooldownStore(store) // Phase 3: cooldowns survive restarts
 	az := analyzer.New(analyzer.Config{
 		MinSamples:  cfg.Analyzer.MinSamples,
@@ -438,7 +439,11 @@ func toStorageBuckets(bs []collector.BucketSnapshot) []storage.Bucket {
 			Fail: b.HandshakeFail, EarlyDrops: b.EarlyDrops, Samples: b.Samples,
 			DataPkts: b.DataPkts, RetransPkts: b.RetransPkts,
 			ActiveFlows: b.ActiveFlows, ThrottledFlows: b.ThrottledFlows,
-			GoodputKBps: b.GoodputKBps,
+			GoodputKBps:      b.GoodputKBps,
+			UpDataPkts:       b.UpDataPkts,
+			UpRetransPkts:    b.UpRetransPkts,
+			UpThrottledFlows: b.UpThrottledFlows,
+			UpGoodputKBps:    b.UpGoodputKBps,
 		})
 	}
 	return out
@@ -471,7 +476,7 @@ func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
 		}
 	}
 	for _, c := range cells {
-		if c.Attempts == 0 && c.DataPkts == 0 && c.ActiveFlows == 0 {
+		if c.Attempts == 0 && c.DataPkts == 0 && c.UpDataPkts == 0 && c.ActiveFlows == 0 {
 			continue
 		}
 		key := fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)
@@ -489,26 +494,35 @@ func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
 		if c.DataPkts > 0 {
 			retransPct = float64(c.RetransPkts) / float64(c.DataPkts) * 100
 		}
+		upRetransPct := 0.0
+		if c.UpDataPkts > 0 {
+			upRetransPct = float64(c.UpRetransPkts) / float64(c.UpDataPkts) * 100
+		}
 		throttlePct := 0.0
+		upThrottlePct := 0.0
 		if c.ActiveFlows > 0 {
 			throttlePct = float64(c.ThrottledFlows) / float64(c.ActiveFlows) * 100
+			upThrottlePct = float64(c.UpThrottledFlows) / float64(c.ActiveFlows) * 100
 		}
 		in.Routes = append(in.Routes, ai.RouteSummary{
-			ISP:         geoip.NormalizeISP(c.ASN, c.ISP, ""),
-			Province:    geoip.CleanProvince(c.Province),
-			NodeID:      c.NodeID,
-			InboundID:   c.InboundID,
-			Protocol:    c.Protocol,
-			Transport:   c.Transport,
-			Security:    sec,
-			Success:     success,
-			P50:         c.P50,
-			P95:         c.P95,
-			EarlyDrop:   earlyDrop,
-			RetransPct:  retransPct,
-			ThrottlePct: throttlePct,
-			GoodputKBps: c.GoodputKBps,
-			ProbeScore:  probes[key],
+			ISP:           geoip.NormalizeISP(c.ASN, c.ISP, ""),
+			Province:      geoip.CleanProvince(c.Province),
+			NodeID:        c.NodeID,
+			InboundID:     c.InboundID,
+			Protocol:      c.Protocol,
+			Transport:     c.Transport,
+			Security:      sec,
+			Success:       success,
+			P50:           c.P50,
+			P95:           c.P95,
+			EarlyDrop:     earlyDrop,
+			RetransPct:    retransPct,
+			ThrottlePct:   throttlePct,
+			GoodputKBps:   c.GoodputKBps,
+			UpRetransPct:  upRetransPct,
+			UpThrottlePct: upThrottlePct,
+			UpGoodputKBps: c.UpGoodputKBps,
+			ProbeScore:    probes[key],
 		})
 	}
 	return in

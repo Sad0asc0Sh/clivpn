@@ -32,7 +32,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.1.7"
+var version = "v1.3.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -81,6 +81,8 @@ func main() {
 		exitOnErr(aiAnalyze(os.Stdout, cfgPath, *demo))
 	case "doctor":
 		exitOnErr(runDoctor(os.Stdout, cfgPath, *demo))
+	case "tune":
+		exitOnErr(runTune(os.Stdout, os.Args[2:]))
 	case "remediate":
 		exitOnErr(runRemediate(os.Stdout, os.Args[2:], cfgPath))
 	case "update":
@@ -188,6 +190,9 @@ Usage:
   clivpn remediate apply <#> [--yes]   Apply a plan via 3x-ui MCP (confirm)
   clivpn remediate rollback <id>       Restore a before-snapshot via MCP
   clivpn remediate history [--limit N] Remediation log
+  clivpn tune check                    Check kernel BBR/fq/Upload-buffer tuning
+  clivpn tune apply [--yes]            Apply safe Direct & Upload sysctl tuning
+  clivpn tune rollback                 Restore pre-clivpn sysctl backup
   clivpn doctor               Pre-flight diagnostics (pass/warn/fail)
   clivpn update [--check] [--version vX.Y.Z] [--repo owner/repo] [--proxy URL] [--yes]
   clivpn uninstall [--purge] [--yes]   Clean removal (never touches 3x-ui/Xray)
@@ -249,27 +254,27 @@ func printReport(out io.Writer, cfgPath string, demo bool, since time.Duration, 
 		if err != nil {
 			return err
 		}
-		fmt.Fprint(out, tui.Matrix(cells))
+		fmt.Fprint(out, tui.Matrix(cells, cfg.NodeLabels))
 	case "probes":
 		sums, err := store.ProbeSummaries(now.Add(-6 * time.Hour))
 		if err != nil {
 			return err
 		}
 		inbs, _ := store.Inbounds()
-		fmt.Fprint(out, tui.Probes(sums, inbs))
+		fmt.Fprint(out, tui.Probes(sums, inbs, cfg.NodeLabels))
 	case "speed":
 		cells, err := store.Cells(now.Add(-since))
 		if err != nil {
 			return err
 		}
 		inbs, _ := store.Inbounds()
-		fmt.Fprint(out, tui.SpeedRanking(tui.BuildSpeedRows(cells, inbs)))
+		fmt.Fprint(out, tui.SpeedRanking(tui.BuildSpeedRows(cells, inbs), cfg.NodeLabels))
 	case "nodes":
 		nodes, err := store.Nodes()
 		if err != nil {
 			return err
 		}
-		fmt.Fprint(out, tui.Nodes(nodes, now.Unix()))
+		fmt.Fprint(out, tui.Nodes(nodes, now.Unix(), cfg.NodeLabels))
 	}
 	return nil
 }
