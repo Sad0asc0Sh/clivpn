@@ -1,7 +1,32 @@
-// Package remediate is a safe, human-in-the-loop anti-DPI remediation engine.
-// It generates dry-run plans for probed/degraded Direct inbounds, persists a
-// full before-snapshot in SQLite before any change, applies changes only via
-// the official 3x-ui MCP API, and supports one-command rollback.
+// Package remediate is clivpn's transactional anti-DPI remediation engine.
+//
+// Every inbound mutation passes through one centralized safety boundary in
+// this package. There is no alternative code path that bypasses snapshot
+// validation, per-inbound locking, pause checks, read-back verification or
+// audit logging.
+//
+// Safety model:
+//
+//  1. A mutation may only be prepared from an authoritative, fully validated
+//     inbound snapshot retrieved from the live MCP API. There is no fallback to
+//     partial local metadata; a failed snapshot results in zero update calls.
+//  2. The snapshot is stored under a versioned authenticated-encryption
+//     envelope with an integrity hash and a drift-detection revision.
+//  3. Every operation has a persistent operation ID, a durable state machine
+//     and an append-only transition ledger.
+//  4. A per-inbound lease serializes CLIVPN writers. It cannot prevent a
+//     concurrent change made directly through the 3x-ui panel, because the
+//     external API offers no revision-based conditional write or fencing token.
+//  5. Immediately before an external write the live state is re-fetched and its
+//     revision compared with the prepared revision; drift aborts the operation.
+//  6. After an external write the live state is independently re-fetched and
+//     verified. `applied` is impossible before that verification succeeds.
+//  7. Ambiguous outcomes are never resolved by assumption: they are reconciled
+//     or explicitly quarantined for manual intervention.
+//
+// A successful configuration read-back proves only that the configuration was
+// stored as intended. It does not prove service runtime health and does not
+// prove end-to-end ISP performance.
 package remediate
 
 import (
@@ -9,6 +34,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +48,30 @@ const (
 	ActionRotatePort     = "ROTATE_PORT"
 	ActionRotateReality  = "ROTATE_REALITY_TARGET"
 	ActionDisableInbound = "DISABLE_DEGRADED_INBOUND"
+)
+
+// Settings keys for the persistent operator kill-switch.
+const (
+	SettingPaused   = "remediation_paused"
+	SettingPausedBy = "remediation_paused_by"
+	SettingPausedAt = "remediation_paused_at"
+)
+
+// Operation reason codes.
+const (
+	CodePaused              = "remediation_paused"
+	CodePauseUnreadable     = "pause_state_unreadable"
+	CodeInboundBlocked      = "inbound_blocked"
+	CodeOperationExpired    = "operation_expired"
+	CodeDriftDetected       = "conflict_detected"
+	CodeNotPrepared         = "operation_not_prepared"
+	CodeIdempotentReplay    = "idempotent_replay"
+	CodeSnapshotUnavailable = "snapshot_unavailable"
+	CodeRollbackIneligible  = "rollback_ineligible"
+	CodeNeverExecuted       = "never_executed"
+	CodeNoRemoteChange      = "no_remote_change"
+	CodeAutoRollback        = "automatic_compensation"
+	CodeReconciled          = "reconciled"
 )
 
 // MCP is the subset of the MCP client the engine needs (mockable in tests).
@@ -39,16 +89,89 @@ type Plan struct {
 	After     map[string]any `json:"after"` // changed fields preview
 }
 
+// Options configures engine internals. The zero value is production-safe.
+type Options struct {
+	// Now overrides the clock. Tests use it for deterministic expiry and
+	// staleness behaviour.
+	Now func() time.Time
+	// SnapshotKeyPath overrides the snapshot protection key location.
+	SnapshotKeyPath string
+	// OwnerID overrides the lock owner identity.
+	OwnerID string
+}
+
 // Engine generates and executes remediation plans.
 type Engine struct {
 	store *storage.Store
 	mcp   MCP
 	cfg   config.RemediationConfig
+
+	locks *lockManager
+	keys  *KeyRing
+	now   func() time.Time
+
+	keyPath string
 }
 
 // New builds an engine. mcp may be nil for dry-run-only usage.
+//
+// The snapshot protection key is loaded lazily so a missing key fails closed at
+// the first prepare/rollback rather than at construction.
 func New(store *storage.Store, client MCP, cfg config.RemediationConfig) *Engine {
-	return &Engine{store: store, mcp: client, cfg: cfg}
+	return NewWithOptions(store, client, cfg, Options{})
+}
+
+// NewWithOptions builds an engine with explicit internals.
+func NewWithOptions(store *storage.Store, client MCP, cfg config.RemediationConfig, opts Options) *Engine {
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	keyPath := opts.SnapshotKeyPath
+	if keyPath == "" {
+		keyPath = cfg.SnapshotKeyPath
+	}
+	locks := newLockManager(store,
+		time.Duration(cfg.LockLeaseSeconds)*time.Second,
+		time.Duration(cfg.LockAcquireTimeoutSeconds)*time.Second,
+		now)
+	if opts.OwnerID != "" {
+		locks.ownerID = opts.OwnerID
+	}
+	return &Engine{
+		store:   store,
+		mcp:     client,
+		cfg:     cfg,
+		locks:   locks,
+		now:     now,
+		keyPath: keyPath,
+	}
+}
+
+// clock returns the engine's current time.
+func (e *Engine) currentTime() time.Time { return e.now() }
+
+// snapshotConfig identifies the inbound a snapshot must describe.
+func (e *Engine) snapshotConfig(nodeID string, inboundID int) SnapshotConfig {
+	tool := e.cfg.MCPGetTool
+	if tool == "" {
+		tool = "get_inbound"
+	}
+	return SnapshotConfig{GetTool: tool, NodeID: nodeID, InboundID: inboundID}
+}
+
+func (e *Engine) updateTool() string {
+	if e.cfg.MCPUpdateTool == "" {
+		return "update_inbound"
+	}
+	return e.cfg.MCPUpdateTool
+}
+
+func (e *Engine) prepareTTL() time.Duration {
+	if e.cfg.PrepareTTLSeconds <= 0 {
+		return 15 * time.Minute
+	}
+	return time.Duration(e.cfg.PrepareTTLSeconds) * time.Second
 }
 
 // Plan analyzes probed (score >= 40) or persistently disrupted Direct inbounds
@@ -59,7 +182,7 @@ func (e *Engine) Plan(ctx context.Context) ([]Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
+	now := e.clock()
 	probes := map[string]int{}
 	if sums, err := e.store.ProbeSummaries(now.Add(-6 * time.Hour)); err == nil {
 		for _, s := range sums {
@@ -116,7 +239,7 @@ func (e *Engine) Plan(ctx context.Context) ([]Plan, error) {
 				spare := e.cfg.RealityTargets[0]
 				plans = append(plans, Plan{
 					NodeID: i.NodeID, InboundID: i.ID, Action: ActionRotateReality,
-					Reason: fmt.Sprintf("probe score %d >= 40; swap REALITY target to %s", score, spare),
+					Reason: fmt.Sprintf("probe score %d >= 40; swap REALITY target to %s (review only in v1.4.0)", score, spare),
 					After:  map[string]any{"reality_target": spare},
 				})
 			}
@@ -178,122 +301,336 @@ func (e *Engine) hasHealthyAlternative(rankings []storage.Ranking, asn uint, nod
 	return false
 }
 
-// Preview fetches the current inbound state and returns a read-only diff.
-// Unlike Prepare it creates no database log, so abandoned previews cannot hide
-// applied entries in remediation history.
+// Preview fetches the authoritative inbound state and returns a read-only
+// before/after pair. It creates no database record and never mutates anything.
+//
+// Unlike the previous implementation it never falls back to partial local
+// metadata: if the authoritative snapshot cannot be validated, Preview fails.
 func (e *Engine) Preview(ctx context.Context, p Plan) (before, after map[string]any, err error) {
 	if e.mcp == nil {
-		return nil, nil, fmt.Errorf("MCP client unavailable; cannot preview remediation")
+		return nil, nil, snapshotErr(CodeMCPUnavailable, "MCP client unavailable; cannot preview remediation")
 	}
-	before = e.fetchBefore(ctx, p)
-	after = mergeState(before, p.After)
-	return before, after, nil
+	mutation, err := MutationFromPlan(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	snap, err := FetchSnapshot(ctx, e.mcp, e.snapshotConfig(p.NodeID, p.InboundID))
+	if err != nil {
+		return nil, nil, err
+	}
+	afterState, err := mutation.Apply(snap)
+	if err != nil {
+		return nil, nil, err
+	}
+	return snap.Raw, afterState, nil
 }
 
-// Prepare fetches the current inbound state via MCP, saves a full
-// before-snapshot (status "pending") and returns the merged after-state plus
-// the new log ID. No change is executed here.
-func (e *Engine) Prepare(ctx context.Context, p Plan, operator string) (before, after map[string]any, logID int64, err error) {
-	before, after, err = e.Preview(ctx, p)
-	if err != nil {
-		return nil, nil, 0, err
+// keyRing loads the snapshot protection key, failing closed.
+//
+// A key is never silently regenerated when protected snapshots already exist,
+// because that would make every existing backup unreadable.
+func (e *Engine) keyRing() (*KeyRing, error) {
+	if e.keys != nil {
+		return e.keys, nil
 	}
-	beforeJSON, _ := json.Marshal(before)
-	afterJSON, _ := json.Marshal(after)
-	logID, err = e.store.InsertRemediation(storage.RemediationEntry{
-		CreatedAt: time.Now(), NodeID: p.NodeID, InboundID: p.InboundID, Action: p.Action,
-		BeforeJSON: string(beforeJSON), AfterJSON: string(afterJSON), Status: "pending", AppliedBy: operator,
-	})
+	existing, err := e.existingKeyIDs()
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, fmt.Errorf("%w: inspect stored snapshots: %v", ErrSnapshotKeyUnavailable, err)
 	}
-	return before, after, logID, nil
+	ring, err := LoadKeyRing(e.keyPath, existing)
+	if err != nil {
+		return nil, err
+	}
+	e.keys = ring
+	return ring, nil
 }
 
-// fetchBefore retrieves the live inbound state through MCP, falling back to
-// the stored inbound metadata when the tool is unavailable or returns no JSON.
-func (e *Engine) fetchBefore(ctx context.Context, p Plan) map[string]any {
-	res, err := e.mcp.CallTool(ctx, e.cfg.MCPGetTool, map[string]any{"id": p.InboundID, "node_id": p.NodeID})
-	if err == nil && res != nil {
-		var m map[string]any
-		if json.Unmarshal([]byte(res.Text()), &m) == nil && len(m) > 0 {
-			return m
+func (e *Engine) existingKeyIDs() ([]string, error) {
+	ops, err := e.store.Operations(1000)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, op := range ops {
+		if op.SnapshotKeyID == "" || seen[op.SnapshotKeyID] {
+			continue
+		}
+		seen[op.SnapshotKeyID] = true
+		out = append(out, op.SnapshotKeyID)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// Prepare validates the plan, captures an authoritative snapshot, persists the
+// protected operation record and releases the preparation lease.
+//
+// Prepare sends no external mutation. A snapshot failure aborts with zero
+// update calls.
+func (e *Engine) Prepare(ctx context.Context, p Plan, actor string) (*storage.Operation, error) {
+	if e.mcp == nil {
+		return nil, snapshotErr(CodeMCPUnavailable, "MCP client unavailable")
+	}
+	mutation, err := MutationFromPlan(p)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.assertInboundAvailable(p.NodeID, p.InboundID); err != nil {
+		return nil, err
+	}
+	ring, err := e.keyRing()
+	if err != nil {
+		return nil, err
+	}
+
+	// The preparation lease guarantees the snapshot is captured while no other
+	// CLIVPN writer is mid-mutation on this inbound. It is released before the
+	// operator confirmation window so a short lease is never held indefinitely.
+	lease, err := e.locks.Acquire(ctx, p.NodeID, p.InboundID, "prepare")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = e.locks.Release(lease) }()
+
+	snap, err := FetchSnapshot(ctx, e.mcp, e.snapshotConfig(p.NodeID, p.InboundID))
+	if err != nil {
+		return nil, err
+	}
+	after, err := mutation.Apply(snap)
+	if err != nil {
+		return nil, err
+	}
+	if err := AssertOnlyAllowedFieldsChanged(snap.Raw, after); err != nil {
+		return nil, err
+	}
+
+	beforeCanon, err := json.Marshal(snap.Raw)
+	if err != nil {
+		return nil, snapshotErr(CodeInsufficient, "encode snapshot: %v", err)
+	}
+	afterCanon, err := json.Marshal(after)
+	if err != nil {
+		return nil, snapshotErr(CodeInsufficient, "encode after-state: %v", err)
+	}
+	beforeEnvelope, err := ring.Protect(beforeCanon)
+	if err != nil {
+		return nil, err
+	}
+	afterEnvelope, err := ring.Protect(afterCanon)
+	if err != nil {
+		return nil, err
+	}
+
+	operationID, err := newOperationID()
+	if err != nil {
+		return nil, err
+	}
+	now := e.clock()
+	op := storage.Operation{
+		OperationID:           operationID,
+		CreatedAt:             now,
+		UpdatedAt:             now,
+		NodeID:                p.NodeID,
+		InboundID:             p.InboundID,
+		Action:                p.Action,
+		Actor:                 actor,
+		State:                 "",
+		BeforeJSON:            beforeEnvelope,
+		AfterJSON:             afterEnvelope,
+		BeforeSHA256:          snap.Hash,
+		AfterSHA256:           SHA256Hex(mustCanonical(afterCanon)),
+		BeforeRevision:        snap.Revision,
+		SnapshotSchemaVersion: storage.SnapshotSchemaVersion,
+		SnapshotKeyID:         ring.KeyID(),
+		ExpiresAt:             now.Add(e.prepareTTL()),
+	}
+	id, err := e.store.InsertOperation(op)
+	if err != nil {
+		return nil, fmt.Errorf("persist operation: %w", err)
+	}
+	op.ID = id
+	if err := e.transition(&op, StatePrepared, "", ""); err != nil {
+		return nil, err
+	}
+	return &op, nil
+}
+
+func mustCanonical(raw []byte) []byte {
+	canon, err := CanonicalJSON(raw)
+	if err != nil {
+		return raw
+	}
+	return canon
+}
+
+// assertInboundNotBlocked denies mutations on an inbound that has an
+// unresolved blocking operation.
+func (e *Engine) assertInboundNotBlocked(nodeID string, inboundID int) error {
+	blocking, err := e.store.BlockingOperationsForInbound(nodeID, inboundID)
+	if err != nil {
+		return fmt.Errorf("%s: inspect blocking operations: %w", CodeInboundBlocked, err)
+	}
+	if len(blocking) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(blocking))
+	for _, op := range blocking {
+		ids = append(ids, op.OperationID)
+	}
+	return snapshotErr(CodeInboundBlocked,
+		"inbound %s/%d has unresolved operation(s) %s; reconcile them before mutating",
+		nodeID, inboundID, strings.Join(ids, ", "))
+}
+
+// assertNoInFlightOperation denies a new mutation while a prior operation on
+// the same inbound may still be executing remotely.
+//
+// A `prepared` operation does not block: it has never transmitted a request.
+func (e *Engine) assertNoInFlightOperation(nodeID string, inboundID int) error {
+	op, ok, err := e.store.InFlightOperationForInbound(nodeID, inboundID)
+	if err != nil {
+		return fmt.Errorf("%s: inspect in-flight operations: %w", CodeInboundBlocked, err)
+	}
+	if !ok || op.State == StatePrepared {
+		return nil
+	}
+	return snapshotErr(CodeInboundBlocked,
+		"operation %s on %s/%d is %q and its remote outcome may still be unresolved; "+
+			"run 'clivpn remediate reconcile' before mutating this inbound",
+		op.OperationID, nodeID, inboundID, op.State)
+}
+
+// assertInboundAvailable combines the blocking and in-flight guards.
+func (e *Engine) assertInboundAvailable(nodeID string, inboundID int) error {
+	if err := e.assertInboundNotBlocked(nodeID, inboundID); err != nil {
+		return err
+	}
+	return e.assertNoInFlightOperation(nodeID, inboundID)
+}
+
+// PauseState is the persistent operator kill-switch state.
+type PauseState struct {
+	Paused bool      `json:"paused"`
+	By     string    `json:"by,omitempty"`
+	At     time.Time `json:"at,omitempty"`
+}
+
+// PauseState reads the persistent pause flag.
+//
+// Any read failure is returned as an error; callers must deny new mutations
+// when the state cannot be read reliably.
+func (e *Engine) PauseState(ctx context.Context) (PauseState, error) {
+	var st PauseState
+	raw, err := e.store.Setting(SettingPaused)
+	if err != nil {
+		return st, fmt.Errorf("%s: %w", CodePauseUnreadable, err)
+	}
+	if raw == "" {
+		return st, nil
+	}
+	paused, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return st, fmt.Errorf("%s: stored value %q is not a boolean", CodePauseUnreadable, raw)
+	}
+	st.Paused = paused
+	if by, err := e.store.Setting(SettingPausedBy); err == nil {
+		st.By = by
+	}
+	if at, err := e.store.Setting(SettingPausedAt); err == nil && at != "" {
+		if sec, err := strconv.ParseInt(at, 10, 64); err == nil {
+			st.At = time.Unix(sec, 0)
 		}
 	}
-	// Fallback snapshot from local store.
-	inbs, _ := e.store.Inbounds()
-	for _, i := range inbs {
-		if i.NodeID == p.NodeID && i.ID == p.InboundID {
-			return map[string]any{
-				"id": i.ID, "node_id": i.NodeID, "port": i.Port, "protocol": i.Protocol,
-				"transport": i.Transport, "security": i.Security, "tag": i.Tag, "enable": true,
+	return st, nil
+}
+
+// Pause blocks all new mutations. Monitoring, telemetry, reporting, read-only
+// previews, reconciliation and protective rollback remain available.
+func (e *Engine) Pause(ctx context.Context, actor string) error {
+	if err := e.store.SetSetting(SettingPaused, "true"); err != nil {
+		return fmt.Errorf("persist pause: %w", err)
+	}
+	if err := e.store.SetSetting(SettingPausedBy, actor); err != nil {
+		return fmt.Errorf("persist pause actor: %w", err)
+	}
+	return e.store.SetSetting(SettingPausedAt, strconv.FormatInt(e.clock().Unix(), 10))
+}
+
+// Resume clears the pause flag. It never enables autonomous optimization:
+// auto_apply remains disabled by configuration in Milestone 1.
+func (e *Engine) Resume(ctx context.Context, actor string) error {
+	if err := e.store.SetSetting(SettingPaused, "false"); err != nil {
+		return fmt.Errorf("persist resume: %w", err)
+	}
+	if err := e.store.SetSetting(SettingPausedBy, actor); err != nil {
+		return fmt.Errorf("persist resume actor: %w", err)
+	}
+	return e.store.SetSetting(SettingPausedAt, strconv.FormatInt(e.clock().Unix(), 10))
+}
+
+// assertNotPaused denies a new mutation when remediation is paused or when the
+// pause state cannot be read reliably.
+func (e *Engine) assertNotPaused(ctx context.Context) error {
+	st, err := e.PauseState(ctx)
+	if err != nil {
+		return snapshotErr(CodePauseUnreadable, "%v", err)
+	}
+	if st.Paused {
+		return snapshotErr(CodePaused, "remediation is paused (by %s); run 'clivpn remediate resume' to allow new mutations", st.By)
+	}
+	return nil
+}
+
+// Status is a read-only operational summary.
+type Status struct {
+	Pause           PauseState
+	AutoApply       bool
+	ActiveLocks     []storage.Lock
+	Unfinished      []storage.Operation
+	Blocking        []storage.Operation
+	SnapshotKeyID   string
+	SnapshotKeyPath string
+	SupportedProtos []string
+	SnapshotSchema  int
+}
+
+// Status returns a read-only view of the remediation subsystem.
+func (e *Engine) Status(ctx context.Context) (Status, error) {
+	var st Status
+	pause, err := e.PauseState(ctx)
+	if err != nil {
+		return st, err
+	}
+	st.Pause = pause
+	st.AutoApply = e.cfg.AutoApply
+	if locks, err := e.store.Locks(); err == nil {
+		st.ActiveLocks = locks
+	}
+	if unfinished, err := e.store.UnfinishedOperations(); err == nil {
+		st.Unfinished = unfinished
+	}
+	st.SupportedProtos = SupportedProtocols()
+	st.SnapshotSchema = storage.SnapshotSchemaVersion
+	st.SnapshotKeyPath = e.keyPath
+	if ring, err := e.keyRing(); err == nil {
+		st.SnapshotKeyID = ring.KeyID()
+	}
+	if ops, err := e.store.Operations(200); err == nil {
+		for _, op := range ops {
+			if IsBlocking(op.State) {
+				st.Blocking = append(st.Blocking, op)
 			}
 		}
 	}
-	return map[string]any{"id": p.InboundID, "node_id": p.NodeID}
+	return st, nil
 }
 
-func mergeState(before, changes map[string]any) map[string]any {
-	out := map[string]any{}
-	for k, v := range before {
-		out[k] = v
-	}
-	for k, v := range changes {
-		out[k] = v
-	}
-	return out
-}
-
-// Execute applies the after-state through the MCP update tool and records the
-// outcome. It must be called only after operator confirmation.
-func (e *Engine) Execute(ctx context.Context, logID int64, after map[string]any, operator string) error {
-	if e.mcp == nil {
-		return fmt.Errorf("MCP client unavailable")
-	}
-	afterJSON, _ := json.Marshal(after)
-	_, err := e.mcp.CallTool(ctx, e.cfg.MCPUpdateTool, after)
-	if err != nil {
-		_ = e.store.UpdateRemediation(logID, string(afterJSON), "failed", operator)
-		return err
-	}
-	return e.store.UpdateRemediation(logID, string(afterJSON), "applied", operator)
-}
-
-// Apply is Prepare + Execute in one step (used with --yes).
-func (e *Engine) Apply(ctx context.Context, p Plan, operator string) (int64, error) {
-	_, after, logID, err := e.Prepare(ctx, p, operator)
-	if err != nil {
-		return 0, err
-	}
-	if err := e.Execute(ctx, logID, after, operator); err != nil {
-		return logID, err
-	}
-	return logID, nil
-}
-
-// Rollback restores the before-snapshot of a logged action through MCP.
-func (e *Engine) Rollback(ctx context.Context, id int64, operator string) error {
-	if e.mcp == nil {
-		return fmt.Errorf("MCP client unavailable")
-	}
-	entry, err := e.store.RemediationByID(id)
-	if err != nil {
-		return fmt.Errorf("remediation log %d: %w", id, err)
-	}
-	if entry.Status != "applied" {
-		return fmt.Errorf("remediation %d is %q; only applied actions can be rolled back", id, entry.Status)
-	}
-	var before map[string]any
-	if err := json.Unmarshal([]byte(entry.BeforeJSON), &before); err != nil {
-		return fmt.Errorf("decode before-snapshot: %w", err)
-	}
-	if _, err := e.mcp.CallTool(ctx, e.cfg.MCPUpdateTool, before); err != nil {
-		return err
-	}
-	return e.store.UpdateRemediation(id, entry.AfterJSON, "rolled_back", operator)
-}
-
-// Diff renders a human-readable before/after diff of the changed fields.
+// Diff renders a redacted, human-readable before/after diff of changed fields.
+//
+// Values of sensitive or structured fields are never printed, so no UUID,
+// password, private key or full inbound configuration can reach a terminal,
+// a log or a Telegram message.
 func Diff(before, after map[string]any) string {
 	keys := map[string]bool{}
 	for k := range before {
@@ -314,7 +651,7 @@ func Diff(before, after map[string]any) string {
 		if bok && aok && fmt.Sprint(bv) == fmt.Sprint(av) {
 			continue
 		}
-		fmt.Fprintf(&b, "  %s: %v -> %v\n", k, valOrDash(bv, bok), valOrDash(av, aok))
+		fmt.Fprintf(&b, "  %s: %s -> %s\n", k, redactedValue(k, bv, bok), redactedValue(k, av, aok))
 	}
 	if b.Len() == 0 {
 		return "  (no field changes)\n"
@@ -322,9 +659,29 @@ func Diff(before, after map[string]any) string {
 	return b.String()
 }
 
-func valOrDash(v any, ok bool) any {
-	if !ok {
+// sensitiveFields are never rendered, even in a diff summary.
+var sensitiveFields = map[string]bool{
+	"settings":       true,
+	"streamSettings": true,
+	"sniffing":       true,
+	"allocate":       true,
+	"password":       true,
+	"privateKey":     true,
+	"publicKey":      true,
+	"clients":        true,
+	"credentials":    true,
+}
+
+func redactedValue(field string, v any, present bool) string {
+	if !present {
 		return "(absent)"
 	}
-	return v
+	if sensitiveFields[field] {
+		return "[redacted]"
+	}
+	switch v.(type) {
+	case map[string]any, []any:
+		return "[redacted-structure]"
+	}
+	return fmt.Sprint(v)
 }

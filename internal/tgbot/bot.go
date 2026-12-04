@@ -31,7 +31,7 @@ const (
 	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
 	MaxMessageBytes   = 4096
 	defaultAPIBase    = "https://api.telegram.org"
-	defaultVersion    = "v1.3.0"
+	defaultVersion    = "v1.4.0"
 	planTTL           = 15 * time.Minute
 	defaultPollSecond = 25
 )
@@ -97,13 +97,24 @@ type Advisor interface {
 	Analyze(ctx context.Context, in ai.Input) (string, error)
 }
 
-// Remediator is the safe prepare/execute/rollback subset of remediate.Engine.
+// Remediator is the safe prepare/execute/rollback surface of remediate.Engine.
+//
+// Every mutation goes through this interface, which is the only path the
+// Telegram panel has to the remediation safety boundary. The panel cannot
+// supply an arbitrary after-state: it can only reference a prepared operation.
 type Remediator interface {
 	Plan(ctx context.Context) ([]remediate.Plan, error)
 	Preview(ctx context.Context, p remediate.Plan) (before, after map[string]any, err error)
-	Prepare(ctx context.Context, p remediate.Plan, operator string) (before, after map[string]any, logID int64, err error)
-	Execute(ctx context.Context, logID int64, after map[string]any, operator string) error
-	Rollback(ctx context.Context, id int64, operator string) error
+	Prepare(ctx context.Context, p remediate.Plan, operator string) (*storage.Operation, error)
+	Execute(ctx context.Context, ref, operator string) (*storage.Operation, error)
+	Rollback(ctx context.Context, ref, operator string) (*storage.Operation, error)
+	Pause(ctx context.Context, operator string) error
+	Resume(ctx context.Context, operator string) error
+	PauseState(ctx context.Context) (remediate.PauseState, error)
+	Status(ctx context.Context) (remediate.Status, error)
+	Reconcile(ctx context.Context) ([]storage.Operation, error)
+	Report(ref string) (remediate.Report, error)
+	Operation(ref string) (storage.Operation, error)
 }
 
 // Dependencies connects the router to live panel services.
@@ -259,9 +270,8 @@ type plannedAction struct {
 }
 
 type preparedAction struct {
-	before map[string]any
-	after  map[string]any
-	logID  int64
+	operationID string
+	logID       int64
 }
 
 // Bot routes whitelisted commands and callbacks to live panel operations.
@@ -443,6 +453,14 @@ func (b *Bot) handleMessage(ctx context.Context, msg *Message) error {
 	case "/plan":
 		text, keyboard, err := b.plan(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/pause":
+		return b.pauseMutations(ctx, chatID, 0)
+	case "/resume":
+		return b.resumeMutations(ctx, chatID, 0)
+	case "/safety", "/status":
+		return b.safetyStatus(ctx, chatID, 0)
+	case "/reconcile":
+		return b.reconcileOperations(ctx, chatID, 0)
 	case "/doctor":
 		text, keyboard, err := b.doctorView(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
@@ -497,6 +515,14 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
 	case "history":
 		text, keyboard, err := b.history(ctx)
 		return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	case "pause":
+		return b.pauseMutations(ctx, chatID, messageID)
+	case "resume":
+		return b.resumeMutations(ctx, chatID, messageID)
+	case "safety":
+		return b.safetyStatus(ctx, chatID, messageID)
+	case "reconcile":
+		return b.reconcileOperations(ctx, chatID, messageID)
 	case "ai":
 		return b.runAI(ctx, chatID)
 	case "sync":
@@ -756,11 +782,11 @@ func (b *Bot) prepare(ctx context.Context, token string, action plannedAction, o
 	if ok {
 		return prepared, nil
 	}
-	before, after, logID, err := b.deps.Remediation.Prepare(ctx, action.plan, operator)
+	op, err := b.deps.Remediation.Prepare(ctx, action.plan, operator)
 	if err != nil {
 		return preparedAction{}, err
 	}
-	prepared = preparedAction{before: before, after: after, logID: logID}
+	prepared = preparedAction{operationID: op.OperationID, logID: op.ID}
 	b.stateMu.Lock()
 	b.prepared[token] = prepared
 	action.expires = time.Now().Add(planTTL)
@@ -803,8 +829,20 @@ func (b *Bot) applyPlan(ctx context.Context, chatID int64, messageID int, token 
 	if err != nil {
 		return b.reply(ctx, chatID, messageID, "", nil, err)
 	}
-	if err = b.deps.Remediation.Execute(ctx, prepared.logID, prepared.after, operator); err != nil {
-		// Keep this exact snapshot and callback for an idempotent status
+	// A previous attempt that reached a verified terminal outcome must never be
+	// replayed under the same operation ID. A fresh preparation is required.
+	if existing, oerr := b.deps.Remediation.Operation(prepared.operationID); oerr == nil && remediate.IsTerminal(existing.State) {
+		b.stateMu.Lock()
+		delete(b.prepared, token)
+		b.stateMu.Unlock()
+		prepared, err = b.prepare(ctx, token, action, operator)
+		if err != nil {
+			return b.reply(ctx, chatID, messageID, "", nil, err)
+		}
+	}
+	op, execErr := b.deps.Remediation.Execute(ctx, prepared.operationID, operator)
+	if execErr != nil {
+		// Keep this exact operation and callback for an idempotent
 		// reconciliation retry. Invalidate every competing plan.
 		b.stateMu.Lock()
 		for key := range b.plans {
@@ -813,7 +851,11 @@ func (b *Bot) applyPlan(ctx context.Context, chatID int64, messageID int, token 
 			}
 		}
 		b.stateMu.Unlock()
-		text, keyboard := remediationApplyErrorView(b.cfg.Language, action.plan, prepared.logID, token, err)
+		state := "unknown"
+		if op != nil {
+			state = op.State
+		}
+		text, keyboard := remediationApplyErrorView(b.cfg.Language, action.plan, prepared.logID, token, state, execErr)
 		return b.edit(ctx, chatID, messageID, text, keyboard)
 	}
 	// Any successful mutation invalidates all other plan previews.
@@ -821,7 +863,7 @@ func (b *Bot) applyPlan(ctx context.Context, chatID int64, messageID int, token 
 	b.plans = map[string]plannedAction{}
 	b.prepared = map[string]preparedAction{}
 	b.stateMu.Unlock()
-	text, keyboard := remediationAppliedView(b.cfg.Language, action.plan, prepared.logID)
+	text, keyboard := remediationAppliedView(b.cfg.Language, action.plan, prepared.logID, op.OperationID)
 	return b.edit(ctx, chatID, messageID, text, keyboard)
 }
 
@@ -829,11 +871,11 @@ func (b *Bot) history(ctx context.Context) (string, *InlineKeyboardMarkup, error
 	if b.deps.Store == nil {
 		return "", nil, fmt.Errorf("panel store is unavailable")
 	}
-	entries, err := b.deps.Store.RemediationHistory(20)
+	ops, err := b.deps.Store.Operations(20)
 	if err != nil {
 		return "", nil, err
 	}
-	return remediationHistoryView(b.cfg.Language, entries)
+	return remediationHistoryView(b.cfg.Language, ops)
 }
 
 func (b *Bot) rollback(ctx context.Context, chatID int64, messageID int, id int64) error {
@@ -848,13 +890,66 @@ func (b *Bot) rollback(ctx context.Context, chatID int64, messageID int, id int6
 	if uncertain {
 		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("an apply outcome is uncertain; retry it before rollback"))
 	}
-	if err := b.deps.Remediation.Rollback(ctx, id, fmt.Sprintf("telegram:%d", chatID)); err != nil {
+	// Rollback remains available while remediation is paused.
+	op, err := b.deps.Remediation.Rollback(ctx, strconv.FormatInt(id, 10), fmt.Sprintf("telegram:%d", chatID))
+	if err != nil {
 		return b.reply(ctx, chatID, messageID, "", nil, err)
 	}
 	b.stateMu.Lock()
 	b.plans = map[string]plannedAction{}
 	b.stateMu.Unlock()
-	text, keyboard := remediationRolledBackView(b.cfg.Language, id)
+	text, keyboard := remediationRolledBackView(b.cfg.Language, id, op.State)
+	return b.edit(ctx, chatID, messageID, text, keyboard)
+}
+
+// pauseMutations blocks all new remediation mutations. Only whitelisted
+// administrators reach this handler.
+func (b *Bot) pauseMutations(ctx context.Context, chatID int64, messageID int) error {
+	if b.deps.Remediation == nil {
+		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("anti-DPI remediation is unavailable"))
+	}
+	if err := b.deps.Remediation.Pause(ctx, fmt.Sprintf("telegram:%d", chatID)); err != nil {
+		return b.reply(ctx, chatID, messageID, "", nil, err)
+	}
+	return b.safetyStatus(ctx, chatID, messageID)
+}
+
+// resumeMutations clears the pause flag. It never enables autonomous
+// optimization.
+func (b *Bot) resumeMutations(ctx context.Context, chatID int64, messageID int) error {
+	if b.deps.Remediation == nil {
+		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("anti-DPI remediation is unavailable"))
+	}
+	if err := b.deps.Remediation.Resume(ctx, fmt.Sprintf("telegram:%d", chatID)); err != nil {
+		return b.reply(ctx, chatID, messageID, "", nil, err)
+	}
+	return b.safetyStatus(ctx, chatID, messageID)
+}
+
+// safetyStatus renders the read-only remediation safety status.
+func (b *Bot) safetyStatus(ctx context.Context, chatID int64, messageID int) error {
+	if b.deps.Remediation == nil {
+		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("anti-DPI remediation is unavailable"))
+	}
+	st, err := b.deps.Remediation.Status(ctx)
+	if err != nil {
+		return b.reply(ctx, chatID, messageID, "", nil, err)
+	}
+	text, keyboard := remediationSafetyView(b.cfg.Language, st)
+	return b.edit(ctx, chatID, messageID, text, keyboard)
+}
+
+// reconcileOperations resolves interrupted or ambiguous operations against the
+// live remote state.
+func (b *Bot) reconcileOperations(ctx context.Context, chatID int64, messageID int) error {
+	if b.deps.Remediation == nil {
+		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("anti-DPI remediation is unavailable"))
+	}
+	ops, err := b.deps.Remediation.Reconcile(ctx)
+	if err != nil {
+		return b.reply(ctx, chatID, messageID, "", nil, err)
+	}
+	text, keyboard := remediationReconcileView(b.cfg.Language, ops)
 	return b.edit(ctx, chatID, messageID, text, keyboard)
 }
 

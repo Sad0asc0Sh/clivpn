@@ -517,12 +517,12 @@ func (b *Bot) matrixFiltered(ctx context.Context, filter string) (string, *Inlin
 	}
 	ispTrends := analyzer.ComputeISPTrends(cells, baseCells)
 	type matrixRow struct {
-		ispLabel                                               string
-		cell                                                   storage.Cell
-		sec                                                    string
-		success, early, retrans, upRetrans, throttle, upThrot  float64
-		score                                                  float64
-		probeScore                                             int
+		ispLabel                                              string
+		cell                                                  storage.Cell
+		sec                                                   string
+		success, early, retrans, upRetrans, throttle, upThrot float64
+		score                                                 float64
+		probeScore                                            int
 	}
 	rows := make([]matrixRow, 0, len(cells))
 	for _, cell := range cells {
@@ -618,28 +618,28 @@ func percentage(value, total int) float64 {
 }
 
 type speedRow struct {
-	ispLabel                                             string
-	nodeID                                               string
-	inboundID                                            int
-	protocol, transport, security                        string
-	activeFlows                                          int
-	success, p50, early, retrans, upRetrans              float64
-	throttle, upThrottle                                 float64
-	goodputKBps, upGoodputKBps                           float64
-	score                                                float64
-	probeScore                                           int
+	ispLabel                                string
+	nodeID                                  string
+	inboundID                               int
+	protocol, transport, security           string
+	activeFlows                             int
+	success, p50, early, retrans, upRetrans float64
+	throttle, upThrottle                    float64
+	goodputKBps, upGoodputKBps              float64
+	score                                   float64
+	probeScore                              int
 }
 
 type protocolSummary struct {
-	name                                       string
-	attempts, ok, earlyDrops                   int
-	dataPkts, retransPkts                      int
-	upDataPkts, upRetransPkts                  int
-	activeFlows, throttledFlows, upThrotFlows  int
-	weightedP50, weightedP95, weightedTotal    float64
-	goodputs, upGoodputs                       []float64
-	maxProbeScore                              int
-	isps                                       map[string]bool
+	name                                      string
+	attempts, ok, earlyDrops                  int
+	dataPkts, retransPkts                     int
+	upDataPkts, upRetransPkts                 int
+	activeFlows, throttledFlows, upThrotFlows int
+	weightedP50, weightedP95, weightedTotal   float64
+	goodputs, upGoodputs                      []float64
+	maxProbeScore                             int
+	isps                                      map[string]bool
 }
 
 func (b *Bot) speed(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
@@ -784,9 +784,9 @@ func (b *Bot) speedFiltered(ctx context.Context, filter string) (string, *Inline
 			name: aggregate.name, activeFlows: aggregate.activeFlows,
 			success: success, p50: p50, p95: p95, early: early, retrans: retrans, upRetrans: upRetrans,
 			throt: throt, upThrot: upThrot,
-			goodputKBps: stats.Percentile(aggregate.goodputs, 50),
+			goodputKBps:   stats.Percentile(aggregate.goodputs, 50),
 			upGoodputKBps: stats.Percentile(aggregate.upGoodputs, 50),
-			score: score, maxProbeScore: aggregate.maxProbeScore, isps: len(aggregate.isps),
+			score:         score, maxProbeScore: aggregate.maxProbeScore, isps: len(aggregate.isps),
 		})
 	}
 	sort.Slice(summaries, func(i, j int) bool {
@@ -1255,6 +1255,14 @@ func remediationPlansView(language string, plans []remediate.Plan, tokens []stri
 	}
 	keyboard.InlineKeyboard = append(keyboard.InlineKeyboard,
 		[]InlineKeyboardButton{button(localized(language, "📜 تاریخچه و Rollback", "📜 History & Rollback"), "history")},
+		[]InlineKeyboardButton{
+			button(localized(language, "⏸ توقف تغییرات خودکار", "⏸ Pause mutations"), "pause"),
+			button(localized(language, "▶️ ادامه تغییرات خودکار", "▶️ Resume mutations"), "resume"),
+		},
+		[]InlineKeyboardButton{
+			button(localized(language, "📋 وضعیت سیستم", "📋 System status"), "safety"),
+			button(localized(language, "🔄 بازگردانی عملیات", "🔄 Reconcile operations"), "reconcile"),
+		},
 		[]InlineKeyboardButton{button(localized(language, "🏠 منوی اصلی", "🏠 Main menu"), "menu")},
 	)
 	return out.String(), keyboard, nil
@@ -1274,10 +1282,14 @@ func remediationDiffView(language string, plan remediate.Plan, token string, bef
 	return out.String(), keyboard
 }
 
-func remediationAppliedView(language string, plan remediate.Plan, logID int64) (string, *InlineKeyboardMarkup) {
-	text := fmt.Sprintf("%s\n%s/%d — %s\nremediation_log id=%d\nstatus=<b>applied</b>",
+func remediationAppliedView(language string, plan remediate.Plan, logID int64, operationID string) (string, *InlineKeyboardMarkup) {
+	text := fmt.Sprintf("%s\n%s/%d — %s\nremediation_log id=%d\noperation=%s\nstatus=<b>applied</b>\n\n%s",
 		localized(language, "<b>✅ اقدام با موفقیت اعمال شد</b>", "<b>✅ Remediation applied successfully</b>"),
-		html.EscapeString(plan.NodeID), plan.InboundID, html.EscapeString(plan.Action), logID)
+		html.EscapeString(plan.NodeID), plan.InboundID, html.EscapeString(plan.Action), logID,
+		html.EscapeString(operationID),
+		localized(language,
+			"تایید فقط خواندن مجدد پیکربندی را نشان می‌دهد؛ سلامت سرویس یا کیفیت واقعی VPN را اثبات نمی‌کند.",
+			"Verification covers configuration read-back only; it does not prove service health or real VPN quality."))
 	keyboard := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 		{button(localized(language, fmt.Sprintf("↩️ بازگشت فوری (Rollback #%d)", logID), fmt.Sprintf("↩️ Immediate Rollback #%d", logID)), fmt.Sprintf("rollback:%d", logID))},
 		{button(localized(language, "📜 تاریخچه", "📜 History"), "history"), button(localized(language, "🏠 منو", "🏠 Menu"), "menu")},
@@ -1285,47 +1297,127 @@ func remediationAppliedView(language string, plan remediate.Plan, logID int64) (
 	return text, keyboard
 }
 
-func remediationApplyErrorView(language string, plan remediate.Plan, logID int64, token string, applyErr error) (string, *InlineKeyboardMarkup) {
-	text := fmt.Sprintf("%s\n%s/%d — %s\nremediation_log id=%d\n%s\n\n%s",
+func remediationApplyErrorView(language string, plan remediate.Plan, logID int64, token, state string, applyErr error) (string, *InlineKeyboardMarkup) {
+	text := fmt.Sprintf("%s\n%s/%d — %s\nremediation_log id=%d\nstate=<b>%s</b>\n%s\n\n%s",
 		localized(language, "<b>⚠️ نتیجه اعمال قطعی نیست</b>", "<b>⚠️ Apply outcome is uncertain</b>"),
 		html.EscapeString(plan.NodeID), plan.InboundID, html.EscapeString(plan.Action), logID,
+		html.EscapeString(state),
 		html.EscapeString(applyErr.Error()),
 		localized(language,
-			"Snapshot و شناسه لاگ حفظ شد. برای تطبیق وضعیت و فعال‌شدن Rollback، همین اقدام را دوباره تلاش کنید.",
-			"The snapshot and log ID were retained. Retry this exact action to reconcile its status and enable rollback."))
+			"Snapshot و شناسه عملیات حفظ شد. هیچ درخواست تکراری کورکورانه‌ای ارسال نمی‌شود؛ همین اقدام را دوباره تلاش کنید تا وضعیت با سرور تطبیق داده شود.",
+			"The snapshot and operation ID were retained. No blind retry is sent; retry this exact action to reconcile its status against the server."))
 	keyboard := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 		{button(localized(language, "🔁 تلاش مجدد اعمال", "🔁 Retry apply"), "apply:"+token)},
+		{button(localized(language, "🔄 بازگردانی عملیات", "🔄 Reconcile"), "reconcile")},
 		{button(localized(language, "📜 تاریخچه", "📜 History"), "history")},
 	}}
 	return text, keyboard
 }
 
-func remediationHistoryView(language string, entries []storage.RemediationEntry) (string, *InlineKeyboardMarkup, error) {
+func remediationHistoryView(language string, ops []storage.Operation) (string, *InlineKeyboardMarkup, error) {
 	var out strings.Builder
 	out.WriteString(localized(language, "<b>📜 تاریخچه Remediation</b>", "<b>📜 Remediation history</b>"))
-	if len(entries) == 0 {
+	if len(ops) == 0 {
 		out.WriteString("\n\n")
 		out.WriteString(localized(language, "تاریخچه‌ای وجود ندارد.", "No remediation history."))
 	}
 	keyboard := &InlineKeyboardMarkup{}
-	for _, entry := range entries {
-		fmt.Fprintf(&out, "\n\n<b>#%d %s</b> — %s/%d\n%s\nstatus=<b>%s</b>",
-			entry.ID, html.EscapeString(entry.Action), html.EscapeString(entry.NodeID), entry.InboundID,
-			entry.CreatedAt.Format("2006-01-02 15:04:05"), html.EscapeString(entry.Status))
-		if entry.Status == "applied" {
+	for _, op := range ops {
+		fmt.Fprintf(&out, "\n\n<b>#%d %s</b> — %s/%d\n%s\noperation=<code>%s</code>\nstate=<b>%s</b>",
+			op.ID, html.EscapeString(op.Action), html.EscapeString(op.NodeID), op.InboundID,
+			op.CreatedAt.Format("2006-01-02 15:04:05"), html.EscapeString(op.OperationID), html.EscapeString(op.State))
+		if op.ErrorCode != "" {
+			fmt.Fprintf(&out, "\nerror=<code>%s</code>", html.EscapeString(op.ErrorCode))
+		}
+		if op.State == remediate.StateApplied {
 			keyboard.InlineKeyboard = append(keyboard.InlineKeyboard, []InlineKeyboardButton{
-				button(localized(language, fmt.Sprintf("↩️ Rollback #%d", entry.ID), fmt.Sprintf("↩️ Rollback #%d", entry.ID)), fmt.Sprintf("rollback:%d", entry.ID)),
+				button(localized(language, fmt.Sprintf("↩️ Rollback #%d", op.ID), fmt.Sprintf("↩️ Rollback #%d", op.ID)), fmt.Sprintf("rollback:%d", op.ID)),
 			})
 		}
 	}
 	keyboard.InlineKeyboard = append(keyboard.InlineKeyboard,
 		[]InlineKeyboardButton{button(localized(language, "🔧 پلن", "🔧 Plan"), "plan")},
+		[]InlineKeyboardButton{
+			button(localized(language, "⏸ توقف تغییرات خودکار", "⏸ Pause mutations"), "pause"),
+			button(localized(language, "▶️ ادامه تغییرات خودکار", "▶️ Resume mutations"), "resume"),
+		},
+		[]InlineKeyboardButton{
+			button(localized(language, "📋 وضعیت سیستم", "📋 System status"), "safety"),
+			button(localized(language, "🔄 بازگردانی عملیات", "🔄 Reconcile operations"), "reconcile"),
+		},
 		[]InlineKeyboardButton{button(localized(language, "🏠 منوی اصلی", "🏠 Main menu"), "menu")},
 	)
 	return out.String(), keyboard, nil
 }
 
-func remediationRolledBackView(language string, id int64) (string, *InlineKeyboardMarkup) {
+// remediationSafetyView renders the read-only remediation safety status.
+func remediationSafetyView(language string, st remediate.Status) (string, *InlineKeyboardMarkup) {
+	var out strings.Builder
+	out.WriteString(localized(language, "<b>📋 وضعیت ایمنی Remediation</b>", "<b>📋 Remediation safety status</b>"))
+	paused := localized(language, "بله ⏸", "yes ⏸")
+	running := localized(language, "خیر ▶️", "no ▶️")
+	state := running
+	if st.Pause.Paused {
+		state = paused
+	}
+	fmt.Fprintf(&out, "\n\n%s: <b>%s</b>", localized(language, "توقف تغییرات", "Mutations paused"), state)
+	if st.Pause.Paused && st.Pause.By != "" {
+		fmt.Fprintf(&out, "\n%s: %s", localized(language, "توسط", "by"), html.EscapeString(st.Pause.By))
+	}
+	fmt.Fprintf(&out, "\nauto_apply: <b>%v</b>", st.AutoApply)
+	fmt.Fprintf(&out, "\n%s: %d", localized(language, "قفل‌های فعال", "Active locks"), len(st.ActiveLocks))
+	fmt.Fprintf(&out, "\n%s: %d", localized(language, "عملیات ناتمام", "Unfinished operations"), len(st.Unfinished))
+	fmt.Fprintf(&out, "\n%s: %d", localized(language, "عملیات مسدودکننده", "Blocking operations"), len(st.Blocking))
+	fmt.Fprintf(&out, "\n%s: <code>%s</code>", localized(language, "کلید Snapshot", "Snapshot key"), html.EscapeString(orUnknown(st.SnapshotKeyID)))
+	fmt.Fprintf(&out, "\n%s: v%d", localized(language, "نسخهٔ Snapshot", "Snapshot schema"), st.SnapshotSchema)
+	fmt.Fprintf(&out, "\n%s: %s", localized(language, "پروتکل‌های مجاز", "Eligible protocols"),
+		html.EscapeString(strings.Join(st.SupportedProtos, ", ")))
+	for _, op := range st.Blocking {
+		fmt.Fprintf(&out, "\n\n⚠️ <code>%s</code> — %s/%d — <b>%s</b>",
+			html.EscapeString(op.OperationID), html.EscapeString(op.NodeID), op.InboundID, html.EscapeString(op.State))
+	}
+	keyboard := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
+		{
+			button(localized(language, "⏸ توقف تغییرات خودکار", "⏸ Pause mutations"), "pause"),
+			button(localized(language, "▶️ ادامه تغییرات خودکار", "▶️ Resume mutations"), "resume"),
+		},
+		{button(localized(language, "🔄 بازگردانی عملیات", "🔄 Reconcile operations"), "reconcile")},
+		{button(localized(language, "📜 تاریخچه", "📜 History"), "history"), button(localized(language, "🏠 منو", "🏠 Menu"), "menu")},
+	}}
+	return out.String(), keyboard
+}
+
+func orUnknown(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "unavailable"
+	}
+	return s
+}
+
+// remediationReconcileView renders the outcome of a reconciliation pass.
+func remediationReconcileView(language string, ops []storage.Operation) (string, *InlineKeyboardMarkup) {
+	var out strings.Builder
+	out.WriteString(localized(language, "<b>🔄 نتیجهٔ بازگردانی عملیات</b>", "<b>🔄 Reconciliation result</b>"))
+	if len(ops) == 0 {
+		out.WriteString("\n\n")
+		out.WriteString(localized(language, "هیچ عملیات ناتمامی وجود نداشت.", "There were no unfinished operations."))
+	}
+	for _, op := range ops {
+		fmt.Fprintf(&out, "\n\n<code>%s</code> — %s/%d\n%s → <b>%s</b>",
+			html.EscapeString(op.OperationID), html.EscapeString(op.NodeID), op.InboundID,
+			html.EscapeString(op.Action), html.EscapeString(op.State))
+		if op.ErrorCode != "" {
+			fmt.Fprintf(&out, "\nerror=<code>%s</code>", html.EscapeString(op.ErrorCode))
+		}
+	}
+	keyboard := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
+		{button(localized(language, "📋 وضعیت سیستم", "📋 System status"), "safety")},
+		{button(localized(language, "📜 تاریخچه", "📜 History"), "history"), button(localized(language, "🏠 منو", "🏠 Menu"), "menu")},
+	}}
+	return out.String(), keyboard
+}
+
+func remediationRolledBackView(language string, id int64, state string) (string, *InlineKeyboardMarkup) {
 	text := fmt.Sprintf("%s\nremediation_log id=%d\nstatus=<b>rolled_back</b>",
 		localized(language, "<b>↩️ Before-snapshot با موفقیت بازیابی شد</b>", "<b>↩️ Before-snapshot restored successfully</b>"), id)
 	keyboard := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{{

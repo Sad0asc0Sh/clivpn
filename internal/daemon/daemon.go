@@ -139,9 +139,9 @@ func PanelExternalURL(cfg *config.Config) string {
 }
 
 // RunPanel runs the master-panel daemon. The optional version is displayed in
-// the Telegram dashboard and defaults to the Phase 5 release.
+// the Telegram dashboard and defaults to the current release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.3.0"
+	panelVersion := "v1.4.0"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}
@@ -164,6 +164,20 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		fmt.Fprintf(os.Stderr, "warning: initial 3x-ui sync failed: %v\n", err)
 	} else {
 		fmt.Println(msg)
+	}
+
+	// --- Milestone 1: crash recovery and startup reconciliation ---
+	// Interrupted or ambiguous remediation operations are resolved against the
+	// live remote state before any new mutation can be prepared. An unresolved
+	// mutation is never replayed automatically.
+	recoveryEngine := remediate.New(store, mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil), cfg.Remediation)
+	if reconciled, rerr := recoveryEngine.Reconcile(ctx); rerr != nil {
+		fmt.Fprintf(os.Stderr, "remediation startup reconciliation: %v\n", rerr)
+	} else if len(reconciled) > 0 {
+		for _, op := range reconciled {
+			fmt.Fprintf(os.Stderr, "remediation reconciled: %s %s/%d %s -> %s\n",
+				op.OperationID, op.NodeID, op.InboundID, op.Action, op.State)
+		}
 	}
 
 	nodeID := cfg.Panel.NodeID

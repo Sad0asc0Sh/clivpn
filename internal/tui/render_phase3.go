@@ -62,7 +62,7 @@ func changeSummary(after map[string]any) string {
 	return strings.Join(parts, ", ")
 }
 
-// RemediationHistory renders the remediation log.
+// RemediationHistory renders the legacy remediation log.
 func RemediationHistory(entries []storage.RemediationEntry, now time.Time) string {
 	if len(entries) == 0 {
 		return "No remediation actions logged yet.\n"
@@ -88,4 +88,80 @@ func RemediationHistory(entries []storage.RemediationEntry, now time.Time) strin
 	}
 	return Bold + "Remediation History (remediation_log)" + Reset + "\n" + t.String() +
 		"Rollback with: clivpn remediate rollback <id>\n"
+}
+
+// RemediationOperations renders the Milestone 1 operation ledger.
+func RemediationOperations(ops []storage.Operation, now time.Time) string {
+	if len(ops) == 0 {
+		return "No remediation operations logged yet.\n"
+	}
+	t := table{headers: []string{"ID", "Age", "Node/Inbound", "Action", "State", "Operation", "Actor"}}
+	for _, op := range ops {
+		col := Yellow
+		switch op.State {
+		case remediate.StateApplied:
+			col = Green
+		case remediate.StateRolledBack:
+			col = Cyan
+		case remediate.StateAborted:
+			col = ""
+		case remediate.StateConflictDetected, remediate.StateRollbackFailed,
+			remediate.StateManualInterventionNeeded, remediate.StateVerificationFailed:
+			col = Red
+		case remediate.StateOutcomeUnknown, remediate.StateReconciling:
+			col = Red
+		}
+		actor := op.Actor
+		if actor == "" {
+			actor = op.AppliedBy
+		}
+		t.rows = append(t.rows, []string{
+			fmt.Sprint(op.ID),
+			fmt.Sprintf("%dm", int(now.Sub(op.CreatedAt).Minutes())),
+			fmt.Sprintf("%s/%d", op.NodeID, op.InboundID),
+			op.Action, op.State, op.OperationID, actor,
+		})
+		t.colors = append(t.colors, []string{"", "", "", "", col, "", ""})
+	}
+	return Bold + "Remediation Operations" + Reset + "\n" + t.String() +
+		"Inspect:  clivpn remediate inspect <operation-id|log-id>\n" +
+		"Rollback: clivpn remediate rollback <operation-id|log-id>\n" +
+		"Reconcile: clivpn remediate reconcile\n"
+}
+
+// RemediationStatus renders the read-only remediation safety status.
+func RemediationStatus(st remediate.Status) string {
+	var b strings.Builder
+	b.WriteString(Bold + "Remediation safety status" + Reset + "\n")
+	paused := "no"
+	if st.Pause.Paused {
+		paused = "yes"
+		if st.Pause.By != "" {
+			paused += " (by " + st.Pause.By + ")"
+		}
+	}
+	fmt.Fprintf(&b, "  mutations paused:   %s\n", paused)
+	fmt.Fprintf(&b, "  auto_apply:         %v (must stay false in v1.4.0)\n", st.AutoApply)
+	fmt.Fprintf(&b, "  active locks:       %d\n", len(st.ActiveLocks))
+	fmt.Fprintf(&b, "  unfinished ops:     %d\n", len(st.Unfinished))
+	fmt.Fprintf(&b, "  blocking ops:       %d\n", len(st.Blocking))
+	fmt.Fprintf(&b, "  snapshot key id:    %s\n", orDash(st.SnapshotKeyID))
+	fmt.Fprintf(&b, "  snapshot key path:  %s\n", st.SnapshotKeyPath)
+	fmt.Fprintf(&b, "  snapshot schema:    v%d\n", st.SnapshotSchema)
+	fmt.Fprintf(&b, "  eligible protocols: %s\n", strings.Join(st.SupportedProtos, ", "))
+	if len(st.Blocking) > 0 {
+		b.WriteString("\n" + Red + "Blocking operations (manual reconciliation required):" + Reset + "\n")
+		for _, op := range st.Blocking {
+			fmt.Fprintf(&b, "  %s  %s/%d  %s  %s\n", op.OperationID, op.NodeID, op.InboundID, op.Action, op.State)
+		}
+		b.WriteString("Clear with: clivpn remediate clear-block <operation-id>\n")
+	}
+	return b.String()
+}
+
+func orDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
 }

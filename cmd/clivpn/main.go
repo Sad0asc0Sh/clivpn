@@ -32,7 +32,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.3.0"
+var version = "v1.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -85,6 +85,8 @@ func main() {
 		exitOnErr(runTune(os.Stdout, os.Args[2:]))
 	case "remediate":
 		exitOnErr(runRemediate(os.Stdout, os.Args[2:], cfgPath))
+	case "aio":
+		exitOnErr(runAIO(os.Stdout, os.Args[2:]))
 	case "update":
 		exitOnErr(runUpdate(os.Stdout, cfgPath, *check, *verTag, *repo, *proxy, *yes))
 	case "uninstall":
@@ -188,8 +190,14 @@ Usage:
   clivpn ai-analyze           AI Direct-route & anti-DPI analysis (opt-in)
   clivpn remediate plan       Dry-run anti-DPI remediation plans
   clivpn remediate apply <#> [--yes]   Apply a plan via 3x-ui MCP (confirm)
-  clivpn remediate rollback <id>       Restore a before-snapshot via MCP
-  clivpn remediate history [--limit N] Remediation log
+  clivpn remediate rollback <id>       Restore a verified before-snapshot via MCP
+  clivpn remediate history [--limit N] Remediation operation ledger
+  clivpn remediate inspect <id>        Structured audit report for one operation
+  clivpn remediate pause | resume      Persistent mutation kill-switch
+  clivpn remediate status              Read-only remediation safety status
+  clivpn remediate reconcile           Resolve interrupted/ambiguous operations
+  clivpn remediate clear-block <id>    Lift a manual-reconciliation block
+  clivpn aio eval-demo [--json]        Offline AIO evaluation demo (read-only, synthetic)
   clivpn tune check                    Check kernel BBR/fq/Upload-buffer tuning
   clivpn tune apply [--yes]            Apply safe Direct & Upload sysctl tuning
   clivpn tune rollback                 Restore pre-clivpn sysctl backup

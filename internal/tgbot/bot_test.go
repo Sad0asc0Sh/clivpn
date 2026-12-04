@@ -203,7 +203,8 @@ func (m *mockMCP) CallTool(ctx context.Context, name string, args map[string]any
 	}
 	if len(m.updates) == 0 {
 		entries, err := m.store.RemediationHistory(1)
-		if err == nil && len(entries) == 1 && entries[0].Status == "pending" && strings.Contains(entries[0].BeforeJSON, `"port":443`) {
+		if err == nil && len(entries) == 1 &&
+			entries[0].Status == "applying" && entries[0].BeforeJSON != "" {
 			m.snapshotBeforePut = true
 		}
 	}
@@ -220,6 +221,52 @@ func (m *mockMCP) CallTool(ctx context.Context, name string, args map[string]any
 	return &mcp.ToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: `{"ok":true}`}}}, nil
 }
 
+// fullInbound builds a complete, restorable inbound payload. The remediation
+// engine fails closed on a partial snapshot, so a mock panel must return one.
+func fullInbound(id, port int) map[string]any {
+	return map[string]any{
+		"id":       id,
+		"node_id":  "master",
+		"port":     port,
+		"protocol": "vless",
+		"enable":   true,
+		"remark":   "direct",
+		"tag":      "inbound-1",
+		"up":       0,
+		"down":     0,
+		"settings": map[string]any{
+			"decryption": "none",
+			"clients": []any{
+				map[string]any{"id": "11111111-2222-3333-4444-555555555555", "email": "a@example.com", "flow": ""},
+			},
+		},
+		"streamSettings": map[string]any{
+			"network":  "tcp",
+			"security": "reality",
+			"realitySettings": map[string]any{
+				"dest":        "www.speedtest.net:443",
+				"serverNames": []any{"www.speedtest.net"},
+				"privateKey":  "demo-private-key",
+				"publicKey":   "demo-public-key",
+			},
+		},
+		"sniffing": map[string]any{"enabled": true, "destOverride": []any{"http", "tls"}},
+		"allocate": map[string]any{"strategy": "always"},
+	}
+}
+
+// testRemediationConfig returns a remediation config with an isolated snapshot
+// protection key.
+func testRemediationConfig(t *testing.T) config.RemediationConfig {
+	t.Helper()
+	return config.RemediationConfig{
+		PortCandidates:  []uint16{8443},
+		MCPGetTool:      "get_inbound",
+		MCPUpdateTool:   "update_inbound",
+		SnapshotKeyPath: filepath.Join(t.TempDir(), "snapshot.key"),
+	}
+}
+
 func TestInteractiveRemediationApplySnapshotAndRollback(t *testing.T) {
 	store := testStore(t)
 	if err := store.UpsertInbounds([]storage.Inbound{{
@@ -232,12 +279,8 @@ func TestInteractiveRemediationApplySnapshotAndRollback(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	mcpMock := &mockMCP{store: store, current: map[string]any{
-		"id": 1, "node_id": "master", "port": 443, "protocol": "vless", "transport": "tcp", "enable": true,
-	}}
-	engine := remediate.New(store, mcpMock, config.RemediationConfig{
-		PortCandidates: []uint16{8443}, MCPGetTool: "get_inbound", MCPUpdateTool: "update_inbound",
-	})
+	mcpMock := &mockMCP{store: store, current: fullInbound(1, 443)}
+	engine := remediate.New(store, mcpMock, testRemediationConfig(t))
 	mock := newMockTelegram(t)
 	bot := newTestBot(t, mock, Dependencies{Store: store, Remediation: engine})
 
@@ -274,7 +317,7 @@ func TestInteractiveRemediationApplySnapshotAndRollback(t *testing.T) {
 	mcpMock.mu.Lock()
 	if !mcpMock.snapshotBeforePut {
 		mcpMock.mu.Unlock()
-		t.Fatal("MCP update happened before a full pending before_json snapshot was saved")
+		t.Fatal("MCP update happened before a durable operation record with its snapshot was saved")
 	}
 	if len(mcpMock.updates) != 1 || fmt.Sprint(mcpMock.updates[0]["port"]) != "8443" {
 		mcpMock.mu.Unlock()
@@ -301,7 +344,7 @@ func TestInteractiveRemediationApplySnapshotAndRollback(t *testing.T) {
 	}
 }
 
-func TestApplyFailureRetainsSnapshotForExactRetry(t *testing.T) {
+func TestApplyFailureIsResolvedAndRetriedWithoutDuplicateMutation(t *testing.T) {
 	store := testStore(t)
 	if err := store.UpsertInbounds([]storage.Inbound{{ID: 1, NodeID: "master", Port: 443, Direct: true}}); err != nil {
 		t.Fatal(err)
@@ -309,10 +352,8 @@ func TestApplyFailureRetainsSnapshotForExactRetry(t *testing.T) {
 	if err := store.InsertProbeEvents([]storage.ProbeEvent{{Time: time.Now(), NodeID: "master", InboundID: 1, Kind: "burst", Score: 40}}); err != nil {
 		t.Fatal(err)
 	}
-	mcpMock := &mockMCP{store: store, failUpdates: 1, current: map[string]any{"id": 1, "node_id": "master", "port": 443}}
-	engine := remediate.New(store, mcpMock, config.RemediationConfig{
-		PortCandidates: []uint16{8443}, MCPGetTool: "get_inbound", MCPUpdateTool: "update_inbound",
-	})
+	mcpMock := &mockMCP{store: store, failUpdates: 1, current: fullInbound(1, 443)}
+	engine := remediate.New(store, mcpMock, testRemediationConfig(t))
 	mock := newMockTelegram(t)
 	bot := newTestBot(t, mock, Dependencies{Store: store, Remediation: engine})
 	if _, _, err := bot.plan(context.Background()); err != nil {
@@ -327,10 +368,21 @@ func TestApplyFailureRetainsSnapshotForExactRetry(t *testing.T) {
 	if err := bot.HandleUpdate(context.Background(), callback("apply:"+token)); err != nil {
 		t.Fatal(err)
 	}
+
+	// The update transport failed and the live configuration is unchanged, so
+	// the outcome is resolved against the server rather than assumed: the
+	// operation is aborted with no remote change.
 	entry, err := store.RemediationByID(1)
-	if err != nil || entry.Status != "failed" {
+	if err != nil || entry.Status != "aborted" {
 		t.Fatalf("failed apply log = %+v, err=%v", entry, err)
 	}
+	mcpMock.mu.Lock()
+	if len(mcpMock.updates) != 0 {
+		mcpMock.mu.Unlock()
+		t.Fatalf("a failed transport must not leave a recorded mutation: %+v", mcpMock.updates)
+	}
+	mcpMock.mu.Unlock()
+
 	bot.stateMu.Lock()
 	_, retained := bot.prepared[token]
 	bot.stateMu.Unlock()
@@ -343,16 +395,73 @@ func TestApplyFailureRetainsSnapshotForExactRetry(t *testing.T) {
 		t.Fatalf("uncertain result lacks exact retry/log ID: %s", lastBody)
 	}
 
+	// Retrying the same action must never replay a resolved operation: a fresh
+	// preparation is taken and exactly one mutation is transmitted.
 	if err := bot.HandleUpdate(context.Background(), callback("apply:"+token)); err != nil {
 		t.Fatal(err)
 	}
-	entry, err = store.RemediationByID(1)
-	if err != nil || entry.Status != "applied" {
-		t.Fatalf("retried apply log = %+v, err=%v", entry, err)
+	retried, err := store.RemediationByID(2)
+	if err != nil || retried.Status != "applied" {
+		t.Fatalf("retried apply log = %+v, err=%v", retried, err)
 	}
 	history, err := store.RemediationHistory(10)
-	if err != nil || len(history) != 1 {
-		t.Fatalf("retry created a duplicate log: %+v, err=%v", history, err)
+	if err != nil || len(history) != 2 {
+		t.Fatalf("expected the aborted attempt and the applied retry: %+v, err=%v", history, err)
+	}
+	if history[0].Status != "applied" || history[1].Status != "aborted" {
+		t.Fatalf("history = %+v, want the newest applied over the aborted attempt", history)
+	}
+	mcpMock.mu.Lock()
+	defer mcpMock.mu.Unlock()
+	if len(mcpMock.updates) != 1 || fmt.Sprint(mcpMock.updates[0]["port"]) != "8443" {
+		t.Fatalf("the retry must transmit exactly one mutation: %+v", mcpMock.updates)
+	}
+}
+
+func TestUnauthorizedChatCannotChangePauseState(t *testing.T) {
+	store := testStore(t)
+	mcpMock := &mockMCP{store: store, current: fullInbound(1, 443)}
+	engine := remediate.New(store, mcpMock, testRemediationConfig(t))
+	mock := newMockTelegram(t)
+	bot := newTestBot(t, mock, Dependencies{Store: store, Remediation: engine})
+
+	// Chat 999 is not whitelisted; chat 42 is.
+	for _, data := range []string{"pause", "resume"} {
+		unauthorized := callback(data)
+		unauthorized.CallbackQuery.Message.Chat.ID = 999
+		if err := bot.HandleUpdate(context.Background(), unauthorized); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, text := range []string{"/pause", "/resume"} {
+		if err := bot.HandleUpdate(context.Background(), Update{Message: &Message{
+			MessageID: 10, Chat: Chat{ID: 999}, Text: text,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st, err := engine.PauseState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Paused {
+		t.Fatal("an unauthorized chat must not be able to pause mutations")
+	}
+	if hits := mock.hit.Load(); hits != 0 {
+		t.Fatalf("unauthorized updates caused %d Bot API calls; want zero", hits)
+	}
+
+	// An authorized administrator can still pause.
+	if err := bot.HandleUpdate(context.Background(), callback("pause")); err != nil {
+		t.Fatal(err)
+	}
+	st, err = engine.PauseState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Paused || st.By != "telegram:42" {
+		t.Fatalf("pause = %+v, want paused by telegram:42", st)
 	}
 }
 

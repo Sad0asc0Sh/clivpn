@@ -29,7 +29,7 @@ func onOff(b bool) string {
 // Padding is ANSI-aware so colored labels never misalign the borders.
 func RenderHeader(info StatusInfo) string {
 	if info.Version == "" {
-		info.Version = "v1.1.0"
+		info.Version = "v1.4.0"
 	}
 	if info.Mode == "" {
 		info.Mode = "PANEL"

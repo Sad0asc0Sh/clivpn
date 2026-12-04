@@ -3,96 +3,52 @@ package remediate
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"clivpn/internal/config"
-	"clivpn/internal/mcp"
 	"clivpn/internal/storage"
 )
 
-type mockMCP struct {
-	calls     []call
-	getState  string
-	failApply bool
-}
+// The plan-generation behaviour of the previous release is preserved verbatim;
+// only the apply/rollback tests changed, because the unsafe partial-snapshot
+// fallback they exercised has been removed by design.
 
-type call struct {
-	tool string
-	args map[string]any
-}
-
-func (m *mockMCP) CallTool(ctx context.Context, name string, args map[string]any) (*mcp.ToolResult, error) {
-	m.calls = append(m.calls, call{tool: name, args: args})
-	if name == "get_inbound" {
-		return &mcp.ToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: m.getState}}}, nil
-	}
-	if m.failApply {
-		return nil, context.DeadlineExceeded
-	}
-	return &mcp.ToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: `{"ok":true}`}}}, nil
-}
-
-func seedStore(t *testing.T) *storage.Store {
-	t.Helper()
-	store, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { store.Close() })
-	now := time.Now()
-	// master/1: vless+tcp reality, probed (score 60). master/2: healthy ws.
-	if err := store.UpsertInbounds([]storage.Inbound{
+func TestPlanGeneration(t *testing.T) {
+	env := newTestEnv(t)
+	now := env.clock.Now()
+	if err := env.store.UpsertInbounds([]storage.Inbound{
 		{ID: 1, NodeID: "master", Port: 443, Protocol: "vless", Transport: "tcp", Security: "reality", Tag: "direct-reality", Direct: true},
 		{ID: 2, NodeID: "master", Port: 8443, Protocol: "vless", Transport: "ws", Security: "tls", Tag: "direct-ws", Direct: true},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.InsertProbeEvents([]storage.ProbeEvent{
+	if err := env.store.InsertProbeEvents([]storage.ProbeEvent{
 		{Time: now.Add(-10 * time.Minute), NodeID: "master", InboundID: 1, Kind: "replay", Score: 60},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Two recent ROUTE_DISRUPTED alerts for master/1 on AS44244.
 	for _, ago := range []time.Duration{20 * time.Minute, 50 * time.Minute} {
-		if err := store.InsertAlert(storage.AlertRecord{
+		if err := env.store.InsertAlert(storage.AlertRecord{
 			Time: now.Add(-ago), Kind: "ROUTE_DISRUPTED", NodeID: "master", InboundID: 1, ASN: 44244, Province: "Tehran",
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Healthy alternative for AS44244 on master/2.
-	if err := store.UpsertRankings([]storage.Ranking{
-		{ASN: 44244, Province: "Tehran", NodeID: "master", InboundID: 2, Score: 80, Success: 90, P50: 50, EarlyDrop: 2, UpdatedAt: now, ExpiresAt: now.Add(6 * time.Hour)},
+	if err := env.store.UpsertRankings([]storage.Ranking{
+		{ASN: 44244, Province: "Tehran", NodeID: "master", InboundID: 2, Score: 80, Success: 90, P50: 50, EarlyDrop: 2,
+			UpdatedAt: now, ExpiresAt: now.Add(6 * time.Hour)},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return store
-}
 
-func testCfg() config.RemediationConfig {
-	return config.RemediationConfig{
-		AutoApply:      false,
-		RealityTargets: []string{"www.cloudflare.com:443"},
-		PortCandidates: []uint16{443, 8443, 2087, 2096},
-		MCPGetTool:     "get_inbound",
-		MCPUpdateTool:  "update_inbound",
-	}
-}
-
-func TestPlanGeneration(t *testing.T) {
-	store := seedStore(t)
-	e := New(store, nil, testCfg())
-	plans, err := e.Plan(context.Background())
+	plans, err := env.engine.Plan(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(plans) != 3 {
 		t.Fatalf("expected 3 plans (rotate port, rotate reality, disable), got %d: %+v", len(plans), plans)
 	}
-	// Deterministic order & indices.
 	for i, p := range plans {
 		if p.Index != i+1 {
 			t.Errorf("plan %d index = %d", i, p.Index)
@@ -112,113 +68,18 @@ func TestPlanGeneration(t *testing.T) {
 	}
 }
 
-func TestApplyPersistsBeforeSnapshot(t *testing.T) {
-	store := seedStore(t)
-	m := &mockMCP{getState: `{"id":1,"node_id":"master","port":443,"security":"reality","enable":true}`}
-	e := New(store, m, testCfg())
-	plans, _ := e.Plan(context.Background())
-	logID, err := e.Apply(context.Background(), plans[0], "operator")
-	if err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-	entry, err := store.RemediationByID(logID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if entry.Status != "applied" || entry.AppliedBy != "operator" {
-		t.Errorf("entry = %+v", entry)
-	}
-	var before map[string]any
-	if err := json.Unmarshal([]byte(entry.BeforeJSON), &before); err != nil {
-		t.Fatal(err)
-	}
-	if before["port"] != float64(443) {
-		t.Errorf("before snapshot port = %v", before["port"])
-	}
-	// The update tool must have been called with the rotated port.
-	var update *call
-	for i := range m.calls {
-		if m.calls[i].tool == "update_inbound" {
-			update = &m.calls[i]
-		}
-	}
-	if update == nil || update.args["port"] != uint16(2087) {
-		t.Errorf("update call = %+v", update)
-	}
-}
-
-func TestRollbackRestoresBefore(t *testing.T) {
-	store := seedStore(t)
-	m := &mockMCP{getState: `{"id":1,"node_id":"master","port":443,"enable":true}`}
-	e := New(store, m, testCfg())
-	plans, _ := e.Plan(context.Background())
-	logID, err := e.Apply(context.Background(), plans[0], "op")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.calls = nil
-	if err := e.Rollback(context.Background(), logID, "op"); err != nil {
-		t.Fatalf("Rollback: %v", err)
-	}
-	if len(m.calls) != 1 || m.calls[0].tool != "update_inbound" {
-		t.Fatalf("rollback calls = %+v", m.calls)
-	}
-	if m.calls[0].args["port"] != float64(443) {
-		t.Errorf("rollback did not restore port 443: %+v", m.calls[0].args)
-	}
-	entry, _ := store.RemediationByID(logID)
-	if entry.Status != "rolled_back" {
-		t.Errorf("status = %s", entry.Status)
-	}
-}
-
-func TestRollbackRejectsNonApplied(t *testing.T) {
-	store := seedStore(t)
-	m := &mockMCP{getState: `{"id":1,"port":443}`, failApply: true}
-	e := New(store, m, testCfg())
-	plans, _ := e.Plan(context.Background())
-	logID, err := e.Apply(context.Background(), plans[0], "op")
-	if err == nil {
-		t.Fatal("expected apply failure")
-	}
-	entry, _ := store.RemediationByID(logID)
-	if entry.Status != "failed" {
-		t.Errorf("status = %s", entry.Status)
-	}
-	if err := e.Rollback(context.Background(), logID, "op"); err == nil || !strings.Contains(err.Error(), "only applied") {
-		t.Errorf("expected rollback rejection, got %v", err)
-	}
-}
-
-func TestDiff(t *testing.T) {
-	before := map[string]any{"port": 443, "enable": true}
-	after := map[string]any{"port": 2087, "enable": true}
-	d := Diff(before, after)
-	if !strings.Contains(d, "port: 443 -> 2087") {
-		t.Errorf("diff = %q", d)
-	}
-	if strings.Contains(d, "enable:") {
-		t.Errorf("unchanged field shown: %q", d)
-	}
-}
-
 func TestPlanAvoidsPortCollisionOnSameNode(t *testing.T) {
-	store, err := storage.Open(filepath.Join(t.TempDir(), "collision.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
-	now := time.Now()
-	if err := store.UpsertInbounds([]storage.Inbound{
+	env := newTestEnv(t)
+	now := env.clock.Now()
+	if err := env.store.UpsertInbounds([]storage.Inbound{
 		{ID: 40, NodeID: "master", Port: 2053, Protocol: "vless", Transport: "ws", Security: "tls", Direct: true},
 		{ID: 44, NodeID: "master", Port: 2083, Protocol: "vless", Transport: "xhttp", Security: "reality", Direct: true},
-		{ID: 50, NodeID: "master", Port: 8443, Protocol: "vless", Transport: "grpc", Security: "tls", Direct: false}, // already active on master
+		{ID: 50, NodeID: "master", Port: 8443, Protocol: "vless", Transport: "grpc", Security: "tls", Direct: false},
 		{ID: 27, NodeID: "1", Port: 2053, Protocol: "vless", Transport: "xhttp", Security: "reality", Direct: true},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.InsertProbeEvents([]storage.ProbeEvent{
+	if err := env.store.InsertProbeEvents([]storage.ProbeEvent{
 		{Time: now, NodeID: "master", InboundID: 40, Kind: "replay", Score: 60},
 		{Time: now, NodeID: "master", InboundID: 44, Kind: "replay", Score: 80},
 		{Time: now, NodeID: "1", InboundID: 27, Kind: "replay", Score: 60},
@@ -226,13 +87,8 @@ func TestPlanAvoidsPortCollisionOnSameNode(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := config.RemediationConfig{
-		PortCandidates: []uint16{2053, 8443, 443, 2087},
-		MCPGetTool:     "get_inbound",
-		MCPUpdateTool:  "update_inbound",
-	}
-	e := New(store, nil, cfg)
-	plans, err := e.Plan(context.Background())
+	env.engine.cfg.PortCandidates = []uint16{2053, 8443, 443, 2087}
+	plans, err := env.engine.Plan(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,4 +121,316 @@ func TestPlanAvoidsPortCollisionOnSameNode(t *testing.T) {
 	if node1Port == 0 {
 		t.Fatalf("node 1 should independently pick an unused port on node 1, got %+v", plans)
 	}
+}
+
+func TestDiff(t *testing.T) {
+	before := map[string]any{"port": 443, "enable": true}
+	after := map[string]any{"port": 2087, "enable": true}
+	d := Diff(before, after)
+	if !strings.Contains(d, "port: 443 -> 2087") {
+		t.Errorf("diff = %q", d)
+	}
+	if strings.Contains(d, "enable:") {
+		t.Errorf("unchanged field shown: %q", d)
+	}
+}
+
+func TestDiffRedactsSensitiveAndStructuredValues(t *testing.T) {
+	before := map[string]any{
+		"settings":       map[string]any{"clients": []any{map[string]any{"id": "secret-uuid"}}},
+		"streamSettings": map[string]any{"realitySettings": map[string]any{"privateKey": "secret"}},
+		"port":           443,
+	}
+	after := map[string]any{
+		"settings":       map[string]any{"clients": []any{map[string]any{"id": "other-uuid"}}},
+		"streamSettings": map[string]any{"realitySettings": map[string]any{"privateKey": "other"}},
+		"port":           2087,
+	}
+	d := Diff(before, after)
+	for _, secret := range []string{"secret-uuid", "other-uuid", "secret", "privateKey"} {
+		if strings.Contains(d, secret) {
+			t.Fatalf("diff leaked %q: %s", secret, d)
+		}
+	}
+	if !strings.Contains(d, "[redacted]") {
+		t.Fatalf("expected redaction marker: %s", d)
+	}
+	if !strings.Contains(d, "port: 443 -> 2087") {
+		t.Fatalf("scalar change must still be shown: %s", d)
+	}
+}
+
+func TestApplyPersistsFullSnapshotAndVerifies(t *testing.T) {
+	env := newTestEnv(t)
+	env.seedProbedInbound(1, 443)
+
+	op, err := env.engine.Prepare(context.Background(), env.rotatePortPlan(1, 2087), "operator")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if op.State != StatePrepared {
+		t.Fatalf("state after prepare = %q", op.State)
+	}
+	if !op.RollbackEligible() {
+		t.Fatal("a snapshot written by this release must be rollback eligible")
+	}
+	if op.SnapshotSchemaVersion != storage.SnapshotSchemaVersion {
+		t.Fatalf("snapshot schema = %d", op.SnapshotSchemaVersion)
+	}
+	if env.mcp.updateCount() != 0 {
+		t.Fatal("Prepare must not send any update request")
+	}
+
+	applied, err := env.engine.Execute(context.Background(), op.OperationID, "operator")
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if applied.State != StateApplied {
+		t.Fatalf("state = %q", applied.State)
+	}
+	if applied.VerifiedAt.IsZero() {
+		t.Fatal("applied operation must record a verification time")
+	}
+	if applied.ObservedRevision == "" {
+		t.Fatal("applied operation must record the observed revision")
+	}
+	if env.mcp.updateCount() != 1 {
+		t.Fatalf("update calls = %d, want 1", env.mcp.updateCount())
+	}
+	if got := env.mcp.state()["port"]; toIntMust(t, got) != 2087 {
+		t.Fatalf("live port = %v", got)
+	}
+	// The stored snapshot must be protected, never plaintext.
+	if !IsEnvelope(op.BeforeJSON) {
+		t.Fatal("stored snapshot must be a protected envelope")
+	}
+	if strings.Contains(op.BeforeJSON, "11111111-2222-3333-4444-555555555555") {
+		t.Fatal("stored snapshot leaked a client credential in plaintext")
+	}
+	// The transition ledger must record the full lifecycle.
+	transitions, err := env.store.Transitions(op.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var path []string
+	for _, tr := range transitions {
+		path = append(path, tr.To)
+	}
+	want := []string{StatePrepared, StateApplying, StateVerifying, StateApplied}
+	if strings.Join(path, ",") != strings.Join(want, ",") {
+		t.Fatalf("transition path = %v, want %v", path, want)
+	}
+}
+
+func TestRollbackRestoresVerifiedBeforeState(t *testing.T) {
+	env := newTestEnv(t)
+	env.seedProbedInbound(1, 443)
+	applied := env.prepareAndExecute(env.rotatePortPlan(1, 2087))
+
+	op, err := env.engine.Rollback(context.Background(), applied.OperationID, "op")
+	if err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if op.State != StateRolledBack {
+		t.Fatalf("state = %q", op.State)
+	}
+	if op.RollbackVerifiedAt.IsZero() {
+		t.Fatal("rollback must record its verification time")
+	}
+	if op.RestoredRevision == "" {
+		t.Fatal("rollback must record the restored revision")
+	}
+	if got := env.mcp.state()["port"]; toIntMust(t, got) != 443 {
+		t.Fatalf("port after rollback = %v", got)
+	}
+	if env.mcp.updateCount() != 2 {
+		t.Fatalf("update calls = %d, want 2", env.mcp.updateCount())
+	}
+	// Client records must be intact after the round trip.
+	clients, ok := env.mcp.state()["settings"].(map[string]any)["clients"].([]any)
+	if !ok || len(clients) != 2 {
+		t.Fatalf("client records changed: %+v", env.mcp.state()["settings"])
+	}
+}
+
+func TestExecuteIsIdempotentByOperationID(t *testing.T) {
+	env := newTestEnv(t)
+	env.seedProbedInbound(1, 443)
+	applied := env.prepareAndExecute(env.rotatePortPlan(1, 2087))
+	updatesAfterApply := env.mcp.updateCount()
+
+	for i := 0; i < 3; i++ {
+		again, err := env.engine.Execute(context.Background(), applied.OperationID, "op")
+		if err != nil {
+			t.Fatalf("replayed Execute: %v", err)
+		}
+		if again.State != StateApplied {
+			t.Fatalf("replayed state = %q", again.State)
+		}
+	}
+	if env.mcp.updateCount() != updatesAfterApply {
+		t.Fatalf("replaying a terminal operation must not mutate again: %d -> %d",
+			updatesAfterApply, env.mcp.updateCount())
+	}
+}
+
+func TestRollbackIsIdempotent(t *testing.T) {
+	env := newTestEnv(t)
+	env.seedProbedInbound(1, 443)
+	applied := env.prepareAndExecute(env.rotatePortPlan(1, 2087))
+	if _, err := env.engine.Rollback(context.Background(), applied.OperationID, "op"); err != nil {
+		t.Fatal(err)
+	}
+	updates := env.mcp.updateCount()
+	for i := 0; i < 2; i++ {
+		op, err := env.engine.Rollback(context.Background(), applied.OperationID, "op")
+		if err != nil {
+			t.Fatalf("repeated rollback: %v", err)
+		}
+		if op.State != StateRolledBack {
+			t.Fatalf("state = %q", op.State)
+		}
+	}
+	if env.mcp.updateCount() != updates {
+		t.Fatal("repeated rollback must not send another update")
+	}
+}
+
+func TestRollbackRejectsNonAppliedOperation(t *testing.T) {
+	env := newTestEnv(t)
+	env.seedProbedInbound(1, 443)
+	op, err := env.engine.Prepare(context.Background(), env.rotatePortPlan(1, 2087), "op")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.engine.Rollback(context.Background(), op.OperationID, "op"); err == nil {
+		t.Fatal("a prepared operation must not be rollback eligible")
+	}
+	if env.mcp.updateCount() != 0 {
+		t.Fatal("rejected rollback must not send an update")
+	}
+}
+
+func TestPreviewIsReadOnlyAndRequiresAuthoritativeSnapshot(t *testing.T) {
+	env := newTestEnv(t)
+	before, after, err := env.engine.Preview(context.Background(), env.rotatePortPlan(1, 2087))
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if toIntMust(t, before["port"]) != 443 || toIntMust(t, after["port"]) != 2087 {
+		t.Fatalf("preview = %v -> %v", before["port"], after["port"])
+	}
+	ops, err := env.store.Operations(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 0 {
+		t.Fatalf("read-only preview must not persist an operation: %+v", ops)
+	}
+	if env.mcp.updateCount() != 0 {
+		t.Fatal("preview must never mutate")
+	}
+}
+
+func TestPreviewRejectsPartialLocalFallback(t *testing.T) {
+	env := newTestEnv(t)
+	// A local inbound row exists, but the live payload is unusable.
+	env.seedProbedInbound(1, 443)
+	env.mcp.getPayload = `{"id":1,"node_id":"master","port":443}`
+	if _, _, err := env.engine.Preview(context.Background(), env.rotatePortPlan(1, 2087)); err == nil {
+		t.Fatal("preview must not fall back to partial local metadata")
+	}
+}
+
+func TestPrepareRejectsUnsupportedRealityRotation(t *testing.T) {
+	env := newTestEnv(t)
+	plan := Plan{
+		NodeID: "master", InboundID: 1, Action: ActionRotateReality,
+		Reason: "test", After: map[string]any{"reality_target": "www.cloudflare.com:443"},
+	}
+	if _, err := env.engine.Prepare(context.Background(), plan, "op"); err == nil {
+		t.Fatal("REALITY rotation must be rejected as a protected security-critical change")
+	} else if !strings.Contains(err.Error(), CodeSecurityCritical) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if env.mcp.updateCount() != 0 {
+		t.Fatal("rejected prepare must not mutate")
+	}
+	ops, _ := env.store.Operations(10)
+	if len(ops) != 0 {
+		t.Fatal("rejected prepare must not persist an operation")
+	}
+}
+
+func TestReportIsStructuredAndSecretFree(t *testing.T) {
+	env := newTestEnv(t)
+	env.seedProbedInbound(1, 443)
+	applied := env.prepareAndExecute(env.rotatePortPlan(1, 2087))
+
+	report, err := env.engine.Report(applied.OperationID)
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	rendered := report.Render()
+	for _, want := range []string{
+		"operation:", "action:", "state:", applied.State,
+		"snapshot:", "revisions:", "lock:", "mcp:", "verify:", "rollback:",
+		"transitions:",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("report missing %q:\n%s", want, rendered)
+		}
+	}
+	for _, secret := range []string{
+		"11111111-2222-3333-4444-555555555555",
+		"demo-private-key",
+		"demo-public-key",
+	} {
+		if strings.Contains(rendered, secret) {
+			t.Fatalf("report leaked %q:\n%s", secret, rendered)
+		}
+	}
+	if !strings.Contains(rendered, "does not prove") {
+		t.Fatalf("report must state the verification scope limitation:\n%s", rendered)
+	}
+	if !report.SnapshotValidated || !report.SnapshotRollbackEligible {
+		t.Fatalf("snapshot flags = %v/%v", report.SnapshotValidated, report.SnapshotRollbackEligible)
+	}
+}
+
+func TestOperationsAndTransitionsAreQueryable(t *testing.T) {
+	env := newTestEnv(t)
+	env.seedProbedInbound(1, 443)
+	applied := env.prepareAndExecute(env.rotatePortPlan(1, 2087))
+
+	ops, err := env.engine.Operations(10)
+	if err != nil || len(ops) != 1 {
+		t.Fatalf("operations = %+v, err=%v", ops, err)
+	}
+	byID, err := env.engine.Operation(applied.OperationID)
+	if err != nil || byID.OperationID != applied.OperationID {
+		t.Fatalf("lookup by operation id failed: %v", err)
+	}
+	byLogID, err := env.engine.Operation(jsonNumber(applied.ID))
+	if err != nil || byLogID.OperationID != applied.OperationID {
+		t.Fatalf("lookup by numeric log id failed: %v", err)
+	}
+	transitions, err := env.engine.Transitions(applied.OperationID)
+	if err != nil || len(transitions) != 4 {
+		t.Fatalf("transitions = %d, err=%v", len(transitions), err)
+	}
+}
+
+func jsonNumber(id int64) string {
+	raw, _ := json.Marshal(id)
+	return string(raw)
+}
+
+func toIntMust(t *testing.T, v any) int {
+	t.Helper()
+	n, err := toInt(v)
+	if err != nil {
+		t.Fatalf("toInt(%v): %v", v, err)
+	}
+	return n
 }

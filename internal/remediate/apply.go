@@ -1,0 +1,311 @@
+package remediate
+
+import (
+	"context"
+	"fmt"
+
+	"clivpn/internal/storage"
+)
+
+// Execute applies a prepared operation through the centralized safety
+// boundary.
+//
+// Execute is idempotent by operation ID: a terminal operation returns its known
+// outcome without sending any mutation, and an operation whose remote outcome
+// is ambiguous is reconciled rather than blindly retried.
+func (e *Engine) Execute(ctx context.Context, ref, actor string) (*storage.Operation, error) {
+	op, err := e.resolveOperation(ref)
+	if err != nil {
+		return nil, err
+	}
+
+	switch {
+	case op.State == StatePrepared:
+		// Proceed below.
+	case op.State == StateApplied || IsTerminal(op.State):
+		// Known outcome: never create a duplicate mutation. A rollback of an
+		// applied operation is a separate, explicit operator action.
+		return &op, nil
+	default:
+		// applying / verifying / rolling_back / outcome_unknown / reconciling:
+		// the remote outcome may still be unresolved.
+		return e.ReconcileOperation(ctx, &op, actor)
+	}
+
+	if e.mcp == nil {
+		return nil, snapshotErr(CodeMCPUnavailable, "MCP client unavailable")
+	}
+	if err := e.assertNotPaused(ctx); err != nil {
+		return nil, err
+	}
+	if err := e.assertInboundAvailable(op.NodeID, op.InboundID); err != nil {
+		return nil, err
+	}
+
+	// A prepared operation has a bounded confirmation window.
+	if !op.ExpiresAt.IsZero() && e.clock().After(op.ExpiresAt) {
+		if err := e.transition(&op, StateAborted, CodeOperationExpired,
+			fmt.Sprintf("preparation expired at %s", op.ExpiresAt.UTC().Format("2006-01-02T15:04:05Z"))); err != nil {
+			return &op, err
+		}
+		return &op, snapshotErr(CodeOperationExpired, "operation %s expired before execution; prepare a fresh operation", op.OperationID)
+	}
+
+	mutation, err := e.mutationFor(op)
+	if err != nil {
+		return &op, err
+	}
+
+	// The stored snapshot must still be intact before it can authorize anything.
+	prepared, err := e.loadSnapshot(&op)
+	if err != nil {
+		if terr := e.transition(&op, StateAborted, CodeRollbackIneligible, err.Error()); terr != nil {
+			return &op, terr
+		}
+		return &op, err
+	}
+
+	lease, err := e.locks.Acquire(ctx, op.NodeID, op.InboundID, op.OperationID)
+	if err != nil {
+		return &op, err
+	}
+	defer func() { _ = e.locks.Release(lease) }()
+	if err := e.locks.Verify(lease); err != nil {
+		return &op, err
+	}
+
+	// Drift detection: re-fetch and revalidate immediately before applying.
+	live, err := FetchSnapshot(ctx, e.mcp, e.snapshotConfig(op.NodeID, op.InboundID))
+	if err != nil {
+		if terr := e.transition(&op, StateAborted, CodeSnapshotUnavailable, err.Error()); terr != nil {
+			return &op, terr
+		}
+		return &op, err
+	}
+	if live.Revision != op.BeforeRevision {
+		if terr := e.transition(&op, StateConflictDetected, CodeDriftDetected,
+			fmt.Sprintf("live revision %s differs from prepared revision %s", live.Revision, op.BeforeRevision)); terr != nil {
+			return &op, terr
+		}
+		return &op, snapshotErr(CodeDriftDetected,
+			"live configuration changed since preparation; a fresh preparation is required")
+	}
+	if err := e.locks.Verify(lease); err != nil {
+		return &op, err
+	}
+	select {
+	case <-lease.Lost():
+		return &op, snapshotErr(CodeLockNotHeld, "lease was lost during execution")
+	default:
+	}
+
+	// The proposed change must still be valid against the live state.
+	expectedAfter, err := mutation.Apply(live)
+	if err != nil {
+		if terr := e.transition(&op, StateAborted, CodeInvalidValue, err.Error()); terr != nil {
+			return &op, terr
+		}
+		return &op, err
+	}
+	if err := AssertOnlyAllowedFieldsChanged(live.Raw, expectedAfter); err != nil {
+		if terr := e.transition(&op, StateAborted, CodeProtectedMutation, err.Error()); terr != nil {
+			return &op, terr
+		}
+		return &op, err
+	}
+
+	// Persist the durable applying state BEFORE sending the external request.
+	op.AttemptCount++
+	if err := e.transition(&op, StateApplying, "", ""); err != nil {
+		return &op, err
+	}
+
+	// The pause state is checked immediately before every new external mutation,
+	// after the durable `applying` state is persisted, so the window between the
+	// operator's confirmation and the transmitted request is as small as
+	// possible.
+	if err := e.assertNotPaused(ctx); err != nil {
+		// No request has been transmitted, but a durable `applying` record means
+		// the outcome is formally ambiguous, so it is resolved by reading the
+		// live configuration rather than by assumption. Reconciliation needs the
+		// inbound lease, which this call still holds.
+		if terr := e.transition(&op, StateOutcomeUnknown, CodePaused, err.Error()); terr != nil {
+			return &op, terr
+		}
+		if rerr := e.locks.Release(lease); rerr != nil {
+			return &op, rerr
+		}
+		return e.ReconcileOperation(ctx, &op, actor)
+	}
+
+	updateErr := e.sendUpdate(ctx, expectedAfter)
+	if err := e.transition(&op, StateVerifying, "", ""); err != nil {
+		return &op, err
+	}
+	if updateErr != nil {
+		// A timeout or transport error does not prove the remote write failed.
+		// The state is resolved by reading the live configuration, never by
+		// blindly retrying.
+		return e.resolveAfterUpdate(ctx, &op, prepared, live, expectedAfter, mutation, updateErr)
+	}
+	return e.resolveAfterUpdate(ctx, &op, prepared, live, expectedAfter, mutation, nil)
+}
+
+// sendUpdate transmits the mutation request and classifies the outcome at both
+// the transport and tool layers.
+func (e *Engine) sendUpdate(ctx context.Context, after map[string]any) error {
+	res, err := e.mcp.CallTool(ctx, e.updateTool(), after)
+	if err != nil {
+		if res != nil && res.IsError {
+			return snapshotErr(CodeMCPToolError, "update tool reported failure: %s", truncate(res.Text(), 200))
+		}
+		return snapshotErr(CodeMCPTransportError, "update transport failure: %v", err)
+	}
+	if res == nil {
+		return snapshotErr(CodeEmptyPayload, "update returned no result")
+	}
+	if res.IsError {
+		return snapshotErr(CodeMCPToolError, "update tool reported failure: %s", truncate(res.Text(), 200))
+	}
+	return nil
+}
+
+// resolveAfterUpdate performs the independent read-back verification and, on
+// failure, determines the actual remote state before choosing a recovery
+// action.
+func (e *Engine) resolveAfterUpdate(
+	ctx context.Context,
+	op *storage.Operation,
+	before *Snapshot,
+	live *Snapshot,
+	expectedAfter map[string]any,
+	mutation Mutation,
+	updateErr error,
+) (*storage.Operation, error) {
+	observed, verification, fetchErr := VerifyApplied(ctx, e.mcp, e.snapshotConfig(op.NodeID, op.InboundID),
+		before, expectedAfter, mutation)
+	if fetchErr != nil {
+		if terr := e.transition(op, StateOutcomeUnknown, CodeVerificationTimeout, fetchErr.Error()); terr != nil {
+			return op, terr
+		}
+		return e.ReconcileOperation(ctx, op, op.Actor)
+	}
+
+	if verification.Verified {
+		op.ObservedRevision = verification.ObservedRevision
+		op.VerifiedAt = e.clock()
+		if updateErr != nil {
+			// The update reported an error but the intended state is live and
+			// verified. The outcome is applied, and the reported error is kept.
+			e.recordError(op, "update_reported_error_but_verified", updateErr.Error())
+		}
+		if err := e.transition(op, StateApplied, "", "configuration read-back verified"); err != nil {
+			return op, err
+		}
+		return op, nil
+	}
+
+	// Verification failed: determine the actual remote state.
+	if observed == nil {
+		if terr := e.transition(op, StateOutcomeUnknown, CodeVerificationTimeout,
+			"live state could not be established after update"); terr != nil {
+			return op, terr
+		}
+		return e.ReconcileOperation(ctx, op, op.Actor)
+	}
+
+	state := ClassifyRemoteState(before, expectedAfter, observed)
+	op.ObservedRevision = observed.Revision
+	switch state {
+	case RemoteOriginalPresent:
+		// Nothing was changed remotely; there is nothing to restore.
+		if terr := e.transition(op, StateVerificationFailed, CodeNoRemoteChange,
+			"verification failed but live state is unchanged"); terr != nil {
+			return op, terr
+		}
+		if terr := e.transition(op, StateAborted, CodeNoRemoteChange, "no remote change occurred"); terr != nil {
+			return op, terr
+		}
+		return op, snapshotErr(CodeNoRemoteChange, "update did not change the live configuration")
+
+	case RemoteIntendedPresent:
+		// The intended state is live but verification reported a difference.
+		// This must not be reported as applied.
+		if terr := e.transition(op, StateVerificationFailed, CodeVerificationFailed,
+			"intended state present but verification reported differences"); terr != nil {
+			return op, terr
+		}
+		if terr := e.transition(op, StateManualInterventionNeeded, CodeVerificationFailed,
+			fmt.Sprintf("verification failures: %v", verification.Failures)); terr != nil {
+			return op, terr
+		}
+		return op, snapshotErr(CodeVerificationFailed, "verification failed; manual intervention required")
+
+	case RemoteConflicting:
+		if terr := e.transition(op, StateConflictDetected, CodeDriftDetected,
+			"live configuration contains changes this operation does not own"); terr != nil {
+			return op, terr
+		}
+		return op, snapshotErr(CodeDriftDetected,
+			"verification failed and unrelated administrative changes were detected; no automatic restore")
+
+	case RemotePartial:
+		// This operation owns every observed change, so automatic compensation
+		// is safe.
+		if terr := e.transition(op, StateVerificationFailed, CodeVerificationFailed,
+			fmt.Sprintf("partial mutation detected: %v", verification.Failures)); terr != nil {
+			return op, terr
+		}
+		if terr := e.transition(op, StateRollingBack, CodeAutoRollback,
+			"automatic compensation of a partial mutation"); terr != nil {
+			return op, terr
+		}
+		restored, err := e.restoreBefore(ctx, op, before)
+		op.RestoredRevision = restored
+		if err != nil {
+			if terr := e.transition(op, StateRollbackFailed, CodeVerificationFailed, err.Error()); terr != nil {
+				return op, terr
+			}
+			if terr := e.transition(op, StateManualInterventionNeeded, CodeVerificationFailed,
+				"automatic compensation failed; manual reconciliation required"); terr != nil {
+				return op, terr
+			}
+			return op, err
+		}
+		op.RollbackVerifiedAt = e.clock()
+		if terr := e.transition(op, StateRolledBack, CodeAutoRollback, "compensated and verified"); terr != nil {
+			return op, terr
+		}
+		return op, snapshotErr(CodeVerificationFailed,
+			"verification failed; the operation was automatically rolled back and verified")
+
+	default:
+		if terr := e.transition(op, StateOutcomeUnknown, CodeSnapshotUnavailable,
+			"remote state could not be classified"); terr != nil {
+			return op, terr
+		}
+		return e.ReconcileOperation(ctx, op, op.Actor)
+	}
+}
+
+// mutationFor rebuilds the typed mutation of a stored operation.
+func (e *Engine) mutationFor(op storage.Operation) (Mutation, error) {
+	after, err := e.loadExpectedAfter(&op)
+	if err != nil {
+		return Mutation{}, err
+	}
+	plan := Plan{NodeID: op.NodeID, InboundID: op.InboundID, Action: op.Action}
+	switch op.Action {
+	case ActionRotatePort:
+		port, err := toInt(after["port"])
+		if err != nil {
+			return Mutation{}, snapshotErr(CodeInvalidValue, "stored port: %v", err)
+		}
+		plan.After = map[string]any{"port": port}
+	case ActionDisableInbound:
+		plan.After = map[string]any{"enable": after["enable"]}
+	default:
+		return Mutation{}, snapshotErr(CodeUnknownAction, "action %q is not supported", op.Action)
+	}
+	return MutationFromPlan(plan)
+}
