@@ -42,6 +42,7 @@ type Definition struct {
 	EndpointID        string             `json:"endpoint_id"`
 	PolicyVersion     string             `json:"policy_version"`
 	AllowProtocolDiff bool               `json:"allow_protocol_diff,omitempty"`
+	AllowLabEvidence  bool               `json:"allow_lab_evidence,omitempty"`
 	Context           MeasurementContext `json:"context"`
 	Authenticated     bool               `json:"authenticated"`
 	CreatedBy         string             `json:"created_by,omitempty"`
@@ -127,8 +128,28 @@ func CheckPairComparability(def Definition, pair PairedObservation) []string {
 		issues = append(issues, "pair_id_absent")
 	}
 	b, c := pair.Baseline, pair.Candidate
-	if !b.EvidenceSource.IsOperationalEligible() || !c.EvidenceSource.IsOperationalEligible() {
-		issues = append(issues, fmt.Sprintf("non_operational_evidence_source:%s/%s", b.EvidenceSource, c.EvidenceSource))
+	if b.EvidenceSource != c.EvidenceSource {
+		issues = append(issues, fmt.Sprintf("evidence_source_mismatch:%s!=%s", b.EvidenceSource, c.EvidenceSource))
+	}
+	if b.PathClassification != c.PathClassification {
+		issues = append(issues, fmt.Sprintf("path_classification_mismatch:%s!=%s", b.PathClassification, c.PathClassification))
+	}
+	if def.AllowLabEvidence {
+		if b.EvidenceSource != benchmark.SourceLabValidation || c.EvidenceSource != benchmark.SourceLabValidation ||
+			b.PathClassification != benchmark.PathControlledLab || c.PathClassification != benchmark.PathControlledLab {
+			issues = append(issues, "lab_experiment_requires_lab_validation_and_controlled_lab_path")
+		}
+	} else {
+		if !b.EvidenceSource.IsOperationalEligible() || !c.EvidenceSource.IsOperationalEligible() {
+			issues = append(issues, fmt.Sprintf("non_operational_evidence_source:%s/%s", b.EvidenceSource, c.EvidenceSource))
+		}
+		if b.PathClassification == benchmark.PathControlledLab || c.PathClassification == benchmark.PathControlledLab {
+			issues = append(issues, "lab_path_forbidden_in_operational_experiment")
+		}
+		if (b.InboundID > 0 || c.InboundID > 0) &&
+			(!b.PathClassification.EligibleForInboundOperational() || !c.PathClassification.EligibleForInboundOperational()) {
+			issues = append(issues, "path_unverified_for_inbound_experiment")
+		}
 	}
 	if b.ExperimentID != def.ExperimentID || c.ExperimentID != def.ExperimentID {
 		issues = append(issues, "pair_experiment_id_mismatch")
@@ -316,6 +337,17 @@ func Evaluate(
 		summary.ComparabilityIssues = append(summary.ComparabilityIssues, err.Error())
 	} else {
 		summary.Comparable = true
+	}
+
+	if def.AllowLabEvidence {
+		summary.Caveats = append(summary.Caveats, "laboratory_evidence_not_iranian_isp_field_evidence")
+		if baselineAgg.Source != string(benchmark.SourceLabValidation) || candidateAgg.Source != string(benchmark.SourceLabValidation) {
+			summary.Comparable = false
+			summary.ComparabilityIssues = append(summary.ComparabilityIssues, "lab_experiment_aggregate_source_mismatch")
+		}
+	} else if baselineAgg.Source == string(benchmark.SourceLabValidation) || candidateAgg.Source == string(benchmark.SourceLabValidation) {
+		summary.Comparable = false
+		summary.ComparabilityIssues = append(summary.ComparabilityIssues, "lab_aggregate_forbidden_in_operational_experiment")
 	}
 
 	var dlDeltas, ulDeltas, p95Deltas, srDeltas []float64

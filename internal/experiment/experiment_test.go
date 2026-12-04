@@ -129,3 +129,111 @@ func TestControlledExperimentPairedAnalysisAndComparability(t *testing.T) {
 		t.Fatalf("expected synthetic source rejection inside experiment: %+v", synthSum)
 	}
 }
+
+func TestLabVsOperationalExperimentIsolation(t *testing.T) {
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	defLab := Definition{
+		ExperimentID:      "exp-lab-01",
+		Name:              "Lab Loopback Arm Trial",
+		BaselineArm:       "arm_a",
+		CandidateArm:      "arm_b",
+		BaselineRevision:  "prof@r1",
+		CandidateRevision: "prof@r2",
+		WorkloadID:        "lab-wl",
+		WorkloadVersion:   benchmark.DefaultWorkloadVersion,
+		EndpointID:        "ep-lab",
+		PolicyVersion:     optimizer.PolicyVersion,
+		AllowLabEvidence:  true,
+		Authenticated:     true,
+		Context: MeasurementContext{
+			AccessType:     benchmark.AccessDatacenterVPS,
+			CoreVersion:    "xray-25.1",
+			ClientVersion:  "v1.6.0",
+			MaxPairingSkew: 30 * time.Minute,
+		},
+	}
+
+	var labPairs []PairedObservation
+	for i := 0; i < 6; i++ {
+		at := now.Add(-time.Duration(6-i) * 15 * time.Minute)
+		b := makeArmSub("lab-runner", "exp-lab-01", "arm_a", "prof@r1", "lab-wl", benchmark.DefaultWorkloadVersion, "ep-lab", "vless", 40, 20, 90, 0.99, at)
+		c := makeArmSub("lab-runner", "exp-lab-01", "arm_b", "prof@r2", "lab-wl", benchmark.DefaultWorkloadVersion, "ep-lab", "vless", 55, 28, 85, 0.99, at.Add(time.Minute))
+		b.EvidenceSource = benchmark.SourceLabValidation
+		c.EvidenceSource = benchmark.SourceLabValidation
+		b.PathClassification = benchmark.PathControlledLab
+		c.PathClassification = benchmark.PathControlledLab
+		b.ClientVersion = "v1.6.0"
+		c.ClientVersion = "v1.6.0"
+		b.AccessType = benchmark.AccessDatacenterVPS
+		c.AccessType = benchmark.AccessDatacenterVPS
+		labPairs = append(labPairs, PairedObservation{PairID: "lp-" + string(rune('a'+i)), ObservedAt: at, Baseline: b, Candidate: c})
+	}
+	bAgg := makeAggMeas("prof@r1", "lab-wl", 40, 20, 90, 0.99, now.Add(-10*time.Minute))
+	cAgg := makeAggMeas("prof@r2", "lab-wl", 55, 28, 85, 0.99, now.Add(-8*time.Minute))
+	bAgg.Source = string(benchmark.SourceLabValidation)
+	cAgg.Source = string(benchmark.SourceLabValidation)
+
+	labRes := Evaluate(defLab, labPairs, bAgg, cAgg, optimizer.DefaultPolicy(), now)
+	if !labRes.Comparable || labRes.DeploymentApproved {
+		t.Fatalf("expected comparable lab experiment with DeploymentApproved=false, got %+v", labRes)
+	}
+	hasLabCaveat := false
+	for _, cav := range labRes.OptimizerResult.Caveats {
+		if cav == "laboratory_evidence_not_iranian_isp_field_evidence" {
+			hasLabCaveat = true
+		}
+	}
+	if !hasLabCaveat {
+		t.Fatalf("expected explicit lab caveat in optimizer result: %v", labRes.OptimizerResult.Caveats)
+	}
+
+	// Mixing lab arm with operational active_benchmark arm MUST fail closed.
+	mixed := append([]PairedObservation(nil), labPairs...)
+	mixed[0].Candidate.EvidenceSource = benchmark.SourceActiveBenchmark
+	mixed[0].Candidate.PathClassification = benchmark.PathIndependentlyCorroborated
+	mixRes := Evaluate(defLab, mixed, bAgg, cAgg, optimizer.DefaultPolicy(), now)
+	if mixRes.Comparable || mixRes.OptimizerResult.ReviewEligible {
+		t.Fatalf("expected mixed source rejection: %+v", mixRes)
+	}
+
+	// Operational experiment MUST reject lab_validation / controlled_lab_path AND unverified inbound path.
+	defOp := defLab
+	defOp.ExperimentID = "exp-op-01"
+	defOp.AllowLabEvidence = false
+	opRejectLab := Evaluate(defOp, labPairs, bAgg, cAgg, optimizer.DefaultPolicy(), now)
+	if opRejectLab.Comparable || opRejectLab.OptimizerResult.ReviewEligible {
+		t.Fatalf("operational experiment must reject lab evidence: %+v", opRejectLab)
+	}
+
+	// Unverified path on InboundID > 0 must fail closed; corroborated path passes.
+	var opPairs []PairedObservation
+	for i := 0; i < 6; i++ {
+		at := now.Add(-time.Duration(6-i) * 15 * time.Minute)
+		b := makeArmSub("ag-1", "exp-op-01", "arm_a", "prof@r1", "lab-wl", benchmark.DefaultWorkloadVersion, "ep-lab", "vless", 40, 20, 90, 0.99, at)
+		c := makeArmSub("ag-1", "exp-op-01", "arm_b", "prof@r2", "lab-wl", benchmark.DefaultWorkloadVersion, "ep-lab", "vless", 55, 28, 85, 0.99, at.Add(time.Minute))
+		b.InboundID = 7
+		c.InboundID = 7
+		b.AccessType = benchmark.AccessDatacenterVPS
+		c.AccessType = benchmark.AccessDatacenterVPS
+		b.PathClassification = benchmark.PathUnverified
+		c.PathClassification = benchmark.PathUnverified
+		opPairs = append(opPairs, PairedObservation{PairID: "op-" + string(rune('a'+i)), ObservedAt: at, Baseline: b, Candidate: c})
+	}
+	bOpAgg := makeAggMeas("prof@r1", "lab-wl", 40, 20, 90, 0.99, now.Add(-10*time.Minute))
+	cOpAgg := makeAggMeas("prof@r2", "lab-wl", 55, 28, 85, 0.99, now.Add(-8*time.Minute))
+	unvRes := Evaluate(defOp, opPairs, bOpAgg, cOpAgg, optimizer.DefaultPolicy(), now)
+	if unvRes.Comparable || unvRes.OptimizerResult.ReviewEligible {
+		t.Fatalf("inbound operational experiment must reject path_unverified: %+v", unvRes)
+	}
+
+	for i := range opPairs {
+		opPairs[i].Baseline.ClientVersion = "v1.6.0"
+		opPairs[i].Candidate.ClientVersion = "v1.6.0"
+		opPairs[i].Baseline.PathClassification = benchmark.PathIndependentlyCorroborated
+		opPairs[i].Candidate.PathClassification = benchmark.PathIndependentlyCorroborated
+	}
+	okOpRes := Evaluate(defOp, opPairs, bOpAgg, cOpAgg, optimizer.DefaultPolicy(), now)
+	if !okOpRes.Comparable || okOpRes.DeploymentApproved {
+		t.Fatalf("corroborated inbound operational experiment should be comparable, got issues=%v", okOpRes.ComparabilityIssues)
+	}
+}

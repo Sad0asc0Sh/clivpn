@@ -132,6 +132,9 @@ func EvaluateExperiment(contract ExperimentContract, baseline, candidate Measure
 	comp := compareExperimentContexts(contract, baseline, candidate, p)
 	gates := evaluateGatesWithComparability(baseline, candidate, p, now, comp)
 	caveats := append(standingCaveats(p), "controlled experiment comparison permits declared revision delta only; results remain advisory")
+	if baseline.Source == "lab_validation" || candidate.Source == "lab_validation" {
+		caveats = append(caveats, "laboratory_evidence_not_iranian_isp_field_evidence")
+	}
 	res := buildResult(experimentDecisionID(contract, baseline, candidate, p), baseline, candidate, p, now, gates, caveats)
 	res.DeploymentApproved = false
 	return res
