@@ -75,3 +75,23 @@ Unit and race tests; full Go 1.26 build/test; mock panel/MCP contract tests;
 lab failure injection; signed/validated agent results; ISP coverage; shadow-mode
 review; canary test; rollback rehearsal; operator sign-off. Never merge or
 enable automatic mutation solely on the comparator's review eligibility.
+
+
+## Adaptive latency addendum
+No country-wide fixed RTT or universal 100/190 ms threshold. A US, German,
+or any other node has an independent empirical path baseline. Location is
+descriptive metadata only; identity is node, inbound, ASN, province, access
+type, protocol, transport, and configuration/endpoint revision. Missing or
+changed identity starts in learning mode. Use measured P95, not an assumed
+country average. The offline latency helper uses a median of certified healthy
+five-minute windows with a 14-day lookback, at least six distinct windows,
+ten attempts per window and a healthy observation within 24 hours. These are
+initial conservative coverage gates, not statistical proof. Reject duplicate
+windows, future data, unknown or stale evidence. Keep a pinned healthy baseline
+during incidents; never train on suspect or degraded intervals. A/B candidate
+comparisons still require contemporaneous matched measurements. Historical
+baseline is for degradation diagnosis, not a substitute for matched A/B evidence.
+The existing analyzer.HealthScore applies an absolute RTT penalty; replacing that
+production ranking behavior and updating every caller (including dashboards)
+requires integration tests and migration of revision-tagged telemetry. This
+increment does not change the live analyzer, daemon or subscription order.
