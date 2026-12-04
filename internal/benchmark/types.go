@@ -1,0 +1,232 @@
+// Package benchmark provides the Milestone 2 read-only, evidence-driven
+// measurement domain: typed workloads, trustworthy metrics, ISP coverage using
+// internal/geoip, and strict server-side provenance validation.
+//
+// Nothing in this package or its subpackages imports internal/remediate,
+// internal/mcp, internal/xui, internal/subproxy, or internal/tuner. Benchmark
+// code cannot modify production inbounds, credentials, DNS, kernel parameters,
+// or subscriptions.
+package benchmark
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"strings"
+	"time"
+
+	"clivpn/internal/optimizer"
+)
+
+const (
+	// ResultSchemaVersion is the explicit wire and storage schema version for
+	// benchmark result submissions.
+	ResultSchemaVersion = 1
+
+	// DefaultWorkloadVersion identifies the deterministic Milestone 2 workload
+	// protocol.
+	DefaultWorkloadVersion = "bench-workload/v1"
+
+	// JitterDefIPDV documents the mean consecutive absolute delay difference
+	// jitter metric (RFC 3393 IPDV style). P95 - P50 is never reported as jitter.
+	JitterDefIPDV = "ipdv_mean_abs_delta_ms"
+)
+
+// EvidenceSource identifies the provenance class of a measurement.
+type EvidenceSource string
+
+const (
+	SourceActiveBenchmark  EvidenceSource = "active_benchmark"
+	SourcePassiveTelemetry EvidenceSource = "passive_telemetry"
+	SourceSyntheticDemo    EvidenceSource = "synthetic_demo"
+	SourceImportedFixture  EvidenceSource = "imported_test_fixture"
+)
+
+// Valid reports whether s is a recognized evidence source.
+func (s EvidenceSource) Valid() bool {
+	switch s {
+	case SourceActiveBenchmark, SourcePassiveTelemetry, SourceSyntheticDemo, SourceImportedFixture:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsOperationalEligible reports whether this evidence source may enter
+// operational ISP performance aggregates. Synthetic demos, imported fixtures,
+// and passive telemetry must never be promoted into verified active evidence.
+func (s EvidenceSource) IsOperationalEligible() bool {
+	return s == SourceActiveBenchmark
+}
+
+// JobKind is the closed set of permitted benchmark job types. Agents never
+// accept arbitrary commands from the panel.
+type JobKind string
+
+const (
+	JobDownload      JobKind = "download"
+	JobUpload        JobKind = "upload"
+	JobRTT           JobKind = "rtt"
+	JobCombinedSpeed JobKind = "combined_speed"
+	JobGamingQuality JobKind = "gaming_quality"
+)
+
+// Valid reports whether k is one of the predefined benchmark job kinds.
+func (k JobKind) Valid() bool {
+	switch k {
+	case JobDownload, JobUpload, JobRTT, JobCombinedSpeed, JobGamingQuality:
+		return true
+	default:
+		return false
+	}
+}
+
+// AccessType describes the agent's network access medium when explicitly
+// verified. AccessType is never guessed from ISP name alone.
+type AccessType string
+
+const (
+	AccessUnknown        AccessType = "unknown"
+	AccessMobile         AccessType = "mobile"
+	AccessFixedBroadband AccessType = "fixed_broadband"
+	AccessFiber          AccessType = "fiber"
+	AccessDSL            AccessType = "dsl"
+	AccessDatacenterVPS  AccessType = "datacenter_vps"
+)
+
+// GoodputKind explicitly distinguishes measurement layer semantics.
+type GoodputKind string
+
+const (
+	GoodputApplication     GoodputKind = "application_goodput"
+	GoodputTCPEstimate     GoodputKind = "tcp_throughput_estimate"
+	GoodputWireTraffic     GoodputKind = "wire_traffic"
+	GoodputPassiveObserved GoodputKind = "passive_observed_rate"
+)
+
+// CoverageStatus describes ISP-level evidence completeness.
+type CoverageStatus string
+
+const (
+	CoverageInsufficient       CoverageStatus = "INSUFFICIENT_EVIDENCE"
+	CoverageSingleAgentLimited CoverageStatus = "LIMITED_SINGLE_AGENT"
+	CoverageMultiAgentPartial  CoverageStatus = "PARTIAL_COVERAGE"
+	CoverageVerified           CoverageStatus = "VERIFIED_COVERAGE"
+)
+
+// JobParams defines bounded resource parameters for a predefined benchmark job.
+type JobParams struct {
+	DownloadBytes     int64 `json:"download_bytes,omitempty"`
+	UploadBytes       int64 `json:"upload_bytes,omitempty"`
+	WarmupMs          int64 `json:"warmup_ms,omitempty"`
+	MeasureDurationMs int64 `json:"measure_duration_ms,omitempty"`
+	ProbeCount        int   `json:"probe_count,omitempty"`
+	Parallelism       int   `json:"parallelism,omitempty"`
+	MeasureLoadedRTT  bool  `json:"measure_loaded_rtt,omitempty"`
+	TimeoutMs         int64 `json:"timeout_ms,omitempty"`
+}
+
+// AttemptRecord captures one individual probe or transfer attempt inside a job.
+type AttemptRecord struct {
+	AttemptID        string    `json:"attempt_id"`
+	Seq              int       `json:"seq"`
+	Direction        string    `json:"direction"` // download | upload | rtt
+	AttemptedBytes   int64     `json:"attempted_bytes,omitempty"`
+	TransferredBytes int64     `json:"transferred_bytes,omitempty"`
+	WarmupMs         int64     `json:"warmup_ms,omitempty"`
+	DurationMs       int64     `json:"duration_ms,omitempty"`
+	ConnectMs        float64   `json:"connect_ms,omitempty"`
+	RTTMs            float64   `json:"rtt_ms,omitempty"`
+	GoodputMbps      float64   `json:"goodput_mbps,omitempty"`
+	Succeeded        bool      `json:"succeeded"`
+	TimedOut         bool      `json:"timed_out,omitempty"`
+	ConnectFailed    bool      `json:"connect_failed,omitempty"`
+	Interrupted      bool      `json:"interrupted,omitempty"`
+	ErrorCode        string    `json:"error_code,omitempty"`
+	RecordedAt       time.Time `json:"recorded_at"`
+}
+
+// ResultSubmission is the versioned measurement submission sent by an agent.
+// Server-side validation treats client values as untrusted claims to be verified.
+type ResultSubmission struct {
+	SchemaVersion   int            `json:"schema_version"`
+	ResultID        string         `json:"result_id"`
+	JobID           string         `json:"job_id"`
+	AgentID         string         `json:"agent_id"`
+	EndpointID      string         `json:"endpoint_id"`
+	EvidenceSource  EvidenceSource `json:"evidence_source"`
+	GoodputKind     GoodputKind    `json:"goodput_kind"`
+	NodeID          string         `json:"node_id,omitempty"`
+	InboundID       int            `json:"inbound_id,omitempty"`
+	ConfigRevision  string         `json:"config_revision,omitempty"`
+	Protocol        string         `json:"protocol,omitempty"`
+	Transport       string         `json:"transport,omitempty"`
+	Security        string         `json:"security,omitempty"`
+	CoreVersion     string         `json:"core_version,omitempty"`
+	ClientVersion   string         `json:"client_version,omitempty"`
+	WorkloadID      string         `json:"workload_id"`
+	WorkloadVersion string         `json:"workload_version"`
+	Region          string         `json:"region,omitempty"`
+	AccessType      AccessType     `json:"access_type,omitempty"`
+	ExperimentID    string         `json:"experiment_id,omitempty"`
+	ExperimentArm   string         `json:"experiment_arm,omitempty"`
+	PairID          string         `json:"pair_id,omitempty"`
+
+	MeasuredAt   time.Time `json:"measured_at"`
+	WindowStart  time.Time `json:"window_start"`
+	WindowEnd    time.Time `json:"window_end"`
+	WarmupMs     int64     `json:"warmup_ms"`
+	DurationMs   int64     `json:"duration_ms"`
+	Parallelism  int       `json:"parallelism"`
+	CancelReason string    `json:"cancel_reason,omitempty"`
+
+	Attempts        int              `json:"attempts"`
+	Successes       int              `json:"successes"`
+	Failures        int              `json:"failures"`
+	Timeouts        int              `json:"timeouts"`
+	ConnectFailures int              `json:"connect_failures"`
+	Interrupted     int              `json:"interrupted"`
+	Completed       int              `json:"completed"`
+	SuccessRate     optimizer.Metric `json:"success_rate"`
+
+	DLAttemptedBytes   int64            `json:"dl_attempted_bytes"`
+	DLTransferredBytes int64            `json:"dl_transferred_bytes"`
+	DLDurationMs       int64            `json:"dl_duration_ms"`
+	DLGoodputMbps      optimizer.Metric `json:"dl_goodput_mbps"`
+
+	ULAttemptedBytes   int64            `json:"ul_attempted_bytes"`
+	ULTransferredBytes int64            `json:"ul_transferred_bytes"`
+	ULDurationMs       int64            `json:"ul_duration_ms"`
+	ULGoodputMbps      optimizer.Metric `json:"ul_goodput_mbps"`
+
+	ConnectMs          optimizer.Metric `json:"connect_ms"`
+	RTTP50Ms           optimizer.Metric `json:"rtt_p50_ms"`
+	RTTP95Ms           optimizer.Metric `json:"rtt_p95_ms"`
+	RTTP99Ms           optimizer.Metric `json:"rtt_p99_ms"`
+	LoadedRTTMs        optimizer.Metric `json:"loaded_rtt_ms"`
+	JitterMs           optimizer.Metric `json:"jitter_ms"`
+	JitterDefinition   string           `json:"jitter_definition,omitempty"`
+	PacketLossRate     optimizer.Metric `json:"packet_loss_rate"`
+	RetransmissionRate optimizer.Metric `json:"retransmission_rate"`
+
+	AttemptRecords []AttemptRecord `json:"attempt_records,omitempty"`
+	PayloadSHA256  string          `json:"payload_sha256,omitempty"`
+}
+
+// CanonicalPayloadHash computes a deterministic SHA-256 hex digest over the
+// submission contents (excluding PayloadSHA256 itself) for idempotency checks.
+func (s ResultSubmission) CanonicalPayloadHash() string {
+	clone := s
+	clone.PayloadSHA256 = ""
+	raw, err := json.Marshal(clone)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// CleanText trims whitespace from label fields.
+func CleanText(s string) string {
+	return strings.TrimSpace(s)
+}
