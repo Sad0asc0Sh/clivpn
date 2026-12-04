@@ -20,22 +20,24 @@ import (
 
 // ClientConfig configures the panel-facing HTTP/TLS benchmark agent client.
 type ClientConfig struct {
-	PanelURL      string
-	AgentID       string
-	Token         string
-	PinSHA256     string
-	CACertPath    string
-	AgentVersion  string
-	Capabilities  []string
-	AccessType    benchmark.AccessType
-	Region        string
-	Allowlist     *endpoint.Allowlist
-	EndpointToken string
-	PollInterval  time.Duration
-	MaxJobBytes   int64
-	HTTPClient    *http.Client
-	EndpointHTTP  *http.Client
-	Now           func() time.Time
+	PanelURL             string
+	AgentID              string
+	Token                string
+	PinSHA256            string
+	CACertPath           string
+	AgentVersion         string
+	Capabilities         []string
+	AccessType           benchmark.AccessType
+	PathClassification   benchmark.PathClassification
+	AgentNetworkIdentity string
+	Region               string
+	Allowlist            *endpoint.Allowlist
+	EndpointToken        string
+	PollInterval         time.Duration
+	MaxJobBytes          int64
+	HTTPClient           *http.Client
+	EndpointHTTP         *http.Client
+	Now                  func() time.Time
 }
 
 // NewPanelHTTPClient constructs an authenticated HTTPS client verifying TLS
@@ -59,8 +61,12 @@ func NewPanelHTTPClient(pinSHA256, caCertPath string) (*http.Client, error) {
 		tlsCfg.VerifyPeerCertificate = xuisync.PinVerify(pin)
 	}
 	return endpoint.NoRedirectClient(&http.Client{
-		Timeout:   30 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           nil,
+			DialContext:     endpoint.SafeDialContext(true, true),
+			TLSClientConfig: tlsCfg,
+		},
 	}), nil
 }
 
@@ -106,12 +112,14 @@ func NewPanelClient(cfg ClientConfig) (*PanelClient, error) {
 		epHTTP = hc
 	}
 	runner, err := NewRunner(RunnerConfig{
-		Allowlist:     cfg.Allowlist,
-		EndpointToken: cfg.EndpointToken,
-		HTTPClient:    epHTTP,
-		AgentVersion:  cfg.AgentVersion,
-		MaxJobBytes:   cfg.MaxJobBytes,
-		Now:           cfg.Now,
+		Allowlist:            cfg.Allowlist,
+		EndpointToken:        cfg.EndpointToken,
+		HTTPClient:           epHTTP,
+		AgentVersion:         cfg.AgentVersion,
+		MaxJobBytes:          cfg.MaxJobBytes,
+		PathClassification:   cfg.PathClassification,
+		AgentNetworkIdentity: cfg.AgentNetworkIdentity,
+		Now:                  cfg.Now,
 	})
 	if err != nil {
 		return nil, err

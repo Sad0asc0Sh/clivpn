@@ -18,6 +18,7 @@ func makeResultRow(id, agentID, src, isp string, asn uint, rev, ep string, dl, u
 		EndpointID:         ep,
 		SchemaVersion:      benchmark.ResultSchemaVersion,
 		EvidenceSource:     src,
+		PathClassification: string(benchmark.PathOperatorAttested),
 		NodeID:             "node-1",
 		InboundID:          7,
 		ConfigRevision:     rev,

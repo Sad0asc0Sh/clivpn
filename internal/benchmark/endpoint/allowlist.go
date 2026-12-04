@@ -5,12 +5,14 @@
 package endpoint
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // Closed set of supported benchmark endpoint subpaths.
@@ -169,21 +171,112 @@ func (a *Allowlist) Entries() []AllowlistEntry {
 	return out
 }
 
+// ValidateResolvedIP validates a concrete IP address (e.g. after DNS lookup)
+// against SSRF targets: unspecified, link-local, multicast, cloud metadata IPs,
+// and optionally loopback or RFC1918/ULA private networks.
+func ValidateResolvedIP(ip net.IP, allowLoopback, allowPrivate bool) error {
+	if ip == nil {
+		return fmt.Errorf("resolved IP is nil")
+	}
+	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return fmt.Errorf("resolved IP %s is in a forbidden non-routable or link-local range", ip.String())
+	}
+	if ip.Equal(net.ParseIP("169.254.169.254")) || ip.Equal(net.ParseIP("fd00:ec2::254")) {
+		return fmt.Errorf("resolved IP %s targets metadata service", ip.String())
+	}
+	if ip.IsLoopback() && !allowLoopback {
+		return fmt.Errorf("resolved IP %s is loopback and not permitted", ip.String())
+	}
+	if ip.IsPrivate() && !allowPrivate {
+		return fmt.Errorf("resolved IP %s is private/RFC1918 and not permitted", ip.String())
+	}
+	return nil
+}
+
+// SafeDialContext resolves host DNS records, validates every resolved IP
+// before dialing, and connects directly to a verified IP to prevent DNS rebinding.
+func SafeDialContext(allowLoopback, allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
+		}
+		if isForbiddenHost(host) {
+			return nil, fmt.Errorf("destination host %q is forbidden", host)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if err := ValidateResolvedIP(ip, allowLoopback, allowPrivate); err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("dns lookup %q: %w", host, err)
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("dns lookup %q returned no addresses", host)
+		}
+		for _, a := range addrs {
+			if err := ValidateResolvedIP(a.IP, allowLoopback, allowPrivate); err != nil {
+				return nil, fmt.Errorf("host %q resolved to forbidden IP: %w", host, err)
+			}
+		}
+		var lastErr error
+		for _, a := range addrs {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(a.IP.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("failed to dial %q", addr)
+		}
+		return nil, lastErr
+	}
+}
+
 // ErrRedirectForbidden is returned whenever a benchmark HTTP endpoint attempts
 // an HTTP redirect.
 var ErrRedirectForbidden = errors.New("benchmark HTTP redirects are forbidden")
 
 // NoRedirectClient wraps hc (or creates a default client) so redirects always
-// fail closed rather than chasing arbitrary external targets.
+// fail closed and benchmark connections bypass ambient HTTP_PROXY/HTTPS_PROXY
+// environment variables while validating resolved destination IPs at dial time.
 func NoRedirectClient(hc *http.Client) *http.Client {
+	defaultTransport := func() *http.Transport {
+		return &http.Transport{
+			Proxy:                 nil,
+			DialContext:           SafeDialContext(true, true),
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          16,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
 	if hc == nil {
 		return &http.Client{
+			Timeout:   60 * time.Second,
+			Transport: defaultTransport(),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return ErrRedirectForbidden
 			},
 		}
 	}
 	clone := *hc
+	if clone.Transport == nil {
+		clone.Transport = defaultTransport()
+	} else if tr, ok := clone.Transport.(*http.Transport); ok && tr != nil {
+		trClone := tr.Clone()
+		trClone.Proxy = nil
+		if trClone.DialContext == nil {
+			trClone.DialContext = SafeDialContext(true, true)
+		}
+		clone.Transport = trClone
+	}
 	clone.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return ErrRedirectForbidden
 	}

@@ -50,18 +50,19 @@ func NewNodeMeasurementBridge(cfg NodeBridgeConfig) (*PanelClient, error) {
 		return nil, err
 	}
 	return NewPanelClient(ClientConfig{
-		PanelURL:      cfg.PanelURL,
-		AgentID:       cfg.AgentID,
-		Token:         cfg.BenchmarkToken,
-		PinSHA256:     cfg.PanelPinSHA256,
-		CACertPath:    cfg.CACertPath,
-		AgentVersion:  cfg.AgentVersion,
-		Capabilities:  []string{"rtt", "download", "upload", "node_bridge"},
-		AccessType:    benchmark.AccessDatacenterVPS,
-		Region:        cfg.Region,
-		Allowlist:     al,
-		EndpointToken: cfg.EndpointToken,
-		PollInterval:  cfg.PollInterval,
-		HTTPClient:    cfg.HTTPClient,
+		PanelURL:           cfg.PanelURL,
+		AgentID:            cfg.AgentID,
+		Token:              cfg.BenchmarkToken,
+		PinSHA256:          cfg.PanelPinSHA256,
+		CACertPath:         cfg.CACertPath,
+		AgentVersion:       cfg.AgentVersion,
+		Capabilities:       []string{"rtt", "download", "upload", "node_bridge"},
+		AccessType:         benchmark.AccessDatacenterVPS,
+		PathClassification: benchmark.PathDirect,
+		Region:             cfg.Region,
+		Allowlist:          al,
+		EndpointToken:      cfg.EndpointToken,
+		PollInterval:       cfg.PollInterval,
+		HTTPClient:         cfg.HTTPClient,
 	})
 }

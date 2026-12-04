@@ -40,12 +40,13 @@ const (
 	SourcePassiveTelemetry EvidenceSource = "passive_telemetry"
 	SourceSyntheticDemo    EvidenceSource = "synthetic_demo"
 	SourceImportedFixture  EvidenceSource = "imported_test_fixture"
+	SourceLabValidation    EvidenceSource = "lab_validation"
 )
 
 // Valid reports whether s is a recognized evidence source.
 func (s EvidenceSource) Valid() bool {
 	switch s {
-	case SourceActiveBenchmark, SourcePassiveTelemetry, SourceSyntheticDemo, SourceImportedFixture:
+	case SourceActiveBenchmark, SourcePassiveTelemetry, SourceSyntheticDemo, SourceImportedFixture, SourceLabValidation:
 		return true
 	default:
 		return false
@@ -54,9 +55,62 @@ func (s EvidenceSource) Valid() bool {
 
 // IsOperationalEligible reports whether this evidence source may enter
 // operational ISP performance aggregates. Synthetic demos, imported fixtures,
-// and passive telemetry must never be promoted into verified active evidence.
+// passive telemetry, and laboratory validations must never be promoted into verified
+// operational Iranian ISP evidence.
 func (s EvidenceSource) IsOperationalEligible() bool {
 	return s == SourceActiveBenchmark
+}
+
+// IsLab reports whether this evidence source represents an isolated laboratory
+// validation run rather than live operational field traffic.
+func (s EvidenceSource) IsLab() bool {
+	return s == SourceLabValidation
+}
+
+// PathClassification distinguishes how measurement traffic was routed and what
+// trust assumptions apply to attribution. Signed job metadata or operator labels
+// are NOT cryptographic proof of network traversal.
+type PathClassification string
+
+const (
+	PathDirect                    PathClassification = "direct_measurement"
+	PathUnverified                PathClassification = "path_unverified"
+	PathControlledLab             PathClassification = "controlled_lab_path"
+	PathOperatorAttested          PathClassification = "operator_attested_path"
+	PathIndependentlyCorroborated PathClassification = "independently_corroborated_path"
+)
+
+// Valid reports whether p is a recognized measurement path classification.
+func (p PathClassification) Valid() bool {
+	switch p {
+	case PathDirect, PathUnverified, PathControlledLab, PathOperatorAttested, PathIndependentlyCorroborated:
+		return true
+	default:
+		return false
+	}
+}
+
+// TrustAssumption returns an explicit non-overstated statement describing what
+// a path classification guarantees and what it does NOT prove.
+func (p PathClassification) TrustAssumption() string {
+	switch p {
+	case PathDirect:
+		return "direct measurement from agent without VPN inbound traversal; not attributed to any VPN inbound"
+	case PathControlledLab:
+		return "isolated local laboratory test path against controlled lab fixture; never operational ISP field evidence"
+	case PathOperatorAttested:
+		return "operator-attested routing configuration over TLS endpoint; NOT cryptographic proof of intermediate hops"
+	case PathIndependentlyCorroborated:
+		return "operator-attested path corroborated by independent endpoint/fixture instance identity; NOT full cryptographic path proof"
+	default:
+		return "path traversal unverified; legacy or unattributed measurement cannot enter verified inbound evaluation"
+	}
+}
+
+// EligibleForInboundOperational reports whether this path classification can be
+// used for inbound-specific operational ISP evaluation.
+func (p PathClassification) EligibleForInboundOperational() bool {
+	return p == PathOperatorAttested || p == PathIndependentlyCorroborated
 }
 
 // JobKind is the closed set of permitted benchmark job types. Agents never
@@ -152,6 +206,7 @@ type ResultSubmission struct {
 	SchemaVersion   int            `json:"schema_version"`
 	ResultID        string         `json:"result_id"`
 	JobID           string         `json:"job_id"`
+	LeaseToken      string         `json:"lease_token,omitempty"`
 	AgentID         string         `json:"agent_id"`
 	EndpointID      string         `json:"endpoint_id"`
 	EvidenceSource  EvidenceSource `json:"evidence_source"`
@@ -171,6 +226,20 @@ type ResultSubmission struct {
 	ExperimentID    string         `json:"experiment_id,omitempty"`
 	ExperimentArm   string         `json:"experiment_arm,omitempty"`
 	PairID          string         `json:"pair_id,omitempty"`
+
+	PathClassification   PathClassification `json:"path_classification,omitempty"`
+	AgentNetworkIdentity string             `json:"agent_network_identity,omitempty"`
+	DestinationIdentity  string             `json:"destination_identity,omitempty"`
+	EndpointInstanceID   string             `json:"endpoint_instance_id,omitempty"`
+	ConnectionContext    string             `json:"connection_context,omitempty"`
+	CorroborationToken   string             `json:"corroboration_token,omitempty"`
+
+	LabRunID         string   `json:"lab_run_id,omitempty"`
+	ProfileID        string   `json:"profile_id,omitempty"`
+	ProfileRevision  int      `json:"profile_revision,omitempty"`
+	CoreBinarySHA256 string   `json:"core_binary_sha256,omitempty"`
+	RegistryRevision string   `json:"registry_revision,omitempty"`
+	ValidationStages []string `json:"validation_stages,omitempty"`
 
 	MeasuredAt   time.Time `json:"measured_at"`
 	WindowStart  time.Time `json:"window_start"`
@@ -198,6 +267,11 @@ type ResultSubmission struct {
 	ULTransferredBytes int64            `json:"ul_transferred_bytes"`
 	ULDurationMs       int64            `json:"ul_duration_ms"`
 	ULGoodputMbps      optimizer.Metric `json:"ul_goodput_mbps"`
+
+	WarmupBytes        int64 `json:"warmup_bytes,omitempty"`
+	ProbeBytes         int64 `json:"probe_bytes,omitempty"`
+	InterruptedBytes   int64 `json:"interrupted_bytes,omitempty"`
+	EstimatedWireBytes int64 `json:"estimated_wire_bytes,omitempty"`
 
 	ConnectMs          optimizer.Metric `json:"connect_ms"`
 	RTTP50Ms           optimizer.Metric `json:"rtt_p50_ms"`

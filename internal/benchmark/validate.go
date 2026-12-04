@@ -79,10 +79,9 @@ func validFiniteNonNeg(m optimizer.Metric, upper float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && (upper <= 0 || v <= upper)
 }
 
-// ValidateSubmission validates an agent result submission server-side.
-// Authenticated measurements are treated as attributable, not automatically
-// truthful: contradictory math, impossible metrics, clock skew, privacy leaks,
-// source escalation, and ISP/VPS mismatches are detected explicitly.
+// ResultSubmission, agent, job, and options. Authoritative job metadata is
+// bound strictly: agent submissions may never override job identity, revision,
+// protocol, workload, experiment attribution, or lease state.
 func ValidateSubmission(
 	sub ResultSubmission,
 	agent storage.BenchmarkAgent,
@@ -115,7 +114,7 @@ func ValidateSubmission(
 		rep.Flags = append(rep.Flags, reason)
 	}
 
-	// 1. Schema and identity checks.
+	// 1. Schema and authoritative job identity checks.
 	if sub.SchemaVersion != ResultSchemaVersion {
 		reject(fmt.Sprintf("unsupported_schema_version:%d", sub.SchemaVersion))
 	}
@@ -134,14 +133,58 @@ func ValidateSubmission(
 	if agent.EnrollmentStatus != "enrolled" || !agent.RevokedAt.IsZero() {
 		reject("agent_not_enrolled_or_revoked")
 	}
+	if job.State != "" && job.State != "leased" && job.State != "running" {
+		reject("invalid_job_state:" + job.State)
+	}
+	if !job.ExpiresAt.IsZero() && now.After(job.ExpiresAt) {
+		reject("job_lease_expired")
+	}
+	if job.LeaseToken != "" && sub.LeaseToken != job.LeaseToken {
+		reject("lease_token_mismatch")
+	}
 	if strings.TrimSpace(sub.WorkloadID) == "" || (job.WorkloadID != "" && sub.WorkloadID != job.WorkloadID) {
 		reject("workload_id_mismatch")
 	}
 	if strings.TrimSpace(sub.WorkloadVersion) == "" {
 		reject("missing_workload_version")
+	} else if job.WorkloadVersion != "" && sub.WorkloadVersion != job.WorkloadVersion {
+		reject("workload_version_mismatch")
+	}
+	if sub.NodeID != job.NodeID {
+		reject("node_id_mismatch")
+	}
+	if sub.InboundID != job.InboundID {
+		reject("inbound_id_mismatch")
+	}
+	if sub.ConfigRevision != job.ConfigRevision {
+		reject("config_revision_mismatch")
+	}
+	if sub.Protocol != job.Protocol {
+		reject("protocol_mismatch")
+	}
+	if sub.Transport != job.Transport {
+		reject("transport_mismatch")
+	}
+	if sub.Security != job.Security {
+		reject("security_mismatch")
+	}
+	if sub.ExperimentID != job.ExperimentID {
+		reject("experiment_id_mismatch")
+	}
+	if sub.ExperimentArm != job.ExperimentArm {
+		reject("experiment_arm_mismatch")
+	}
+	if sub.PairID != job.PairID {
+		reject("pair_id_mismatch")
+	}
+	if job.CoreVersion != "" && sub.CoreVersion != job.CoreVersion {
+		reject("core_version_mismatch")
+	}
+	if job.ClientVersion != "" && sub.ClientVersion != job.ClientVersion {
+		reject("client_version_mismatch")
 	}
 
-	// 2. Evidence source integrity (never allow synthetic/fixture elevation).
+	// 2. Evidence source & measurement path provenance integrity.
 	if !sub.EvidenceSource.Valid() {
 		reject("invalid_evidence_source")
 	}
@@ -150,6 +193,17 @@ func ValidateSubmission(
 			reject("evidence_source_mismatch")
 		}
 		rep.SanitizedSubmission.EvidenceSource = opts.AuthoritativeSource
+	}
+	if sub.PathClassification == "" {
+		rep.SanitizedSubmission.PathClassification = PathUnverified
+	} else if !sub.PathClassification.Valid() {
+		reject("invalid_path_classification")
+	}
+	if rep.SanitizedSubmission.EvidenceSource == SourceLabValidation && rep.SanitizedSubmission.PathClassification != PathControlledLab {
+		reject("lab_evidence_must_use_controlled_lab_path")
+	}
+	if job.ExpectedPathClass != "" && string(rep.SanitizedSubmission.PathClassification) != job.ExpectedPathClass {
+		reject("path_classification_mismatch")
 	}
 
 	// 3. Clock skew and window ordering.
@@ -180,11 +234,14 @@ func ValidateSubmission(
 
 	// 4. Privacy checks on descriptive metadata fields.
 	for field, val := range map[string]string{
-		"region":         sub.Region,
-		"core_version":   sub.CoreVersion,
-		"client_version": sub.ClientVersion,
-		"workload_id":    sub.WorkloadID,
-		"cancel_reason":  sub.CancelReason,
+		"region":                 sub.Region,
+		"core_version":           sub.CoreVersion,
+		"client_version":         sub.ClientVersion,
+		"workload_id":            sub.WorkloadID,
+		"cancel_reason":          sub.CancelReason,
+		"agent_network_identity": sub.AgentNetworkIdentity,
+		"destination_identity":   sub.DestinationIdentity,
+		"connection_context":     sub.ConnectionContext,
 	} {
 		if hasSensitiveLiteral(val) {
 			flag("sensitive_literal_scrubbed:" + field)
@@ -195,6 +252,10 @@ func ValidateSubmission(
 	rep.SanitizedSubmission.ClientVersion = scrubSensitive(sub.ClientVersion)
 	rep.SanitizedSubmission.WorkloadID = scrubSensitive(sub.WorkloadID)
 	rep.SanitizedSubmission.CancelReason = scrubSensitive(sub.CancelReason)
+	rep.SanitizedSubmission.AgentNetworkIdentity = scrubSensitive(sub.AgentNetworkIdentity)
+	rep.SanitizedSubmission.DestinationIdentity = scrubSensitive(sub.DestinationIdentity)
+	rep.SanitizedSubmission.EndpointInstanceID = scrubSensitive(sub.EndpointInstanceID)
+	rep.SanitizedSubmission.ConnectionContext = scrubSensitive(sub.ConnectionContext)
 
 	// 5. Authoritative reliability accounting.
 	authRel, relErr := ComputeReliability(sub.Attempts, sub.Successes, sub.Failures, sub.Timeouts, sub.ConnectFailures, sub.Interrupted, sub.Completed)
@@ -214,16 +275,26 @@ func ValidateSubmission(
 	}
 	rep.SanitizedSubmission.SuccessRate = authRel
 
-	// 6. Byte accounting and application goodput verification.
-	totalBytes := sub.DLTransferredBytes + sub.ULTransferredBytes
-	if sub.DLAttemptedBytes < 0 || sub.DLTransferredBytes < 0 || sub.ULAttemptedBytes < 0 || sub.ULTransferredBytes < 0 {
+	// 6. Byte accounting (including warmup, probes, interrupted bytes, overflow safety)
+	// and application goodput verification.
+	if sub.DLAttemptedBytes < 0 || sub.DLTransferredBytes < 0 || sub.ULAttemptedBytes < 0 || sub.ULTransferredBytes < 0 ||
+		sub.WarmupBytes < 0 || sub.ProbeBytes < 0 || sub.InterruptedBytes < 0 || sub.EstimatedWireBytes < 0 {
 		reject("negative_transferred_bytes")
 	}
-	if totalBytes > opts.MaxJobBytes {
+	totalBytes, okTotal := TotalAccountedAppBytes(sub)
+	if !okTotal {
+		reject("byte_accounting_overflow")
+	}
+	if okTotal && totalBytes > opts.MaxJobBytes {
 		reject("transferred_bytes_exceed_max_job_bytes")
 	}
-	if job.ByteBudget > 0 && totalBytes > job.ByteBudget {
+	if okTotal && job.ByteBudget > 0 && totalBytes > job.ByteBudget {
 		reject("transferred_bytes_exceed_job_budget")
+	}
+	if rep.SanitizedSubmission.EstimatedWireBytes == 0 && totalBytes > 0 {
+		if wb, ok := EstimateWireBytes(totalBytes, sub.Attempts); ok {
+			rep.SanitizedSubmission.EstimatedWireBytes = wb
+		}
 	}
 	if sub.DLAttemptedBytes > 0 && sub.DLTransferredBytes > sub.DLAttemptedBytes {
 		reject("dl_transferred_exceeds_attempted")
@@ -232,8 +303,8 @@ func ValidateSubmission(
 		reject("ul_transferred_exceeds_attempted")
 	}
 
-	authDL := ComputeGoodputMetric(sub.DLAttemptedBytes, sub.DLTransferredBytes, time.Duration(sub.DLDurationMs)*time.Millisecond, "download_not_measured")
-	authUL := ComputeGoodputMetric(sub.ULAttemptedBytes, sub.ULTransferredBytes, time.Duration(sub.ULDurationMs)*time.Millisecond, "upload_not_measured")
+	authDL := ComputeGoodputMetric(sub.DLAttemptedBytes, sub.DLTransferredBytes, SafeDurationMs(sub.DLDurationMs, 24*time.Hour), "download_not_measured")
+	authUL := ComputeGoodputMetric(sub.ULAttemptedBytes, sub.ULTransferredBytes, SafeDurationMs(sub.ULDurationMs, 24*time.Hour), "upload_not_measured")
 	rep.AuthoritativeDLGoodput = authDL
 	rep.AuthoritativeULGoodput = authUL
 
@@ -313,6 +384,11 @@ func ValidateSubmission(
 	}
 	if idCheck.ForeignVPS {
 		flag("foreign_vps_not_last_mile:" + idCheck.Detail)
+	}
+	if rep.SanitizedSubmission.EvidenceSource == SourceActiveBenchmark &&
+		job.InboundID > 0 &&
+		!rep.SanitizedSubmission.PathClassification.EligibleForInboundOperational() {
+		flag("path_unverified_for_inbound")
 	}
 	if sub.Attempts >= 10 && sub.JitterMs.Usable() && sub.JitterMs.Value == 0 && sub.RTTP95Ms.Usable() && sub.RTTP95Ms.Value > 0 {
 		flag("suspicious_zero_jitter")
