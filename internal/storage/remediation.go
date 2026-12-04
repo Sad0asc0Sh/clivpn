@@ -2,10 +2,15 @@ package storage
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 )
+
+// ErrStateConflict is returned when an atomic CAS transition fails because
+// the stored operation state was modified concurrently.
+var ErrStateConflict = errors.New("operation state changed concurrently")
 
 // Remediation operation lifecycle states.
 //
@@ -309,6 +314,41 @@ func (s *Store) AppendTransition(t Transition) error {
 	_, err := s.db.Exec(`INSERT INTO remediation_transitions (operation_id,from_state,to_state,at,reason,detail)
 		VALUES (?,?,?,?,?,?)`, t.OperationID, t.From, t.To, unixOrZero(t.At), t.Reason, t.Detail)
 	return err
+}
+
+// TransitionOperation atomically updates an operation row only if its persisted
+// status still equals expectedFromState and appends the corresponding transition
+// ledger row in the same SQLite transaction.
+func (s *Store) TransitionOperation(o Operation, expectedFromState string, tr Transition) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE remediation_log SET
+		updated_at=?, status=?, actor=?, before_json=?, after_json=?, before_sha256=?, after_sha256=?,
+		before_revision=?, observed_revision=?, restored_revision=?, snapshot_schema_version=?, snapshot_key_id=?,
+		verified_at=?, rollback_verified_at=?, expires_at=?, error_code=?, error_detail=?, attempt_count=?
+		WHERE operation_id=? AND status=?`,
+		unixOrZero(o.UpdatedAt), o.State, o.Actor, o.BeforeJSON, o.AfterJSON, o.BeforeSHA256, o.AfterSHA256,
+		o.BeforeRevision, o.ObservedRevision, o.RestoredRevision, o.SnapshotSchemaVersion, o.SnapshotKeyID,
+		unixOrZero(o.VerifiedAt), unixOrZero(o.RollbackVerifiedAt), unixOrZero(o.ExpiresAt),
+		o.ErrorCode, o.ErrorDetail, o.AttemptCount, o.OperationID, expectedFromState)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("%w: operation %s is no longer in state %q", ErrStateConflict, o.OperationID, expectedFromState)
+	}
+	if _, err := tx.Exec(`INSERT INTO remediation_transitions (operation_id,from_state,to_state,at,reason,detail)
+		VALUES (?,?,?,?,?,?)`, tr.OperationID, tr.From, tr.To, unixOrZero(tr.At), tr.Reason, tr.Detail); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Transitions returns the ordered transition history of one operation.

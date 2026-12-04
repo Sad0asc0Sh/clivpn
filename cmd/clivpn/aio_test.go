@@ -1,0 +1,160 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"clivpn/internal/config"
+	"clivpn/internal/storage"
+)
+
+func TestAIOEvalDemoJSONContractPreserved(t *testing.T) {
+	var out bytes.Buffer
+	if err := runAIO(&out, []string{"eval-demo", "--json"}); err != nil {
+		t.Fatalf("eval-demo --json: %v", err)
+	}
+	var doc struct {
+		Command   string `json:"command"`
+		Synthetic bool   `json:"synthetic"`
+		ReadOnly  bool   `json:"read_only"`
+		Scenarios []struct {
+			Name   string `json:"name"`
+			Result struct {
+				DeploymentApproved bool `json:"deployment_approved"`
+			} `json:"result"`
+		} `json:"scenarios"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("decode eval-demo json: %v\n%s", err, out.String())
+	}
+	if doc.Command != "clivpn aio eval-demo" || !doc.Synthetic || !doc.ReadOnly || len(doc.Scenarios) == 0 {
+		t.Fatalf("unexpected eval-demo JSON header: %+v", doc)
+	}
+	for _, sc := range doc.Scenarios {
+		if sc.Result.DeploymentApproved {
+			t.Fatalf("eval-demo scenario %s had deployment_approved=true", sc.Name)
+		}
+	}
+}
+
+func TestAIOBenchmarkAgentEndpointAndExperimentCLIWorkflow(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "clivpn-cli-test.db")
+	cfgPath := filepath.Join(tmp, "config.yaml")
+
+	cfg := config.Default()
+	cfg.Storage.DBPath = dbPath
+	cfg.Benchmark.Enabled = true
+	cfg.Benchmark.Scheduler.Enabled = true
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	// 1. Status & empty 4-ISP coverage.
+	var out bytes.Buffer
+	if err := runAIO(&out, []string{"status", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("aio status: %v", err)
+	}
+	if !strings.Contains(out.String(), `"auto_apply": false`) || !strings.Contains(out.String(), `"deployment_authorized": false`) {
+		t.Fatalf("unexpected status JSON: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{"coverage", "--config", cfgPath}); err != nil {
+		t.Fatalf("aio coverage: %v", err)
+	}
+	if strings.Count(out.String(), "INSUFFICIENT_EVIDENCE") < 4 {
+		t.Fatalf("expected INSUFFICIENT_EVIDENCE for missing ISPs:\n%s", out.String())
+	}
+
+	// 2. Register agent and verify raw token does not appear in SQLite DB.
+	out.Reset()
+	if err := runAIO(&out, []string{
+		"agent", "register", "--config", cfgPath,
+		"--name", "tehran-irancell-1", "--expected-isp", "IR", "--expected-asn", "44244",
+		"--region", "Tehran", "--access-type", "mobile", "--json",
+	}); err != nil {
+		t.Fatalf("agent register: %v", err)
+	}
+	var regResp struct {
+		Agent struct {
+			AgentID string `json:"agent_id"`
+		} `json:"agent"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &regResp); err != nil || regResp.Agent.AgentID == "" || regResp.Token == "" {
+		t.Fatalf("unexpected agent register output: %v\n%s", err, out.String())
+	}
+	st, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	agStored, err := st.BenchmarkAgentByID(regResp.Agent.AgentID)
+	_ = st.Close()
+	if err != nil || agStored.TokenHash == regResp.Token || len(agStored.TokenHash) != 64 {
+		t.Fatalf("agent token must be stored hashed in SQLite, got %+v err=%v", agStored, err)
+	}
+
+	// 3. Add endpoint, enqueue bounded benchmark job, inspect history, pause & stop-active.
+	out.Reset()
+	if err := runAIO(&out, []string{
+		"endpoint", "add", "--config", cfgPath,
+		"--id", "ep-de-1", "--url", "https://bench.example.com:9443", "--purpose", "both", "--region", "DE",
+	}); err != nil {
+		t.Fatalf("endpoint add: %v", err)
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{
+		"benchmark", "run", "--config", cfgPath,
+		"--agent", regResp.Agent.AgentID, "--endpoint", "ep-de-1",
+		"--kind", "combined_speed", "--download-mb", "4", "--upload-mb", "2", "--probes", "10", "--json",
+	}); err != nil {
+		t.Fatalf("benchmark run: %v", err)
+	}
+	var job storage.BenchmarkJob
+	if err := json.Unmarshal(out.Bytes(), &job); err != nil || job.JobID == "" {
+		t.Fatalf("decode benchmark run output: %v\n%s", err, out.String())
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{"benchmark", "inspect", job.JobID, "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("benchmark inspect: %v", err)
+	}
+	if !strings.Contains(out.String(), job.JobID) {
+		t.Fatalf("inspect missing job ID: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{"benchmark", "stop-active", "--config", cfgPath, "--reason", "cli test stop"}); err != nil {
+		t.Fatalf("benchmark stop-active: %v", err)
+	}
+
+	// 4. Create and evaluate experiment, rotate & revoke agent.
+	out.Reset()
+	if err := runAIO(&out, []string{
+		"experiment", "create", "--config", cfgPath,
+		"--id", "exp-cli-1", "--name", "shadow check",
+		"--baseline-rev", "rev-1", "--candidate-rev", "rev-2", "--endpoint", "ep-de-1",
+	}); err != nil {
+		t.Fatalf("experiment create: %v", err)
+	}
+	out.Reset()
+	if err := runAIO(&out, []string{"experiment", "evaluate", "exp-cli-1", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("experiment evaluate: %v", err)
+	}
+	if !strings.Contains(out.String(), `"deployment_approved": false`) {
+		t.Fatalf("expected deployment_approved: false in experiment evaluate output: %s", out.String())
+	}
+	out.Reset()
+	if err := runAIO(&out, []string{"agent", "rotate", regResp.Agent.AgentID, "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("agent rotate: %v", err)
+	}
+	out.Reset()
+	if err := runAIO(&out, []string{"agent", "revoke", regResp.Agent.AgentID, "--config", cfgPath, "--reason", "done"}); err != nil {
+		t.Fatalf("agent revoke: %v", err)
+	}
+}

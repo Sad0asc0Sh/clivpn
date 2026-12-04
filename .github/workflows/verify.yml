@@ -32,12 +32,12 @@ jobs:
           go mod tidy
           git diff --exit-code -- go.mod go.sum
 
-      # The Milestone 1 packages are gofmt-clean and stay that way. The rest of
-      # the repository predates this gate and is intentionally not reformatted
-      # here, so this check is scoped to the packages this milestone owns.
-      - name: Formatting (Milestone 1 packages)
+      # The Milestone 1 & 2 packages are gofmt-clean and stay that way. The rest
+      # of the repository predates this gate and is intentionally not reformatted
+      # here, so this check is scoped to the files these milestones own.
+      - name: Formatting (Milestone 1 & 2 packages)
         run: |
-          unformatted=$(gofmt -l internal/optimizer internal/remediate internal/storage cmd/clivpn/aio.go)
+          unformatted=$(gofmt -l internal/optimizer internal/remediate internal/storage/benchmark.go internal/storage/benchmark_test.go internal/storage/migration_test.go internal/storage/remediation.go internal/benchmark internal/experiment cmd/clivpn/aio.go cmd/clivpn/benchmark.go cmd/clivpn/aio_test.go cmd/clivpn-bench-agent internal/tgbot/benchmark_views.go internal/tgbot/benchmark_test.go)
           if [ -n "$unformatted" ]; then
             echo "gofmt reported unformatted files:"
             echo "$unformatted"
@@ -70,6 +70,14 @@ jobs:
           CGO_ENABLED: '0'
         run: go build ./...
 
+      - name: Benchmark agent cross-platform build
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          GOOS=linux GOARCH=amd64 go build -o /tmp/clivpn-bench-agent-linux-amd64 ./cmd/clivpn-bench-agent
+          GOOS=linux GOARCH=arm64 go build -o /tmp/clivpn-bench-agent-linux-arm64 ./cmd/clivpn-bench-agent
+          GOOS=windows GOARCH=amd64 go build -o /tmp/clivpn-bench-agent-windows-amd64.exe ./cmd/clivpn-bench-agent
+
       - name: Coverage
         run: |
           go test -coverprofile=coverage.out ./...
@@ -83,10 +91,15 @@ jobs:
       - name: Autonomous mutation stays disabled
         run: |
           # A configuration file must never be able to authorize autonomous
-          # inbound optimization in v1.4.0.
+          # inbound optimization in v1.5.0.
           if grep -rn 'cfg.Optimizer.AutoApply = false' internal/config/config.go >/dev/null; then
             echo "optimizer auto_apply is forced off at load time"
           else
             echo "internal/config/config.go no longer forces optimizer.auto_apply off" >&2
             exit 1
           fi
+          if go list -f '{{.ImportPath}} {{join .Imports " "}} {{join .TestImports " "}}' ./internal/benchmark/... ./internal/experiment/... ./cmd/clivpn-bench-agent | grep -E 'clivpn/internal/(remediate|mcp|xui|subproxy|tuner)'; then
+            echo "benchmark/experiment packages must not import mutation packages" >&2
+            exit 1
+          fi
+          echo "benchmark isolation verified"

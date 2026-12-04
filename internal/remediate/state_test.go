@@ -38,6 +38,7 @@ func TestStateMachineTransitionsAreValidated(t *testing.T) {
 		{StateRollingBack, StateManualInterventionNeeded},
 		{StateApplied, StateRollingBack},
 		{StateApplied, StateConflictDetected},
+		{StateApplied, StateManualInterventionNeeded},
 		{StateRollbackFailed, StateManualInterventionNeeded},
 		// Operator-only block clearing.
 		{StateConflictDetected, StateAborted},

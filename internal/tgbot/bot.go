@@ -31,7 +31,7 @@ const (
 	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
 	MaxMessageBytes   = 4096
 	defaultAPIBase    = "https://api.telegram.org"
-	defaultVersion    = "v1.4.0"
+	defaultVersion    = "v1.5.0"
 	planTTL           = 15 * time.Minute
 	defaultPollSecond = 25
 )
@@ -119,14 +119,16 @@ type Remediator interface {
 
 // Dependencies connects the router to live panel services.
 type Dependencies struct {
-	Store       *storage.Store
-	Remediation Remediator
-	Advisor     Advisor
-	AIInput     func() (ai.Input, error)
-	Doctor      func(ctx context.Context) []doctor.Check
-	KernelCheck func() tuner.Report
-	Sync        func(ctx context.Context) (string, error)
-	MCPStatus   func(ctx context.Context) string
+	Store           *storage.Store
+	Remediation     Remediator
+	Advisor         Advisor
+	AIInput         func() (ai.Input, error)
+	Doctor          func(ctx context.Context) []doctor.Check
+	KernelCheck     func() tuner.Report
+	Sync            func(ctx context.Context) (string, error)
+	MCPStatus       func(ctx context.Context) string
+	BenchmarkConfig config.BenchmarkConfig
+	BenchmarkStop   func(operator, reason string) (int, error)
 }
 
 // Client is a minimal standard-library Telegram Bot API client.
@@ -461,6 +463,9 @@ func (b *Bot) handleMessage(ctx context.Context, msg *Message) error {
 		return b.safetyStatus(ctx, chatID, 0)
 	case "/reconcile":
 		return b.reconcileOperations(ctx, chatID, 0)
+	case "/aio", "/benchmark":
+		text, keyboard, err := b.benchMenuView(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
 	case "/doctor":
 		text, keyboard, err := b.doctorView(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
@@ -548,6 +553,9 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
 			return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("invalid rollback ID"))
 		}
 		return b.rollback(ctx, chatID, messageID, id)
+	}
+	if strings.HasPrefix(cb.Data, "bench:") {
+		return b.handleBenchmarkCallback(ctx, chatID, messageID, cb.Data)
 	}
 	return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("unknown callback"))
 }

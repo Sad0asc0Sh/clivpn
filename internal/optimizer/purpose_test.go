@@ -70,3 +70,60 @@ func TestAllGamingCodesAndUnknownEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewPurposeEvidenceSeparationAndSafety(t *testing.T) {
+	items := []PurposeEvidence{
+		{
+			ID: "s-us-high", Title: "US-Direct", ISPCode: "IR", EndpointID: "ep-us",
+			EvidenceSource: "active_benchmark", Verified: true, Fresh: true, Attempts: 40,
+			SuccessRate: Measured(0.99), DownloadMbps: Measured(120), UploadMbps: Measured(60),
+			P50RTT: Measured(210), P95RTT: Measured(240), JitterMillis: Measured(8),
+			LossRate: Unsupported("http_probe"),
+		},
+		{
+			ID: "s-de-low", Title: "DE-Direct", ISPCode: "IR", EndpointID: "ep-eu",
+			EvidenceSource: "active_benchmark", Verified: true, Fresh: true, Attempts: 40,
+			SuccessRate: Measured(0.99), DownloadMbps: Measured(40), UploadMbps: Measured(20),
+			P50RTT: Measured(65), P95RTT: Measured(80), JitterMillis: Measured(4),
+			LossRate: Unsupported("http_probe"),
+		},
+		{
+			ID: "s-synth", Title: "NL-Demo", ISPCode: "IR", EndpointID: "ep-eu",
+			EvidenceSource: "synthetic_demo", Verified: true, Fresh: true, Attempts: 100,
+			SuccessRate: Measured(1.0), DownloadMbps: Measured(500), UploadMbps: Measured(500),
+		},
+		{
+			ID: "g-de", Title: "DE-G", ISPCode: "IR", EndpointID: "ep-game-eu",
+			EvidenceSource: "active_benchmark", Verified: true, Fresh: true, Attempts: 40,
+			SuccessRate: Measured(0.99), P50RTT: Measured(75), P95RTT: Measured(90), JitterMillis: Measured(3),
+			LossRate: Unsupported("http_probe"),
+		},
+		{
+			ID: "g-tr", Title: "TR-G1", ISPCode: "IR", EndpointID: "ep-game-tr",
+			EvidenceSource: "active_benchmark", Verified: true, Fresh: true, Attempts: 40,
+			SuccessRate: Measured(0.99), P50RTT: Measured(45), P95RTT: Measured(55), JitterMillis: Measured(2),
+			LossRate: Unsupported("http_probe"),
+		},
+	}
+
+	// Mixing two unrelated gaming endpoints without TargetEndpointID must refuse comparing them.
+	mixed := PreviewPurposeEvidence("IR", items, DefaultPurposeEvidencePolicy())
+	if len(mixed.Speed) != 3 || mixed.Speed[0].ID != "s-us-high" || mixed.Speed[2].Eligible {
+		t.Fatalf("speed must prefer US distant goodput without RTT penalty and reject synthetic: %+v", mixed.Speed)
+	}
+	for _, ge := range mixed.Gaming {
+		if ge.Eligible || ge.Reason != "incomparable_endpoint" {
+			t.Fatalf("mixed gaming endpoints must not be compared as equivalent: %+v", ge)
+		}
+	}
+
+	// Selecting TargetEndpointID evaluates only that comparable destination with honest unsupported loss note.
+	pol := DefaultPurposeEvidencePolicy()
+	pol.TargetEndpointID = "ep-game-eu"
+	targeted := PreviewPurposeEvidence("IR", items, pol)
+	if !targeted.Gaming[0].Eligible || targeted.Gaming[0].ID != "g-de" ||
+		targeted.Gaming[0].DisplayTitle != "G-IR | DE-G" ||
+		targeted.Gaming[0].Reason != "measured_gaming_quality_loss_unsupported" {
+		t.Fatalf("unexpected targeted gaming preview: %+v", targeted.Gaming)
+	}
+}

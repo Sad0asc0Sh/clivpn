@@ -290,6 +290,24 @@ func (m *lockManager) Release(l *lease) error {
 	return err
 }
 
+// verifyLease confirms both durable database lease ownership and that the
+// in-process heartbeat has not marked the lease as lost. It must be called
+// immediately before every external write, including compensation and rollback.
+func (e *Engine) verifyLease(l *lease) error {
+	if l == nil {
+		return snapshotErr(CodeLockNotHeld, "no inbound lease held")
+	}
+	if err := e.locks.Verify(l); err != nil {
+		return snapshotErr(CodeLockNotHeld, "%v", err)
+	}
+	select {
+	case <-l.Lost():
+		return snapshotErr(CodeLockNotHeld, "lease for %s/%d was lost", l.nodeID, l.inboundID)
+	default:
+	}
+	return nil
+}
+
 func newLeaseToken() (string, error) {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {

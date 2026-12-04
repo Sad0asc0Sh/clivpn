@@ -57,8 +57,9 @@ var validTransitions = map[State][]State{
 		StateManualInterventionNeeded, StateReconciling},
 
 	// An operator may roll back a successfully applied operation. A rollback
-	// that discovers unrelated administrative changes records a conflict.
-	StateApplied: {StateRollingBack, StateConflictDetected},
+	// that discovers unrelated administrative changes records a conflict, and an
+	// ambiguous state quarantines for manual intervention.
+	StateApplied: {StateRollingBack, StateConflictDetected, StateManualInterventionNeeded},
 
 	StateRollbackFailed: {StateManualInterventionNeeded},
 
@@ -135,38 +136,38 @@ func (e *ErrInvalidTransition) Error() string {
 	return fmt.Sprintf("invalid remediation state transition %q -> %q (allowed: %v)", e.From, e.To, AllowedTransitions(e.From))
 }
 
-// transition persists a validated state change.
+// transition persists a validated state change atomically via CAS.
 //
-// The transition is written to the append-only ledger and the operation row is
-// updated in the same call, so a state is durable before any external side
-// effect that depends on it.
+// Both the transition ledger insert and the conditional operation update
+// (requiring persisted status == op.State) execute in one SQLite transaction,
+// so stale operation objects or concurrent transitions cannot corrupt state.
 func (e *Engine) transition(op *storage.Operation, to State, reason, detail string) error {
 	if !CanTransition(op.State, to) {
 		return &ErrInvalidTransition{From: op.State, To: to}
 	}
 	now := e.clock()
 	from := op.State
-	if err := e.store.AppendTransition(storage.Transition{
+	next := *op
+	next.State = to
+	next.UpdatedAt = now
+	if reason != "" {
+		next.ErrorCode = reason
+	}
+	if detail != "" {
+		next.ErrorDetail = detail
+	}
+	tr := storage.Transition{
 		OperationID: op.OperationID,
 		From:        from,
 		To:          to,
 		At:          now,
 		Reason:      reason,
 		Detail:      detail,
-	}); err != nil {
+	}
+	if err := e.store.TransitionOperation(next, from, tr); err != nil {
 		return fmt.Errorf("persist transition: %w", err)
 	}
-	op.State = to
-	op.UpdatedAt = now
-	if reason != "" {
-		op.ErrorCode = reason
-	}
-	if detail != "" {
-		op.ErrorDetail = detail
-	}
-	if err := e.store.UpdateOperation(*op); err != nil {
-		return fmt.Errorf("persist operation state: %w", err)
-	}
+	*op = next
 	return nil
 }
 

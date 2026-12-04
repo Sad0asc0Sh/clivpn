@@ -13,36 +13,45 @@ import (
 
 // runAIO implements `clivpn aio <sub> [flags]`.
 //
-// Milestone 1 exposes exactly one read-only command. It loads no configuration,
-// opens no database, contacts no 3x-ui instance and never mutates DNS, inbounds,
-// subscriptions or kernel settings. It works without production credentials.
+// `eval-demo` preserves the exact Milestone 1 contract: zero config/DB/network
+// requirements, read-only, synthetic only.
 func runAIO(out io.Writer, rawArgs []string) error {
-	var positional []string
-	asJSON := false
-	for _, a := range rawArgs {
-		switch a {
-		case "--json":
-			asJSON = true
-		case "--demo":
-			// Accepted for symmetry with other commands; eval-demo is always
-			// synthetic and read-only.
-		default:
-			if strings.HasPrefix(a, "-") {
-				// Ignore unknown flags rather than failing a read-only command.
-				continue
-			}
-			positional = append(positional, a)
+	var topFlags []string
+	subIdx := -1
+	for i := 0; i < len(rawArgs); i++ {
+		a := rawArgs[i]
+		if a == "--config" && i+1 < len(rawArgs) {
+			topFlags = append(topFlags, a, rawArgs[i+1])
+			i++
+			continue
 		}
+		if strings.HasPrefix(a, "--config=") {
+			topFlags = append(topFlags, a)
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			topFlags = append(topFlags, a)
+			continue
+		}
+		subIdx = i
+		break
 	}
-	if len(positional) == 0 {
-		return fmt.Errorf("usage: aio eval-demo [--json]")
+	if subIdx < 0 {
+		return fmt.Errorf("usage: aio <eval-demo|status|evidence|coverage|purpose-preview|benchmark|agent|endpoint|experiment> [flags]")
 	}
-	switch positional[0] {
-	case "eval-demo":
+	sub := rawArgs[subIdx]
+	rest := append(topFlags, rawArgs[subIdx+1:]...)
+
+	if sub == "eval-demo" {
+		asJSON := false
+		for _, a := range rest {
+			if a == "--json" {
+				asJSON = true
+			}
+		}
 		return aioEvalDemo(out, asJSON)
-	default:
-		return fmt.Errorf("unknown aio subcommand %q (supported: eval-demo)", positional[0])
 	}
+	return dispatchAIOCommand(out, sub, rest)
 }
 
 // aioEvalDemo renders the offline evaluation demo.

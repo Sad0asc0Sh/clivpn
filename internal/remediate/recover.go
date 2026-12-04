@@ -80,12 +80,54 @@ func (e *Engine) releaseStaleLocks() {
 
 // ReconcileOperation resolves one ambiguous or interrupted operation.
 //
-// It is used both by startup reconciliation and by Execute when a repeated
-// operation ID refers to an unresolved outcome.
+// It acquires the reconciliation lease BEFORE mutating the operation's state
+// so a concurrent active writer on the same inbound is never clobbered. When
+// the caller already owns the inbound lease, call reconcileWithLease directly.
 func (e *Engine) ReconcileOperation(ctx context.Context, op *storage.Operation, actor string) (*storage.Operation, error) {
+	if op == nil {
+		return nil, snapshotErr(CodeNotPrepared, "nil operation")
+	}
 	if e.mcp == nil {
 		return op, snapshotErr(CodeMCPUnavailable, "MCP client unavailable; cannot reconcile")
 	}
+	lease, err := e.locks.AcquireForReconcile(ctx, op.NodeID, op.InboundID, op.OperationID)
+	if err != nil {
+		// Another writer holds the inbound lease. Do NOT modify operation state
+		// in storage without holding the lease.
+		return op, err
+	}
+	defer func() { _ = e.locks.Release(lease) }()
+
+	return e.reconcileWithLease(ctx, lease, op.OperationID, actor)
+}
+
+// reconcileWithLease executes reconciliation while holding an already-verified
+// inbound lease, avoiding non-reentrant lock deadlock and ensuring the
+// authoritative operation state is re-read under the lock.
+func (e *Engine) reconcileWithLease(ctx context.Context, lease *lease, operationID, actor string) (*storage.Operation, error) {
+	if err := e.verifyLease(lease); err != nil {
+		return nil, err
+	}
+
+	fresh, err := e.store.OperationByID(operationID)
+	if err != nil {
+		return nil, err
+	}
+	op := &fresh
+
+	if op.State == StateApplied || IsTerminal(op.State) {
+		return op, nil
+	}
+	if op.State == StatePrepared {
+		if !op.ExpiresAt.IsZero() && e.clock().After(op.ExpiresAt) {
+			if err := e.transition(op, StateAborted, CodeNeverExecuted,
+				"preparation expired without execution"); err != nil {
+				return op, err
+			}
+		}
+		return op, nil
+	}
+
 	if op.State != StateReconciling {
 		if err := e.transition(op, StateReconciling, CodeReconciled, "reconciliation started"); err != nil {
 			return op, err
@@ -104,15 +146,6 @@ func (e *Engine) ReconcileOperation(ctx context.Context, op *storage.Operation, 
 	if err != nil {
 		return e.quarantine(op, CodeUnknownAction, err.Error())
 	}
-
-	lease, err := e.locks.AcquireForReconcile(ctx, op.NodeID, op.InboundID, op.OperationID)
-	if err != nil {
-		// Another writer holds the inbound; leave the operation reconciling so
-		// a later attempt can resolve it.
-		e.recordError(op, CodeInboundLocked, err.Error())
-		return op, err
-	}
-	defer func() { _ = e.locks.Release(lease) }()
 
 	observed, err := FetchSnapshot(ctx, e.mcp, e.snapshotConfig(op.NodeID, op.InboundID))
 	if err != nil {
@@ -144,11 +177,14 @@ func (e *Engine) ReconcileOperation(ctx context.Context, op *storage.Operation, 
 		return op, nil
 
 	case RemotePartial:
+		if err := e.verifyLease(lease); err != nil {
+			return e.quarantine(op, CodeLockNotHeld, err.Error())
+		}
 		if err := e.transition(op, StateRollingBack, CodeAutoRollback,
 			"reconciled: partial mutation owned by this operation"); err != nil {
 			return op, err
 		}
-		restored, err := e.restoreBefore(ctx, op, before)
+		restored, err := e.restoreBefore(ctx, lease, op, before)
 		op.RestoredRevision = restored
 		if err != nil {
 			if terr := e.transition(op, StateRollbackFailed, CodeVerificationFailed, err.Error()); terr != nil {
@@ -169,6 +205,10 @@ func (e *Engine) ReconcileOperation(ctx context.Context, op *storage.Operation, 
 			return op, err
 		}
 		return op, snapshotErr(CodeDriftDetected, "reconciled: conflicting external change detected")
+
+	case RemoteAmbiguous:
+		return e.quarantine(op, CodeAmbiguousOwnership,
+			"reconciled: live configuration contains an unexpected value whose ownership cannot be established")
 
 	default:
 		return e.quarantine(op, CodeSnapshotUnavailable, "reconciled: remote state could not be classified")

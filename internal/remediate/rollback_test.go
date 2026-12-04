@@ -2,35 +2,87 @@ package remediate
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"clivpn/internal/storage"
 )
 
-func TestAutomaticCompensationOfPartialMutation(t *testing.T) {
+func TestUnexpectedThirdValueQuarantinesInsteadOfAutoCompensation(t *testing.T) {
 	env := newTestEnv(t)
 	env.seedProbedInbound(1, 443)
 	op, err := env.engine.Prepare(context.Background(), env.rotatePortPlan(1, 2087), "op")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The server applies only part of the intended change on the first request:
-	// it writes a different port than intended, which is a partial mutation.
-	// Later requests (the automatic compensation) must be applied faithfully.
-	firstCall := true
+	// The server stores a third port (9999) that equals neither before (443)
+	// nor intended (2087). Ownership cannot be established safely, so the
+	// operation must be quarantined without overwriting port 9999.
 	env.mcp.updateHook = func(args map[string]any) (map[string]any, error) {
-		if firstCall {
-			firstCall = false
-			partial := deepCopyMap(args)
-			partial["port"] = 9999
-			return partial, nil
-		}
-		return deepCopyMap(args), nil
+		other := deepCopyMap(args)
+		other["port"] = 9999
+		return other, nil
 	}
 	result, execErr := env.engine.Execute(context.Background(), op.OperationID, "op")
 	if execErr == nil {
-		t.Fatal("a partial mutation must not be reported as applied")
+		t.Fatal("an unexpected third-value mutation must not be reported as applied")
+	}
+	if result.State != StateManualInterventionNeeded {
+		t.Fatalf("state = %q, want manual_intervention_required", result.State)
+	}
+	if result.ErrorCode != CodeAmbiguousOwnership {
+		t.Fatalf("error code = %q, want %q", result.ErrorCode, CodeAmbiguousOwnership)
+	}
+	if env.mcp.updateCount() != 1 {
+		t.Fatalf("no automatic compensation may overwrite ambiguous ownership: updates=%d", env.mcp.updateCount())
+	}
+	if got := env.mcp.state()["port"]; toIntMust(t, got) != 9999 {
+		t.Fatalf("port = %v, want preserved 9999", got)
+	}
+}
+
+func TestAutomaticCompensationOfGenuineMultiFieldPartialMutation(t *testing.T) {
+	env := newTestEnv(t)
+	env.seedProbedInbound(1, 443)
+
+	before := mustSnapshot(t, validInbound(1, 443, true))
+	expectedAfter := deepCopyMap(before.Raw)
+	expectedAfter["port"] = 2087
+	expectedAfter["enable"] = false
+	ring, err := env.engine.keyRing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeRaw, _ := json.Marshal(before.Raw)
+	afterRaw, _ := json.Marshal(expectedAfter)
+	beforeEnv, err := ring.Protect(beforeRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterEnv, err := ring.Protect(afterRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := env.clock.Now()
+	op := storage.Operation{
+		OperationID: "op-genuine-partial", CreatedAt: now, UpdatedAt: now,
+		NodeID: "master", InboundID: 1, Action: ActionRotatePort, Actor: "op",
+		State: StateOutcomeUnknown, BeforeJSON: beforeEnv, AfterJSON: afterEnv,
+		BeforeSHA256: before.Hash, AfterSHA256: SHA256Hex(mustCanonical(afterRaw)),
+		BeforeRevision: before.Revision, SnapshotSchemaVersion: storage.SnapshotSchemaVersion,
+		SnapshotKeyID: ring.KeyID(), AttemptCount: 1,
+	}
+	if _, err := env.store.InsertOperation(op); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only port=2087 landed (exact intended value) while enable stayed true (before).
+	env.mcp.setCurrent(validInbound(1, 2087, true))
+
+	result, recErr := env.engine.ReconcileOperation(context.Background(), &op, "reconcile")
+	if recErr != nil {
+		t.Fatalf("genuine multi-field partial mutation must compensate cleanly: %v", recErr)
 	}
 	if result.State != StateRolledBack {
 		t.Fatalf("state = %q, want rolled_back after automatic compensation", result.State)
@@ -190,10 +242,22 @@ func TestClassifyRemoteState(t *testing.T) {
 	if got := ClassifyRemoteState(before, expected, mustSnapshot(t, expected)); got != RemoteIntendedPresent {
 		t.Fatalf("intended state = %q", got)
 	}
-	partial := deepCopyMap(expected)
-	partial["port"] = 9999
-	if got := ClassifyRemoteState(before, expected, mustSnapshot(t, partial)); got != RemotePartial {
-		t.Fatalf("partial state = %q", got)
+	third := deepCopyMap(expected)
+	third["port"] = 9999
+	if got := ClassifyRemoteState(before, expected, mustSnapshot(t, third)); got != RemoteAmbiguous {
+		t.Fatalf("third-value state = %q, want %q", got, RemoteAmbiguous)
+	}
+	multiExpected := deepCopyMap(expected)
+	multiExpected["enable"] = false
+	partial := deepCopyMap(before.Raw)
+	partial["port"] = 2087
+	if got := ClassifyRemoteState(before, multiExpected, mustSnapshot(t, partial)); got != RemotePartial {
+		t.Fatalf("multi-field partial state = %q, want %q", got, RemotePartial)
+	}
+	otherMutable := deepCopyMap(expected)
+	otherMutable["enable"] = false
+	if got := ClassifyRemoteState(before, expected, mustSnapshot(t, otherMutable)); got != RemoteConflicting {
+		t.Fatalf("unrelated mutable field state = %q, want %q", got, RemoteConflicting)
 	}
 	conflicting := deepCopyMap(expected)
 	conflicting["remark"] = "someone else"

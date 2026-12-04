@@ -30,10 +30,10 @@ type Assignment struct {
 
 // ConfigResp is returned by GET /api/v1/nodes/config.
 type ConfigResp struct {
-	NodeID         string       `json:"node_id"`
-	Inbounds       []Assignment `json:"inbounds"`
-	PushIntervalS  int          `json:"push_interval_secs"`
-	PanelTime      time.Time    `json:"panel_time"`
+	NodeID        string       `json:"node_id"`
+	Inbounds      []Assignment `json:"inbounds"`
+	PushIntervalS int          `json:"push_interval_secs"`
+	PanelTime     time.Time    `json:"panel_time"`
 }
 
 // IngestPayload is the 60-second batch pushed by a node.
@@ -47,14 +47,16 @@ type IngestPayload struct {
 	ScannerPacketsFiltered uint64               `json:"scanner_packets_filtered,omitempty"`
 }
 
-// PanelAPI serves the node-facing endpoints plus installer/binary download.
+// PanelAPI serves the node-facing endpoints plus installer/binary download
+// and an optionally mounted benchmark handler isolated from node credentials.
 type PanelAPI struct {
-	Store      *storage.Store
-	Tokens     map[string]string // node token -> node ID (guarded by mu)
-	Assign     func(nodeID string) []Assignment
-	BinaryPath string            // path of the running binary for /dl/clivpn
-	BinDir     string            // dir holding per-arch binaries (default /var/lib/clivpn/bin)
-	mu         stdsync.RWMutex
+	Store            *storage.Store
+	Tokens           map[string]string // node token -> node ID (guarded by mu)
+	Assign           func(nodeID string) []Assignment
+	BenchmarkHandler http.Handler // authenticated separately at /api/v1/benchmark/
+	BinaryPath       string       // path of the running binary for /dl/clivpn
+	BinDir           string       // dir holding per-arch binaries (default /var/lib/clivpn/bin)
+	mu               stdsync.RWMutex
 }
 
 // SetTokens atomically replaces the token map (safe to call while serving).
@@ -165,6 +167,10 @@ func (p *PanelAPI) Handler() http.Handler {
 	mux.HandleFunc("/dl/clivpn-arm64", func(w http.ResponseWriter, r *http.Request) {
 		p.serveArchBinary(w, r, "arm64")
 	})
+	if p.BenchmarkHandler != nil {
+		// Isolated from node_tokens auth; BenchmarkHandler verifies scoped agent credentials itself.
+		mux.Handle("/api/v1/benchmark/", p.BenchmarkHandler)
+	}
 	return mux
 }
 

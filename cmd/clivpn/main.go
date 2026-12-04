@@ -32,7 +32,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.4.0"
+var version = "v1.5.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -198,6 +198,12 @@ Usage:
   clivpn remediate reconcile           Resolve interrupted/ambiguous operations
   clivpn remediate clear-block <id>    Lift a manual-reconciliation block
   clivpn aio eval-demo [--json]        Offline AIO evaluation demo (read-only, synthetic)
+  clivpn aio status|coverage|evidence  Read-only benchmark coverage and ISP evidence views
+  clivpn aio purpose-preview           Offline Speed/Gaming preview (never mutates subscriptions)
+  clivpn aio benchmark <subcmd>        Controlled jobs: run|history|inspect|pause|resume|stop-active
+  clivpn aio agent <subcmd>            Benchmark agents: register|list|rotate|revoke
+  clivpn aio endpoint <subcmd>         Benchmark endpoints: add|list|serve
+  clivpn aio experiment <subcmd>       Controlled A/B trials: create|evaluate|list
   clivpn tune check                    Check kernel BBR/fq/Upload-buffer tuning
   clivpn tune apply [--yes]            Apply safe Direct & Upload sysctl tuning
   clivpn tune rollback                 Restore pre-clivpn sysctl backup
