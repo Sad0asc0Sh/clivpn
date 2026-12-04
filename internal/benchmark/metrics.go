@@ -1,8 +1,13 @@
 package benchmark
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"clivpn/internal/optimizer"
@@ -295,4 +300,30 @@ func ComputeLatencyStats(connectSamplesMs, rttSamplesMs, loadedRTTSamplesMs []fl
 		out.LoadedRTTMs = optimizer.Measured(stats.Percentile(loadedRTTSamplesMs, 95))
 	}
 	return out
+}
+
+// ComputeCorroborationProof produces an HMAC-SHA256 hex token binding a
+// server-issued job lease and controlled endpoint instance identity.
+func ComputeCorroborationProof(jobID, leaseToken, instanceID, secret string) string {
+	jobID = strings.TrimSpace(jobID)
+	leaseToken = strings.TrimSpace(leaseToken)
+	instanceID = strings.TrimSpace(instanceID)
+	secret = strings.TrimSpace(secret)
+	if jobID == "" || leaseToken == "" || instanceID == "" || secret == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(jobID + "\n" + leaseToken + "\n" + instanceID))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyCorroborationProof validates an endpoint-issued corroboration token
+// in constant time against server-held secret, job lease, and instance ID.
+func VerifyCorroborationProof(jobID, leaseToken, instanceID, secret, proof string) bool {
+	expected := ComputeCorroborationProof(jobID, leaseToken, instanceID, secret)
+	if expected == "" {
+		return false
+	}
+	presented := strings.TrimSpace(proof)
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(presented)) == 1
 }

@@ -34,6 +34,7 @@ type Config struct {
 	MaxClockSkewSeconds  int             `yaml:"max_clock_skew_seconds"`
 	MaxRequestBytes      int             `yaml:"max_request_bytes"`
 	AgentRateLimitPerMin int             `yaml:"agent_rate_limit_per_min"`
+	CorroborationSecret  string          `yaml:"corroboration_secret,omitempty" json:"-"`
 	Scheduler            SchedulerConfig `yaml:"scheduler"`
 	Endpoint             EndpointConfig  `yaml:"endpoint"`
 }

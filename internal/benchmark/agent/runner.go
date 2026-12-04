@@ -237,6 +237,7 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		probeBytes         int64
 		interruptedBytes   int64
 		endpointInstanceID string
+		observedCorrToken  string
 		seq                int
 		cancelWhy          string
 	)
@@ -268,6 +269,17 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		}
 		mu.Unlock()
 	}
+	recordCorroboration := func(proof string) {
+		proof = strings.TrimSpace(proof)
+		if proof == "" {
+			return
+		}
+		mu.Lock()
+		if observedCorrToken == "" {
+			observedCorrToken = proof
+		}
+		mu.Unlock()
+	}
 
 	runRTTProbe := func(isLoaded bool) {
 		u, _, err := r.cfg.Allowlist.Resolve(spec.EndpointID, endpoint.PathRTT)
@@ -281,7 +293,7 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 			recordAttempt(benchmark.AttemptRecord{Direction: "rtt", ErrorCode: "request_build", RecordedAt: r.nowFn().UTC()})
 			return
 		}
-		r.setEndpointAuth(req)
+		r.setEndpointJobHeaders(req, spec.JobID, spec.LeaseToken)
 
 		t0 := r.nowFn()
 		resp, err := r.hc.Do(req)
@@ -316,6 +328,7 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 			return
 		}
 		recordInstance(resp.Header.Get(endpoint.HeaderEndpointInstance))
+		recordCorroboration(resp.Header.Get(endpoint.HeaderCorroborationProof))
 		readN, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 		probeCost := benchmark.ApproxProbeBytesPerRTT
@@ -392,8 +405,9 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 	// 2. Download phase (warmup accounted separately & discarded from steady-state goodput).
 	if (spec.JobKind == benchmark.JobDownload || spec.JobKind == benchmark.JobCombinedSpeed) && dlBytes > 0 && jobCtx.Err() == nil {
 		if estWarmupBytes > 0 {
-			gotW, _, wInst, _ := r.singleDownload(jobCtx, spec.EndpointID, estWarmupBytes)
+			gotW, _, wInst, wProof, _ := r.singleDownload(jobCtx, spec.EndpointID, spec.JobID, spec.LeaseToken, estWarmupBytes)
 			recordInstance(wInst)
+			recordCorroboration(wProof)
 			warmupBytes, _ = benchmark.SafeAddInt64(warmupBytes, gotW)
 		}
 		startLoadedProber()
@@ -412,8 +426,9 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 			wg.Add(1)
 			go func(n int64) {
 				defer wg.Done()
-				got, dialMs, instID, dErr := r.singleDownload(jobCtx, spec.EndpointID, n)
+				got, dialMs, instID, proof, dErr := r.singleDownload(jobCtx, spec.EndpointID, spec.JobID, spec.LeaseToken, n)
 				recordInstance(instID)
+				recordCorroboration(proof)
 				if dialMs >= 0 {
 					recordConnect(dialMs)
 				}
@@ -480,8 +495,9 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 			wg.Add(1)
 			go func(n int64) {
 				defer wg.Done()
-				confirmed, written, dialMs, instID, uErr := r.singleUpload(jobCtx, spec.EndpointID, n)
+				confirmed, written, dialMs, instID, proof, uErr := r.singleUpload(jobCtx, spec.EndpointID, spec.JobID, spec.LeaseToken, n)
 				recordInstance(instID)
+				recordCorroboration(proof)
 				if dialMs >= 0 {
 					recordConnect(dialMs)
 				}
@@ -576,9 +592,6 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 	if pathClass == "" {
 		pathClass = benchmark.PathUnverified
 	}
-	if endpointInstanceID != "" && spec.CorroborationToken == "" && pathClass == benchmark.PathOperatorAttested {
-		pathClass = benchmark.PathIndependentlyCorroborated
-	}
 
 	destIdent := epURL.Host
 	if h := epURL.Hostname(); net.ParseIP(h) != nil {
@@ -603,7 +616,7 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		DestinationIdentity:  destIdent,
 		EndpointInstanceID:   endpointInstanceID,
 		ConnectionContext:    fmt.Sprintf("tls_http:%s", epURL.Scheme),
-		CorroborationToken:   spec.CorroborationToken,
+		CorroborationToken:   firstNonEmpty(spec.CorroborationToken, observedCorrToken),
 		NodeID:               spec.NodeID,
 		InboundID:            spec.InboundID,
 		ConfigRevision:       spec.ConfigRevision,
@@ -716,10 +729,20 @@ func (r *Runner) setEndpointAuth(req *http.Request) {
 	}
 }
 
-func (r *Runner) singleDownload(ctx context.Context, endpointID string, numBytes int64) (int64, float64, string, error) {
+func (r *Runner) setEndpointJobHeaders(req *http.Request, jobID, leaseToken string) {
+	r.setEndpointAuth(req)
+	if strings.TrimSpace(jobID) != "" {
+		req.Header.Set(endpoint.HeaderJobID, strings.TrimSpace(jobID))
+	}
+	if strings.TrimSpace(leaseToken) != "" {
+		req.Header.Set(endpoint.HeaderLeaseToken, strings.TrimSpace(leaseToken))
+	}
+}
+
+func (r *Runner) singleDownload(ctx context.Context, endpointID, jobID, leaseToken string, numBytes int64) (int64, float64, string, string, error) {
 	u, _, err := r.cfg.Allowlist.Resolve(endpointID, endpoint.PathDownload)
 	if err != nil {
-		return 0, -1, "", err
+		return 0, -1, "", "", err
 	}
 	q := u.Query()
 	q.Set("bytes", fmt.Sprintf("%d", numBytes))
@@ -728,62 +751,64 @@ func (r *Runner) singleDownload(ctx context.Context, endpointID string, numBytes
 	trace, ct := newConnectTrace(r.nowFn)
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, u.String(), nil)
 	if err != nil {
-		return 0, ct.DialMs(), "", err
+		return 0, ct.DialMs(), "", "", err
 	}
-	r.setEndpointAuth(req)
+	r.setEndpointJobHeaders(req, jobID, leaseToken)
 
 	resp, err := r.hc.Do(req)
 	dialMs := ct.DialMs()
 	if err != nil {
-		return 0, dialMs, "", err
+		return 0, dialMs, "", "", err
 	}
 	defer resp.Body.Close()
 	instID := resp.Header.Get(endpoint.HeaderEndpointInstance)
+	proof := resp.Header.Get(endpoint.HeaderCorroborationProof)
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return 0, dialMs, instID, fmt.Errorf("download_http_%d", resp.StatusCode)
+		return 0, dialMs, instID, proof, fmt.Errorf("download_http_%d", resp.StatusCode)
 	}
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, numBytes+1))
 	if n > numBytes {
-		return n, dialMs, instID, fmt.Errorf("download_exceeded_requested_bytes")
+		return n, dialMs, instID, proof, fmt.Errorf("download_exceeded_requested_bytes")
 	}
-	return n, dialMs, instID, err
+	return n, dialMs, instID, proof, err
 }
 
-func (r *Runner) singleUpload(ctx context.Context, endpointID string, numBytes int64) (confirmed int64, written int64, dialMs float64, instID string, err error) {
+func (r *Runner) singleUpload(ctx context.Context, endpointID, jobID, leaseToken string, numBytes int64) (confirmed int64, written int64, dialMs float64, instID string, proof string, err error) {
 	u, _, err := r.cfg.Allowlist.Resolve(endpointID, endpoint.PathUpload)
 	if err != nil {
-		return 0, 0, -1, "", err
+		return 0, 0, -1, "", "", err
 	}
 
 	trace, ct := newConnectTrace(r.nowFn)
 	bodyReader := newSyntheticReader(numBytes)
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, u.String(), bodyReader)
 	if err != nil {
-		return 0, 0, ct.DialMs(), "", err
+		return 0, 0, ct.DialMs(), "", "", err
 	}
 	req.ContentLength = numBytes
 	req.Header.Set("Content-Type", "application/octet-stream")
-	r.setEndpointAuth(req)
+	r.setEndpointJobHeaders(req, jobID, leaseToken)
 
 	resp, err := r.hc.Do(req)
 	dialMs = ct.DialMs()
 	written = numBytes - bodyReader.rem
 	if err != nil {
-		return 0, written, dialMs, "", err
+		return 0, written, dialMs, "", "", err
 	}
 	defer resp.Body.Close()
 	instID = resp.Header.Get(endpoint.HeaderEndpointInstance)
+	proof = resp.Header.Get(endpoint.HeaderCorroborationProof)
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 	if resp.StatusCode != http.StatusOK {
-		return 0, written, dialMs, instID, fmt.Errorf("upload_http_%d", resp.StatusCode)
+		return 0, written, dialMs, instID, proof, fmt.Errorf("upload_http_%d", resp.StatusCode)
 	}
 	var ack struct {
 		OK            bool  `json:"ok"`
 		ReceivedBytes int64 `json:"received_bytes"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(raw), &ack); err != nil || !ack.OK {
-		return 0, written, dialMs, instID, fmt.Errorf("invalid_upload_ack")
+		return 0, written, dialMs, instID, proof, fmt.Errorf("invalid_upload_ack")
 	}
 	confirmed = ack.ReceivedBytes
 	if confirmed > numBytes {
@@ -792,7 +817,7 @@ func (r *Runner) singleUpload(ctx context.Context, endpointID string, numBytes i
 	if confirmed < 0 {
 		confirmed = 0
 	}
-	return confirmed, written, dialMs, instID, nil
+	return confirmed, written, dialMs, instID, proof, nil
 }
 
 func roundMillisNonZero(d time.Duration, forceMin bool) int64 {

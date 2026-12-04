@@ -42,18 +42,19 @@ type BenchmarkAgent struct {
 
 // BenchmarkEndpoint is one allowlisted operator-controlled benchmark target.
 type BenchmarkEndpoint struct {
-	EndpointID     string    `json:"endpoint_id"`
-	BaseURL        string    `json:"base_url"`
-	Purpose        string    `json:"purpose"` // speed | gaming | both
-	Region         string    `json:"region"`
-	NodeID         string    `json:"node_id"`
-	Enabled        bool      `json:"enabled"`
-	MaxConcurrency int       `json:"max_concurrency"`
-	MaxDownloadMB  int       `json:"max_download_mb"`
-	MaxUploadMB    int       `json:"max_upload_mb"`
-	DailyBudgetMB  int       `json:"daily_budget_mb"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	EndpointID              string    `json:"endpoint_id"`
+	BaseURL                 string    `json:"base_url"`
+	Purpose                 string    `json:"purpose"` // speed | gaming | both
+	Region                  string    `json:"region"`
+	NodeID                  string    `json:"node_id"`
+	AuthoritativeInstanceID string    `json:"authoritative_instance_id,omitempty"`
+	Enabled                 bool      `json:"enabled"`
+	MaxConcurrency          int       `json:"max_concurrency"`
+	MaxDownloadMB           int       `json:"max_download_mb"`
+	MaxUploadMB             int       `json:"max_upload_mb"`
+	DailyBudgetMB           int       `json:"daily_budget_mb"`
+	CreatedAt               time.Time `json:"created_at"`
+	UpdatedAt               time.Time `json:"updated_at"`
 }
 
 // BenchmarkJob is one durable scheduled or manual benchmark job.
@@ -593,6 +594,11 @@ func migrateBenchmark(db *sql.DB) error {
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_bench_results_path ON benchmark_results (path_classification, evidence_source)`); err != nil {
 		return err
 	}
+	if err := ensureColumns(db, "benchmark_endpoints", []colDef{
+		{name: "authoritative_instance_id", ddl: "TEXT NOT NULL DEFAULT ''"},
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -749,13 +755,14 @@ func (s *Store) UpsertBenchmarkEndpoint(e BenchmarkEndpoint) error {
 		return fmt.Errorf("endpoint_id and base_url are required")
 	}
 	_, err := s.db.Exec(`INSERT INTO benchmark_endpoints
-		(endpoint_id,base_url,purpose,region,node_id,enabled,max_concurrency,max_download_mb,max_upload_mb,daily_budget_mb,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		(endpoint_id,base_url,purpose,region,node_id,authoritative_instance_id,enabled,max_concurrency,max_download_mb,max_upload_mb,daily_budget_mb,created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(endpoint_id) DO UPDATE SET
 			base_url=excluded.base_url, purpose=excluded.purpose, region=excluded.region, node_id=excluded.node_id,
+			authoritative_instance_id=excluded.authoritative_instance_id,
 			enabled=excluded.enabled, max_concurrency=excluded.max_concurrency, max_download_mb=excluded.max_download_mb,
 			max_upload_mb=excluded.max_upload_mb, daily_budget_mb=excluded.daily_budget_mb, updated_at=excluded.updated_at`,
-		e.EndpointID, e.BaseURL, e.Purpose, e.Region, e.NodeID, boolInt(e.Enabled),
+		e.EndpointID, e.BaseURL, e.Purpose, e.Region, e.NodeID, e.AuthoritativeInstanceID, boolInt(e.Enabled),
 		e.MaxConcurrency, e.MaxDownloadMB, e.MaxUploadMB, e.DailyBudgetMB, unixOrZero(e.CreatedAt), unixOrZero(e.UpdatedAt))
 	return err
 }
@@ -764,7 +771,7 @@ func scanBenchmarkEndpoint(scan func(dest ...any) error) (BenchmarkEndpoint, err
 	var e BenchmarkEndpoint
 	var enabled int
 	var created, updated int64
-	if err := scan(&e.EndpointID, &e.BaseURL, &e.Purpose, &e.Region, &e.NodeID, &enabled,
+	if err := scan(&e.EndpointID, &e.BaseURL, &e.Purpose, &e.Region, &e.NodeID, &e.AuthoritativeInstanceID, &enabled,
 		&e.MaxConcurrency, &e.MaxDownloadMB, &e.MaxUploadMB, &e.DailyBudgetMB, &created, &updated); err != nil {
 		return BenchmarkEndpoint{}, err
 	}
@@ -775,13 +782,13 @@ func scanBenchmarkEndpoint(scan func(dest ...any) error) (BenchmarkEndpoint, err
 }
 
 func (s *Store) BenchmarkEndpointByID(endpointID string) (BenchmarkEndpoint, error) {
-	row := s.db.QueryRow(`SELECT endpoint_id,base_url,purpose,region,node_id,enabled,max_concurrency,max_download_mb,max_upload_mb,daily_budget_mb,created_at,updated_at
+	row := s.db.QueryRow(`SELECT endpoint_id,base_url,purpose,region,node_id,authoritative_instance_id,enabled,max_concurrency,max_download_mb,max_upload_mb,daily_budget_mb,created_at,updated_at
 		FROM benchmark_endpoints WHERE endpoint_id=?`, endpointID)
 	return scanBenchmarkEndpoint(row.Scan)
 }
 
 func (s *Store) ListBenchmarkEndpoints() ([]BenchmarkEndpoint, error) {
-	rows, err := s.db.Query(`SELECT endpoint_id,base_url,purpose,region,node_id,enabled,max_concurrency,max_download_mb,max_upload_mb,daily_budget_mb,created_at,updated_at
+	rows, err := s.db.Query(`SELECT endpoint_id,base_url,purpose,region,node_id,authoritative_instance_id,enabled,max_concurrency,max_download_mb,max_upload_mb,daily_budget_mb,created_at,updated_at
 		FROM benchmark_endpoints ORDER BY endpoint_id`)
 	if err != nil {
 		return nil, err

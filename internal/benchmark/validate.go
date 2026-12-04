@@ -42,11 +42,13 @@ func scrubSensitive(s string) string {
 
 // ValidateOptions configures server-side submission checks.
 type ValidateOptions struct {
-	MaxClockSkew        time.Duration
-	MaxJobBytes         int64
-	MaxGoodputMbps      float64
-	MaxRTTMs            float64
-	AuthoritativeSource EvidenceSource
+	MaxClockSkew                    time.Duration
+	MaxJobBytes                     int64
+	MaxGoodputMbps                  float64
+	MaxRTTMs                        float64
+	AuthoritativeSource             EvidenceSource
+	AuthoritativeEndpointInstanceID string
+	CorroborationSecret             string
 }
 
 func DefaultValidateOptions() ValidateOptions {
@@ -204,6 +206,25 @@ func ValidateSubmission(
 	}
 	if job.ExpectedPathClass != "" && string(rep.SanitizedSubmission.PathClassification) != job.ExpectedPathClass {
 		reject("path_classification_mismatch")
+	}
+	if rep.SanitizedSubmission.EvidenceSource == SourceActiveBenchmark {
+		switch rep.SanitizedSubmission.PathClassification {
+		case PathIndependentlyCorroborated:
+			instID := strings.TrimSpace(rep.SanitizedSubmission.EndpointInstanceID)
+			epMatch := strings.TrimSpace(opts.AuthoritativeEndpointInstanceID) != "" &&
+				instID == strings.TrimSpace(opts.AuthoritativeEndpointInstanceID)
+			sigOK := strings.TrimSpace(opts.CorroborationSecret) != "" &&
+				VerifyCorroborationProof(job.JobID, job.LeaseToken, instID, opts.CorroborationSecret, rep.SanitizedSubmission.CorroborationToken)
+			if !epMatch || !sigOK {
+				rep.SanitizedSubmission.PathClassification = PathUnverified
+				flag("corroboration_unverified_server_side")
+			}
+		case PathOperatorAttested:
+			if job.InboundID > 0 && job.ExpectedPathClass == "" {
+				rep.SanitizedSubmission.PathClassification = PathUnverified
+				flag("unverified_agent_path_claim")
+			}
+		}
 	}
 
 	// 3. Clock skew and window ordering.

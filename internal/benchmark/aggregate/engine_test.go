@@ -134,11 +134,13 @@ func TestAggregateP99AndStudentTConfidenceThreshold(t *testing.T) {
 		if i%2 == 1 {
 			ag = "ag-2"
 		}
-		rows = append(rows, makeResultRow(
+		rec := makeResultRow(
 			fmt.Sprintf("r-%d", i), ag, string(benchmark.SourceActiveBenchmark),
 			benchmark.ISPIrancell, 44244, "rev-1", "ep-1",
-			50+float64(i), 20+float64(i)*0.5, 90+float64(i), 5, now.Add(-time.Duration(i)*20*time.Minute),
-		))
+			50+float64((i*7)%11), 20+float64((i*5)%9)*0.5, 90+float64((i*3)%7), 5, now.Add(-time.Duration(i)*20*time.Minute),
+		)
+		rec.AgentNetworkIdentity = "net-" + ag
+		rows = append(rows, rec)
 	}
 	aggs := Compute(rows, DefaultOptions(), now)
 	if len(aggs) != 1 {
