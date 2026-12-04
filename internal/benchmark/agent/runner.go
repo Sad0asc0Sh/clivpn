@@ -229,16 +229,7 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 			recordAttempt(benchmark.AttemptRecord{Direction: "rtt", ErrorCode: "allowlist_error", RecordedAt: r.nowFn().UTC()})
 			return
 		}
-		var dialStart time.Time
-		var dialMs float64 = -1
-		trace := &httptrace.ClientTrace{
-			ConnectStart: func(_, _ string) { dialStart = r.nowFn() },
-			ConnectDone: func(_, _ string, err error) {
-				if err == nil && !dialStart.IsZero() {
-					dialMs = float64(r.nowFn().Sub(dialStart).Microseconds()) / 1000.0
-				}
-			},
-		}
+		trace, ct := newConnectTrace(r.nowFn)
 		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(jobCtx, trace), http.MethodGet, u.String(), nil)
 		if err != nil {
 			recordAttempt(benchmark.AttemptRecord{Direction: "rtt", ErrorCode: "request_build", RecordedAt: r.nowFn().UTC()})
@@ -249,6 +240,7 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		t0 := r.nowFn()
 		resp, err := r.hc.Do(req)
 		elapsed := r.nowFn().Sub(t0)
+		dialMs := ct.DialMs()
 		if dialMs >= 0 {
 			recordConnect(dialMs)
 		}
@@ -570,6 +562,45 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 	return sub, nil
 }
 
+type connectTracker struct {
+	mu     sync.Mutex
+	starts map[string]time.Time
+	dialMs float64
+	nowFn  func() time.Time
+}
+
+func newConnectTrace(nowFn func() time.Time) (*httptrace.ClientTrace, *connectTracker) {
+	ct := &connectTracker{
+		starts: make(map[string]time.Time, 2),
+		dialMs: -1,
+		nowFn:  nowFn,
+	}
+	trace := &httptrace.ClientTrace{
+		ConnectStart: func(network, addr string) {
+			ct.mu.Lock()
+			ct.starts[network+"|"+addr] = ct.nowFn()
+			ct.mu.Unlock()
+		},
+		ConnectDone: func(network, addr string, err error) {
+			ct.mu.Lock()
+			st, ok := ct.starts[network+"|"+addr]
+			delete(ct.starts, network+"|"+addr)
+			if err == nil && ok && !st.IsZero() {
+				ct.dialMs = float64(ct.nowFn().Sub(st).Microseconds()) / 1000.0
+			}
+			ct.mu.Unlock()
+		},
+	}
+	return trace, ct
+}
+
+func (ct *connectTracker) DialMs() float64 {
+	ct.mu.Lock()
+	defer ct.mu.Unlock()
+	return ct.dialMs
+}
+
+// setEndpointAuth attaches Bearer token authentication for controlled endpoints.
 func (r *Runner) setEndpointAuth(req *http.Request) {
 	if r.cfg.EndpointToken != "" {
 		req.Header.Set("Authorization", "Bearer "+r.cfg.EndpointToken)
@@ -585,23 +616,15 @@ func (r *Runner) singleDownload(ctx context.Context, endpointID string, numBytes
 	q.Set("bytes", fmt.Sprintf("%d", numBytes))
 	u.RawQuery = q.Encode()
 
-	var dialStart time.Time
-	dialMs := -1.0
-	trace := &httptrace.ClientTrace{
-		ConnectStart: func(_, _ string) { dialStart = r.nowFn() },
-		ConnectDone: func(_, _ string, err error) {
-			if err == nil && !dialStart.IsZero() {
-				dialMs = float64(r.nowFn().Sub(dialStart).Microseconds()) / 1000.0
-			}
-		},
-	}
+	trace, ct := newConnectTrace(r.nowFn)
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, u.String(), nil)
 	if err != nil {
-		return 0, dialMs, err
+		return 0, ct.DialMs(), err
 	}
 	r.setEndpointAuth(req)
 
 	resp, err := r.hc.Do(req)
+	dialMs := ct.DialMs()
 	if err != nil {
 		return 0, dialMs, err
 	}
@@ -623,26 +646,18 @@ func (r *Runner) singleUpload(ctx context.Context, endpointID string, numBytes i
 		return 0, -1, err
 	}
 
-	var dialStart time.Time
-	dialMs := -1.0
-	trace := &httptrace.ClientTrace{
-		ConnectStart: func(_, _ string) { dialStart = r.nowFn() },
-		ConnectDone: func(_, _ string, err error) {
-			if err == nil && !dialStart.IsZero() {
-				dialMs = float64(r.nowFn().Sub(dialStart).Microseconds()) / 1000.0
-			}
-		},
-	}
+	trace, ct := newConnectTrace(r.nowFn)
 	bodyReader := newSyntheticReader(numBytes)
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, u.String(), bodyReader)
 	if err != nil {
-		return 0, dialMs, err
+		return 0, ct.DialMs(), err
 	}
 	req.ContentLength = numBytes
 	req.Header.Set("Content-Type", "application/octet-stream")
 	r.setEndpointAuth(req)
 
 	resp, err := r.hc.Do(req)
+	dialMs := ct.DialMs()
 	if err != nil {
 		return 0, dialMs, err
 	}

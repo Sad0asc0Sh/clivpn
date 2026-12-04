@@ -118,3 +118,41 @@ func TestEndpointSuffixHandling(t *testing.T) {
 		t.Errorf("endpoint = %s", a.endpoint())
 	}
 }
+
+func TestSanitizeBenchmarkEvidenceAndPrivacy(t *testing.T) {
+	in := Input{
+		GeneratedAt: time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC),
+		BenchmarkEvidence: []BenchmarkEvidenceSummary{
+			{
+				ISPFamily:            "Irancell 198.51.100.7",
+				EvidenceSource:       "synthetic_demo",
+				CoverageStatus:       "INSUFFICIENT_EVIDENCE Bearer secret-tok-123",
+				OperationalEligible:  true, // synthetic must be forced false
+				DeploymentAuthorized: true, // deployment authorization must be forced false
+				DownloadMedianMbps:   85.2,
+			},
+		},
+		ISPCoverage: []ISPCoverageSummary{
+			{
+				ISPFamily:      "MCI",
+				DisplayCode:    "MCL",
+				CoverageStatus: "INSUFFICIENT_EVIDENCE",
+				Caveats:        []string{"clivpn_ba_secretTokenABC leaked", "-----BEGIN PRIVATE KEY-----"},
+			},
+		},
+	}
+	san := Sanitize(in)
+	if san.BenchmarkEvidence[0].DeploymentAuthorized || san.BenchmarkEvidence[0].OperationalEligible {
+		t.Fatalf("expected DeploymentAuthorized=false and synthetic OperationalEligible=false: %+v", san.BenchmarkEvidence[0])
+	}
+	raw, err := BuildPayload(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	for _, secret := range []string{"198.51.100.7", "secret-tok-123", "clivpn_ba_secretTokenABC", "BEGIN PRIVATE KEY"} {
+		if strings.Contains(s, secret) {
+			t.Errorf("benchmark AI payload leaked %q: %s", secret, s)
+		}
+	}
+}

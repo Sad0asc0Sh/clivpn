@@ -16,6 +16,10 @@ import (
 
 	"clivpn/internal/ai"
 	"clivpn/internal/analyzer"
+	"clivpn/internal/benchmark"
+	"clivpn/internal/benchmark/aggregate"
+	"clivpn/internal/benchmark/evidence"
+	"clivpn/internal/benchmark/scheduler"
 	"clivpn/internal/collector"
 	"clivpn/internal/config"
 	"clivpn/internal/doctor"
@@ -196,6 +200,25 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		api.BinaryPath = exe
 	}
 
+	// --- Milestone 2: read-only benchmark evidence API & bounded scheduler (disabled by default) ---
+	benchSched := scheduler.New(store, cfg.Benchmark.Scheduler, time.Now)
+	if cfg.Benchmark.Enabled {
+		if nRec, rerr := benchSched.Recover(ctx); rerr != nil {
+			fmt.Fprintf(os.Stderr, "benchmark recovery: %v\n", rerr)
+		} else if nRec > 0 {
+			fmt.Fprintf(os.Stderr, "benchmark recovered %d expired job lease(s)\n", nRec)
+		}
+		api.BenchmarkHandler = evidence.NewPanelHandler(store, benchSched, resolver, cfg.Benchmark).Handler()
+		if cfg.Benchmark.Scheduler.Enabled {
+			go func() {
+				if err := benchSched.Run(ctx); err != nil {
+					fmt.Fprintf(os.Stderr, "benchmark scheduler: %v\n", err)
+				}
+			}()
+			defer benchSched.Shutdown()
+		}
+	}
+
 	certDir := filepath.Dir(cfgPath)
 	certPath, keyPath, err := xuisync.EnsureSelfSigned(certDir)
 	if err != nil {
@@ -279,9 +302,14 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		botCfg := tgbot.FromConfig(cfg)
 		botCfg.Version = panelVersion
 		bot, botErr := tgbot.New(botCfg, tgbot.Dependencies{
-			Store: store, Remediation: engine, Advisor: advisor,
-			Doctor: func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
-			Sync:   syncNow,
+			Store:           store,
+			Remediation:     engine,
+			Advisor:         advisor,
+			AIInput:         func() (ai.Input, error) { return BuildAIInput(store, time.Hour), nil },
+			BenchmarkConfig: cfg.Benchmark,
+			BenchmarkStop:   benchSched.StopActiveJobs,
+			Doctor:          func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
+			Sync:            syncNow,
 			MCPStatus: func(ctx context.Context) string {
 				statusClient := mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
 				if _, err := statusClient.Initialize(ctx); err != nil {
@@ -322,6 +350,9 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		go refreshUpdateCache(cfg)
 	}
 	_ = store.Prune(cfg.Storage.RetentionDays)
+	if cfg.Benchmark.RetentionDays > 0 {
+		_ = store.PruneBenchmark(cfg.Benchmark.RetentionDays, time.Now().UTC())
+	}
 
 	for {
 		select {
@@ -350,6 +381,9 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			api.SetTokens(loadTokens(store))
 		case <-pruneTick.C:
 			_ = store.Prune(cfg.Storage.RetentionDays)
+			if cfg.Benchmark.RetentionDays > 0 {
+				_ = store.PruneBenchmark(cfg.Benchmark.RetentionDays, time.Now().UTC())
+			}
 		}
 	}
 }
@@ -539,7 +573,63 @@ func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
 			ProbeScore:    probes[key],
 		})
 	}
+	enrichAIInputWithBenchmarks(store, &in, now.UTC())
 	return in
+}
+
+func enrichAIInputWithBenchmarks(store *storage.Store, in *ai.Input, now time.Time) {
+	if store == nil || in == nil {
+		return
+	}
+	aggs, err := evidence.LoadAggregates(store, storage.BenchmarkAggregateFilter{
+		EvidenceSource: string(benchmark.SourceActiveBenchmark),
+	}, now)
+	if err != nil {
+		return
+	}
+	covs := aggregate.BuildISPCoverage(aggs, now)
+	for _, c := range covs {
+		in.ISPCoverage = append(in.ISPCoverage, ai.ISPCoverageSummary{
+			ISPFamily:          c.ISPFamily,
+			DisplayCode:        c.DisplayCode,
+			CoverageStatus:     string(c.CoverageStatus),
+			VerifiedAgents:     c.VerifiedAgents,
+			IndependentWindows: c.IndependentWindows,
+			LastMeasuredAt:     c.LastMeasuredAt,
+			Caveats:            c.Caveats,
+		})
+	}
+	for _, a := range aggs {
+		if !a.Key.EvidenceSource.IsOperationalEligible() {
+			continue
+		}
+		sr := 0.0
+		if a.AuthoritativeSuccessRate.Usable() {
+			sr = a.AuthoritativeSuccessRate.Value
+		}
+		in.BenchmarkEvidence = append(in.BenchmarkEvidence, ai.BenchmarkEvidenceSummary{
+			ISPFamily:            a.Key.ISPFamily,
+			ASN:                  a.Key.ASN,
+			EvidenceSource:       string(a.Key.EvidenceSource),
+			CoverageStatus:       string(a.CoverageStatus),
+			EvidenceQuality:      a.EvidenceQuality,
+			OperationalEligible:  a.OperationalEligible,
+			VerifiedAgents:       a.IndependentAgents,
+			IndependentWindows:   a.IndependentWindows,
+			CompletedWorkloads:   a.CompletedWorkloads,
+			Attempts:             a.TotalAttempts,
+			SuccessRate:          sr,
+			DownloadMedianMbps:   a.DownloadMbps.Median,
+			UploadMedianMbps:     a.UploadMbps.Median,
+			RTTP50Ms:             a.RTTP50Ms.Median,
+			RTTP95Ms:             a.RTTP95Ms.Median,
+			JitterMs:             a.JitterMs.Median,
+			JitterState:          string(a.JitterMs.State),
+			PacketLossState:      string(a.PacketLossRate.State),
+			LastMeasuredAt:       a.LastMeasuredAt,
+			DeploymentAuthorized: false,
+		})
+	}
 }
 
 // RunAIDigest queries the advisor and delivers the analysis to alert channels.

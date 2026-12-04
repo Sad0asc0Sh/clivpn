@@ -26,10 +26,12 @@ func TestArchitecturalIsolationFromMutationPackages(t *testing.T) {
 	dirs := []string{
 		filepath.Join(root, "internal", "benchmark"),
 		filepath.Join(root, "internal", "experiment"),
+		filepath.Join(root, "cmd", "clivpn-bench-agent"),
 	}
-	agentCmdDir := filepath.Join(root, "cmd", "clivpn-bench-agent")
-	if _, err := os.Stat(agentCmdDir); err == nil {
-		dirs = append(dirs, agentCmdDir)
+	for _, d := range dirs {
+		if _, err := os.Stat(d); err != nil {
+			t.Fatalf("required isolated package directory missing %s: %v", d, err)
+		}
 	}
 
 	fset := token.NewFileSet()
