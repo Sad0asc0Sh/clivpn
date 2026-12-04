@@ -1,128 +1,72 @@
-# Adaptive Inbound Optimizer (AIO) — staged design
+# Adaptive Inbound Optimizer (AIO) — staged design & implementation status
 
-Baseline: main b8fe57bd52062c067ac8ee630d318727798518f2 (v1.3.0 commit).
-This first increment adds an offline quality comparator only. No daemon integration,
-configuration writes, DNS updates, subscription publication, or AI execution.
-No claim of real ISP performance improvement is made.
+Baseline of Milestone 1: `main` @ `b8fe57bd52062c067ac8ee630d318727798518f2` (`v1.3.0`).
+Baseline of Milestone 2: `main` @ `f26ce0f31ef380a6ef037d58f20448012565fb0b` (`v1.4.0`).
+
+Milestone 2 (`v1.5.0`) implements the read-only shadow measurement foundation:
+authorized benchmark agents, controlled HTTP/TLS endpoints, evidence provenance
+and validation, statistical aggregation, controlled A/B experiment comparability,
+resource-bounded scheduling, historical SQLite storage, CLI/Telegram shadow
+reporting, and sanitized advisory AI integration.
+
+No claim of real-world Iranian ISP measurement or autonomous optimization is
+made: real authorized agents on TCI, Irancell, MCI, and Shatel were **not**
+available during development, and autonomous production mutation remains
+disabled (`optimizer.auto_apply = false` forced at config load time).
 
 ## Implementation status
 
 | Phase | Status | Reference |
 |---|---|---|
-| Phase 1: offline comparator | IMPLEMENTED in v1.4.0 | `internal/optimizer/`, `docs/aio-milestone-1.md` |
-| Phase 2: remediation safety prerequisites | IMPLEMENTED in v1.4.0 | `internal/remediate/`, `docs/remediation-safety.md`, `docs/recovery-runbook.md` |
-| Phase 3: measurement and shadow mode | NOT IMPLEMENTED | — |
-| Phase 4: isolated validation and rollout | NOT IMPLEMENTED | — |
-| Phase 5: orchestration and audit | NOT IMPLEMENTED | — |
+| Phase 1: offline comparator | IMPLEMENTED in v1.4.0, extended in v1.5.0 | `internal/optimizer/`, `docs/aio-milestone-1.md` |
+| Phase 2: remediation safety prerequisites | IMPLEMENTED in v1.4.0, Phase 0 safety regressions fixed in v1.5.0 | `internal/remediate/`, `docs/remediation-safety.md` |
+| Phase 3: measurement & shadow mode (agents, endpoint, evidence, experiments, scheduler) | IMPLEMENTED in v1.5.0 (read-only shadow mode; synthetic/local verified) | `internal/benchmark/`, `internal/experiment/`, `cmd/clivpn-bench-agent/`, `docs/aio-milestone-2.md` |
+| Phase 4: isolated validation and canary rollout | NOT IMPLEMENTED (non-goal in v1.5.0) | Future Milestone 3 |
+| Phase 5: orchestration and n8n production automation | NOT IMPLEMENTED (non-goal in v1.5.0) | Future Milestone 4 |
 
-Phase 2 below describes prerequisites that v1.4.0 now provides. The remaining
-phases are design intent, not implemented behaviour. Autonomous production
-optimization remains disabled: `optimizer.auto_apply` is forced `false` at
-config load time.
+Autonomous production optimization remains disabled:
+- `optimizer.auto_apply` is forced `false` in `internal/config/config.go` (`Load`).
+- `remediation.auto_apply` defaults to `false`.
+- `benchmark.enabled` and `benchmark.scheduler.enabled` default to `false`.
+- Every `optimizer.Result`, `experiment.EvaluationSummary`, aggregate report, and
+  AI input keeps `deployment_approved = false` / `deployment_authorized = false`.
 
 ## Design constraints
-- Reuse collector, analyzer, geoip, storage, daemon, xui, MCP, ai, subproxy,
-  Telegram and tuner modules; separate observation, evaluation and mutation.
-- Start with authorized benchmark agents on TCI, Irancell, MCI and Shatel.
-  Server-side passive telemetry is not a substitute for client-side active tests.
-  Track ASN, province, access type when known, node, transport, protocol,
-  core/client version, configuration revision, and paired test window.
-- Use controlled endpoints, bounded traffic budgets, opt-in test identities and
-  representative upload/download workloads. Never store application payloads or
-  expose user credentials in logs or AI input.
-- Treat unsupported or unknown protocol fields as unavailable. Discover actual
-  core and panel versions and capabilities before implementing typed adapters.
-  Path MTU is path-specific, and a tunnel MTU is not a universal inbound setting.
-  Follow RFC 8899 where supported; no blanket host-wide tuning by ISP.
-- Stable existing profiles are retained. Client auto-selection is not replaced.
-  Current subproxy reorders entries; verify each client's behavior independently.
 
-## Phase 1: offline comparator (this change)
-Use application goodput in both directions, connection success, P95 latency,
-and sample minimums. Return review eligibility, not deployment permission.
-Thresholds are illustrative: 30 attempts, 98% success, at most 1 percentage-point
-success regression, at most 5% throughput regression in either direction,
-at most 15% latency regression, 10% mean relative goodput gain.
-Caller must independently validate comparability, provenance, sample distribution
-and freshness. These values are not ISP-specific recommendations or SLOs.
+- Reuse existing `internal/geoip`, `internal/optimizer`, `internal/storage`,
+  `internal/sync`, `internal/daemon`, `internal/ai`, and `internal/tgbot`.
+- Preserve complete isolation between observation and mutation: `internal/benchmark/...`,
+  `internal/experiment/...`, and `cmd/clivpn-bench-agent` never import `remediate`,
+  `mcp`, `xui`, `subproxy`, or `tuner` (enforced via AST test `boundary_test.go`).
+- Target ISP families: `TCI (مخابرات)`, `Irancell (ایرانسل)`,
+  `MCI (همراه اول)`, `Shatel (شاتل)` — always using canonical `internal/geoip`
+  labels and operator display codes `MO`, `IR`, `MCL`, `SH`. Missing ISP evidence
+  remains `INSUFFICIENT_EVIDENCE` without fabrication.
+- Never rewrite live Smart Subscriptions, 3x-ui inbounds, DNS records, MTU, or
+  kernel sysctl parameters from benchmark or experiment paths.
+- Android-native agent SDK/APK is NOT implemented or claimed in v1.5.0; supported
+  agent platforms are Linux CLI, Windows CLI, and the isolated CLIVPN node bridge.
 
-## Phase 2: remediation safety prerequisites (implemented in v1.4.0)
-Existing remediate.fetchBefore falls back to partial metadata; forbid that for
-any mutation. Require a complete, schema-validated, encrypted snapshot and exact
-revision hash. Execute must validate tool-level results and read back live state.
-Use persistent operation IDs, compare-and-swap, serialized mutations, durable
-state transitions and recovery after an ambiguous timeout. Rollback verifies
-restored state and service health, and refuses to overwrite newer unrelated
-changes. No automatic mode until these prerequisites pass integration tests.
+## Release and safety progression
 
-As built in v1.4.0: the partial-metadata fallback is gone and a failed snapshot
-results in zero `update_inbound` calls; snapshots are stored under a versioned
-AES-256-GCM envelope with an integrity hash and a drift-detection revision;
-operations carry a persistent ID, a validated state machine and an append-only
-transition ledger; a durable per-inbound lease serializes CLIVPN writers and a
-TTL expiry alone never authorizes a new mutation while a prior remote operation
-may still be in progress; post-apply read-back verification gates `applied`;
-compensation and rollback verify restoration and refuse to overwrite unrelated
-changes; and startup reconciliation resolves interrupted operations against the
-live state. Two deviations from the text above, both deliberate: rollback
-verifies **configuration read-back only** (service health verification is not
-claimed in this milestone), and the external 3x-ui API offers no
-revision-based conditional write or fencing token, so "compare-and-swap" is
-implemented as local revision comparison plus drift detection rather than a true
-compare-and-swap. No automatic mode exists.
-
-## Phase 3: measurement and shadow mode
-Add controlled benchmark workers and an append-only experiment ledger.
-Run paired baseline/candidate measurements with the same workload and access
-conditions, randomized order and multiple independent windows. Distinguish
-no data from zero goodput. Keep passive and active metrics separate; use
-uncertainty and conservative rejection for low coverage or unstable conditions.
-Publish report only, no production writes. Add resource and privacy budgets.
-
-## Phase 4: isolated validation and rollout
-Test allowed versioned profiles in a dedicated lab with separate test credentials;
-validate rendered configuration, restart/reload, client interoperability,
-failure handling, and actual end-to-end traffic before staging.
-Use explicit opt-in canaries; preserve the known-good configuration.
-Promotion is disabled by default and requires an independently verified
-policy decision, sufficient matched evidence, capacity headroom and a rollback
-rehearsal. Freeze changes during common node/ISP outages and missing telemetry.
-Use cooldown, one change per scope, maximum change budget, automatic rollback
-on regression, and a global manual freeze control. Never mutate live profiles
-merely on AI advice or a single speed test.
-
-## Phase 5: orchestration and audit
-n8n self-hosted may coordinate notifications, approvals and scoped DNS failover
-for domains the operator owns, with authenticated, idempotent requests,
-certificate checks, DNS verification, rollback and persistent job state.
-CLIVPN remains the source of truth. DNS caches cannot be instantly invalidated.
-AI receives sanitized aggregate evidence and produces an advisory report;
-the deterministic policy engine is authoritative and never executes raw AI output.
-Report every decision, revision, baseline/candidate result, sample count,
-confidence, reason, validation status, actor, and rollback outcome.
-
-## Release gates
-Unit and race tests; full Go 1.26 build/test; mock panel/MCP contract tests;
-lab failure injection; signed/validated agent results; ISP coverage; shadow-mode
-review; canary test; rollback rehearsal; operator sign-off. Never merge or
-enable automatic mutation solely on the comparator's review eligibility.
-
-
-## Adaptive latency addendum
-No country-wide fixed RTT or universal 100/190 ms threshold. A US, German,
-or any other node has an independent empirical path baseline. Location is
-descriptive metadata only; identity is node, inbound, ASN, province, access
-type, protocol, transport, and configuration/endpoint revision. Missing or
-changed identity starts in learning mode. Use measured P95, not an assumed
-country average. The offline latency helper uses a median of certified healthy
-five-minute windows with a 14-day lookback, at least six distinct windows,
-ten attempts per window and a healthy observation within 24 hours. These are
-initial conservative coverage gates, not statistical proof. Reject duplicate
-windows, future data, unknown or stale evidence. Keep a pinned healthy baseline
-during incidents; never train on suspect or degraded intervals. A/B candidate
-comparisons still require contemporaneous matched measurements. Historical
-baseline is for degradation diagnosis, not a substitute for matched A/B evidence.
-The existing analyzer.HealthScore applies an absolute RTT penalty; replacing that
-production ranking behavior and updating every caller (including dashboards)
-requires integration tests and migration of revision-tagged telemetry. This
-increment does not change the live analyzer, daemon or subscription order.
+1. **v1.4.0 (Milestone 1)**: Safe remediation boundary, encrypted snapshot
+   integrity, per-inbound leases, offline `optimizer.Evaluate` gates, and read-only
+   `clivpn aio eval-demo`.
+2. **v1.5.0 (Milestone 2, this release)**:
+   - Phase 0 regression fixes in `internal/remediate`: conservative
+     operation-specific `ClassifyRemoteState`, non-reentrant lease-aware
+     `reconcileWithLease`, lease verification prior to every external write, and
+     post-lock CAS operation state freshness (`TransitionOperation`).
+   - Controlled HTTP/TLS endpoint (`internal/benchmark/endpoint`), lightweight
+     cross-platform agent (`internal/benchmark/agent`, `cmd/clivpn-bench-agent`),
+     replay/HMAC security, GeoIP provenance, statistical aggregation with Student-t
+     CIs (`internal/benchmark/aggregate`), paired A/B experiments (`internal/experiment`,
+     `optimizer.EvaluateExperiment`), purpose-aware Speed/Gaming shadow previews
+     (`optimizer.PreviewPurposeEvidence`), bounded scheduler (`internal/benchmark/scheduler`),
+     durable SQLite storage (`internal/storage/benchmark.go`), 8 Persian Telegram views,
+     CLI management commands, and sanitized advisory AI evidence input.
+3. **Future Milestone 3 (prerequisite before any live rollout)**:
+   - Enroll real authorized benchmark agents inside TCI, Irancell, MCI, and
+     Shatel across multiple independent ASNs and provinces.
+   - Multi-window production evidence collection in shadow mode and lab
+     Xray/sing-box interoperability harness before opt-in canary promotion.
