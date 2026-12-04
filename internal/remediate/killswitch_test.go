@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"clivpn/internal/storage"
 )
 
 func TestPauseBlocksNewMutations(t *testing.T) {
@@ -229,39 +231,48 @@ func TestReconciliationRemainsAvailableWhilePaused(t *testing.T) {
 func TestProtectiveRollbackRemainsAvailableWhilePaused(t *testing.T) {
 	env := newTestEnv(t)
 	env.seedProbedInbound(1, 443)
-	// A partial mutation triggers automatic compensation while paused.
-	if err := env.engine.Pause(context.Background(), "admin"); err != nil {
-		t.Fatal(err)
-	}
-	op, err := env.engine.Prepare(context.Background(), env.rotatePortPlan(1, 2087), "op")
+	// A genuine partial mutation triggers automatic compensation while paused.
+	before := mustSnapshot(t, validInbound(1, 443, true))
+	expectedAfter := deepCopyMap(before.Raw)
+	expectedAfter["port"] = 2087
+	expectedAfter["enable"] = false
+	ring, err := env.engine.keyRing()
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := true
-	env.mcp.updateHook = func(args map[string]any) (map[string]any, error) {
-		if first {
-			first = false
-			partial := deepCopyMap(args)
-			partial["port"] = 9999
-			return partial, nil
-		}
-		return deepCopyMap(args), nil
-	}
-
-	// Execute refuses a new mutation while paused, so the pause is lifted only
-	// for the request itself; the compensation must still be allowed afterwards.
-	if err := env.engine.Resume(context.Background(), "admin"); err != nil {
+	beforeRaw, _ := json.Marshal(before.Raw)
+	afterRaw, _ := json.Marshal(expectedAfter)
+	beforeEnv, err := ring.Protect(beforeRaw)
+	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := env.engine.Execute(context.Background(), op.OperationID, "op")
-	if err == nil {
-		t.Fatal("a partial mutation must not be reported as applied")
+	afterEnv, err := ring.Protect(afterRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := env.clock.Now()
+	op := storage.Operation{
+		OperationID: "op-paused-partial", CreatedAt: now, UpdatedAt: now,
+		NodeID: "master", InboundID: 1, Action: ActionRotatePort, Actor: "op",
+		State: StateOutcomeUnknown, BeforeJSON: beforeEnv, AfterJSON: afterEnv,
+		BeforeSHA256: before.Hash, AfterSHA256: SHA256Hex(mustCanonical(afterRaw)),
+		BeforeRevision: before.Revision, SnapshotSchemaVersion: storage.SnapshotSchemaVersion,
+		SnapshotKeyID: ring.KeyID(), AttemptCount: 1,
+	}
+	if _, err := env.store.InsertOperation(op); err != nil {
+		t.Fatal(err)
+	}
+	env.mcp.setCurrent(validInbound(1, 2087, true))
+
+	if err := env.engine.Pause(context.Background(), "admin"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := env.engine.ReconcileOperation(context.Background(), &op, "reconcile")
+	if err != nil {
+		t.Fatalf("protective compensation while paused failed: %v", err)
 	}
 	if result.State != StateRolledBack {
 		t.Fatalf("state = %q, want rolled_back", result.State)
-	}
-	if err := env.engine.Pause(context.Background(), "admin"); err != nil {
-		t.Fatal(err)
 	}
 	if got := toIntMust(t, env.mcp.state()["port"]); got != 443 {
 		t.Fatalf("port = %d, want the restored before-state 443", got)

@@ -117,16 +117,74 @@ func TestCrashAfterTheRemoteWriteLandedIsReconciledAsApplied(t *testing.T) {
 	}
 }
 
-func TestCrashWithPartialMutationIsAutomaticallyCompensated(t *testing.T) {
+func TestCrashWithAmbiguousThirdValueIsQuarantined(t *testing.T) {
 	env := newTestEnv(t)
 	env.seedProbedInbound(1, 443)
 	op, err := env.engine.Prepare(context.Background(), env.rotatePortPlan(1, 2087), "op")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The panel stored a port this operation did not intend.
+	// The panel stored a third port (9999) that matches neither 443 nor 2087.
 	env.mcp.setCurrent(validInbound(1, 9999, true))
 	env.crashWhileApplying(op.OperationID)
+
+	reconciled, err := env.restartEngine().Reconcile(context.Background())
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(reconciled) != 1 {
+		t.Fatalf("reconciled = %d, want 1", len(reconciled))
+	}
+	if reconciled[0].State != StateManualInterventionNeeded {
+		t.Fatalf("state = %q, want manual_intervention_required", reconciled[0].State)
+	}
+	if reconciled[0].ErrorCode != CodeAmbiguousOwnership {
+		t.Fatalf("error code = %q, want %q", reconciled[0].ErrorCode, CodeAmbiguousOwnership)
+	}
+	if got := toIntMust(t, env.mcp.state()["port"]); got != 9999 {
+		t.Fatalf("port = %d, want untouched 9999", got)
+	}
+	if env.mcp.updateCount() != 0 {
+		t.Fatalf("no automatic overwrite may be sent for ambiguous ownership: updates = %d", env.mcp.updateCount())
+	}
+}
+
+func TestCrashWithGenuinePartialMutationIsAutomaticallyCompensated(t *testing.T) {
+	env := newTestEnv(t)
+	env.seedProbedInbound(1, 443)
+
+	before := mustSnapshot(t, validInbound(1, 443, true))
+	expectedAfter := deepCopyMap(before.Raw)
+	expectedAfter["port"] = 2087
+	expectedAfter["enable"] = false
+	ring, err := env.engine.keyRing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeRaw, _ := json.Marshal(before.Raw)
+	afterRaw, _ := json.Marshal(expectedAfter)
+	beforeEnv, err := ring.Protect(beforeRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterEnv, err := ring.Protect(afterRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := env.clock.Now()
+	op := storage.Operation{
+		OperationID: "op-crash-partial", CreatedAt: now, UpdatedAt: now,
+		NodeID: "master", InboundID: 1, Action: ActionRotatePort, Actor: "op",
+		State: StateApplying, BeforeJSON: beforeEnv, AfterJSON: afterEnv,
+		BeforeSHA256: before.Hash, AfterSHA256: SHA256Hex(mustCanonical(afterRaw)),
+		BeforeRevision: before.Revision, SnapshotSchemaVersion: storage.SnapshotSchemaVersion,
+		SnapshotKeyID: ring.KeyID(), AttemptCount: 1,
+	}
+	if _, err := env.store.InsertOperation(op); err != nil {
+		t.Fatal(err)
+	}
+	// Only port=2087 landed (intended); enable stayed true (before).
+	env.mcp.setCurrent(validInbound(1, 2087, true))
 
 	reconciled, err := env.restartEngine().Reconcile(context.Background())
 	if err != nil {
@@ -446,17 +504,18 @@ func TestReconcileRespectsTheLiveLeaseOfAnotherOperation(t *testing.T) {
 	if len(reconciled) != 1 {
 		t.Fatalf("reconciled = %d, want 1", len(reconciled))
 	}
-	if reconciled[0].State != StateReconciling {
-		t.Fatalf("state = %q, want reconciling so a later attempt can resolve it", reconciled[0].State)
-	}
-	if reconciled[0].ErrorCode != CodeInboundLocked {
-		t.Fatalf("error code = %q, want %q", reconciled[0].ErrorCode, CodeInboundLocked)
+	if reconciled[0].State != StateApplying {
+		t.Fatalf("state = %q, want unchanged %q while another live writer holds the lease", reconciled[0].State, StateApplying)
 	}
 	if env.mcp.updateCount() != 0 {
 		t.Fatal("a live lease of another writer must never be bypassed")
 	}
 	if _, ok, err := env.store.LockByInbound("master", 1); err != nil || !ok {
 		t.Fatalf("the live lease must be preserved: ok=%v err=%v", ok, err)
+	}
+	stored, err := env.store.OperationByID(crashed.OperationID)
+	if err != nil || stored.State != StateApplying {
+		t.Fatalf("persisted state must stay %q without holding the lock: %+v err=%v", StateApplying, stored, err)
 	}
 }
 

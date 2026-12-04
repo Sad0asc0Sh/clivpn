@@ -21,36 +21,87 @@ const (
 	// intended after-state.
 	RemoteIntendedPresent RemoteState = "intended_present"
 	// RemotePartial means the live configuration differs from the before-state
-	// only in fields this operation owns, but is not the intended result.
+	// only by a subset of the exact intended field values of this operation,
+	// with remaining intended fields still at their before-values.
 	RemotePartial RemoteState = "partial_mutation"
-	// RemoteConflicting means the live configuration contains changes this
-	// operation does not own; automatic restoration would overwrite another
-	// administrator's work.
+	// RemoteConflicting means the live configuration contains changes to fields
+	// outside this operation (protected, unknown, or other mutable fields);
+	// automatic restoration would overwrite another administrator's work.
 	RemoteConflicting RemoteState = "conflicting_external_change"
+	// RemoteAmbiguous means an intended field has an unexpected third value
+	// that equals neither the before-state nor the intended after-state, so
+	// remote ownership cannot be safely established.
+	RemoteAmbiguous RemoteState = "ambiguous_ownership"
 	// RemoteUndetermined means the live state could not be established.
 	RemoteUndetermined RemoteState = "undetermined"
 )
 
-// ClassifyRemoteState determines the actual remote state.
+// ClassifyRemoteState determines the actual remote state conservatively for
+// the specific operation described by before and expectedAfter.
+//
+// Documented volatile traffic counters (up/down) are ignored; every other
+// non-volatile field must match either before, expectedAfter, or be flagged
+// as conflicting/ambiguous. An unexpected third value on an intended field
+// is never treated as an operation-owned partial mutation.
 func ClassifyRemoteState(before *Snapshot, expectedAfter map[string]any, observed *Snapshot) RemoteState {
-	if observed == nil || before == nil {
+	if observed == nil || before == nil || len(expectedAfter) == 0 {
 		return RemoteUndetermined
-	}
-	if observed.Revision == before.Revision {
-		return RemoteOriginalPresent
-	}
-	// Changes outside the supported mutation fields mean someone else changed
-	// the inbound; this operation does not own them.
-	if err := AssertOnlyAllowedFieldsChanged(before.Raw, observed.Raw); err != nil {
-		return RemoteConflicting
 	}
 	if err := AssertProtectedFieldsPreserved(before.Raw, observed.Raw); err != nil {
 		return RemoteConflicting
 	}
-	if len(unexpectedDifferences(expectedAfter, observed.Raw)) == 0 {
+	if err := assertClientsPreserved(before, observed); err != nil {
+		return RemoteConflicting
+	}
+
+	beforeNV := withoutVolatile(before.Raw)
+	expectedNV := withoutVolatile(expectedAfter)
+	observedNV := withoutVolatile(observed.Raw)
+
+	intended := ChangedFields(beforeNV, expectedNV)
+	if len(intended) == 0 {
+		return RemoteUndetermined
+	}
+	intendedSet := make(map[string]bool, len(intended))
+	for _, f := range intended {
+		intendedSet[f] = true
+	}
+
+	actualChanged := ChangedFields(beforeNV, observedNV)
+	if len(actualChanged) == 0 || observed.Revision == before.Revision {
+		return RemoteOriginalPresent
+	}
+	for _, field := range actualChanged {
+		if !intendedSet[field] {
+			return RemoteConflicting
+		}
+	}
+
+	var atExpected, atBefore, atThird int
+	for _, field := range intended {
+		gotVal, gotOK := observedNV[field]
+		wantVal, wantOK := expectedNV[field]
+		prevVal, prevOK := beforeNV[field]
+		switch {
+		case gotOK == wantOK && equalJSON(gotVal, wantVal):
+			atExpected++
+		case gotOK == prevOK && equalJSON(gotVal, prevVal):
+			atBefore++
+		default:
+			atThird++
+		}
+	}
+
+	if atThird > 0 {
+		return RemoteAmbiguous
+	}
+	if atExpected == len(intended) {
 		return RemoteIntendedPresent
 	}
-	return RemotePartial
+	if atExpected > 0 && atBefore > 0 {
+		return RemotePartial
+	}
+	return RemoteUndetermined
 }
 
 // loadSnapshot unprotects and revalidates the stored before-snapshot.
@@ -105,7 +156,7 @@ func (e *Engine) loadExpectedAfter(op *storage.Operation) (map[string]any, error
 // restoration with an independent read-back.
 //
 // It never reports success when the read-back verification fails.
-func (e *Engine) restoreBefore(ctx context.Context, op *storage.Operation, before *Snapshot) (string, error) {
+func (e *Engine) restoreBefore(ctx context.Context, l *lease, op *storage.Operation, before *Snapshot) (string, error) {
 	if before.ID != op.InboundID {
 		return "", snapshotErr(CodeIdentityMismatch,
 			"snapshot inbound id %d does not match operation inbound %d", before.ID, op.InboundID)
@@ -117,6 +168,9 @@ func (e *Engine) restoreBefore(ctx context.Context, op *storage.Operation, befor
 	var args map[string]any
 	if err := json.Unmarshal(payload, &args); err != nil {
 		return "", snapshotErr(CodeInsufficient, "decode restore payload: %v", err)
+	}
+	if err := e.verifyLease(l); err != nil {
+		return "", err
 	}
 	res, err := e.mcp.CallTool(ctx, e.updateTool(), args)
 	if err != nil {
@@ -176,7 +230,32 @@ func (e *Engine) Rollback(ctx context.Context, ref, actor string) (*storage.Oper
 		return nil, err
 	}
 	defer func() { _ = e.locks.Release(lease) }()
-	if err := e.locks.Verify(lease); err != nil {
+	if err := e.verifyLease(lease); err != nil {
+		return nil, err
+	}
+
+	// Re-read authoritative operation state after acquiring the lease.
+	op, err = e.store.OperationByID(op.OperationID)
+	if err != nil {
+		return nil, err
+	}
+	if op.State == StateRolledBack {
+		return &op, nil
+	}
+	if op.State == StateRollingBack || op.State == StateOutcomeUnknown || op.State == StateReconciling {
+		return nil, snapshotErr(CodeNotPrepared,
+			"operation %s is %s; run 'clivpn remediate reconcile' before requesting another rollback",
+			op.OperationID, op.State)
+	}
+	if op.State != StateApplied && op.State != StateVerificationFailed {
+		return nil, snapshotErr(CodeNotPrepared,
+			"operation %s is %q; only applied operations can be rolled back", op.OperationID, op.State)
+	}
+	before, err = e.loadSnapshot(&op)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.assertInboundAvailable(op.NodeID, op.InboundID); err != nil {
 		return nil, err
 	}
 
@@ -201,6 +280,11 @@ func (e *Engine) Rollback(ctx context.Context, ref, actor string) (*storage.Oper
 			return nil, err
 		}
 		return &op, nil
+	case RemotePartial:
+		if op.State != StateVerificationFailed {
+			return e.quarantine(&op, CodeAmbiguousOwnership,
+				"live configuration diverged partially after apply; automatic rollback refused")
+		}
 	case RemoteConflicting:
 		if err := e.transition(&op, StateConflictDetected, CodeDriftDetected,
 			"live configuration contains changes this operation does not own"); err != nil {
@@ -208,17 +292,20 @@ func (e *Engine) Rollback(ctx context.Context, ref, actor string) (*storage.Oper
 		}
 		return &op, snapshotErr(CodeDriftDetected,
 			"rollback refused: live configuration contains unrelated administrative changes")
+	case RemoteAmbiguous:
+		return e.quarantine(&op, CodeAmbiguousOwnership,
+			"live configuration contains an unexpected value whose ownership cannot be established; no automatic restore")
 	case RemoteUndetermined:
-		if err := e.transition(&op, StateOutcomeUnknown, CodeSnapshotUnavailable, "live state undetermined"); err != nil {
-			return nil, err
-		}
-		return &op, snapshotErr(CodeSnapshotUnavailable, "live state could not be determined")
+		return e.quarantine(&op, CodeSnapshotUnavailable, "live state could not be determined")
 	}
 
+	if err := e.verifyLease(lease); err != nil {
+		return &op, err
+	}
 	if err := e.transition(&op, StateRollingBack, "", "operator rollback"); err != nil {
 		return nil, err
 	}
-	restored, err := e.restoreBefore(ctx, &op, before)
+	restored, err := e.restoreBefore(ctx, lease, &op, before)
 	op.RestoredRevision = restored
 	if err != nil {
 		e.recordError(&op, CodeVerificationFailed, err.Error())

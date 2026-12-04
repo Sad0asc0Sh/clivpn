@@ -42,6 +42,36 @@ func (e *Engine) Execute(ctx context.Context, ref, actor string) (*storage.Opera
 		return nil, err
 	}
 
+	lease, err := e.locks.Acquire(ctx, op.NodeID, op.InboundID, op.OperationID)
+	if err != nil {
+		return &op, err
+	}
+	defer func() { _ = e.locks.Release(lease) }()
+	if err := e.verifyLease(lease); err != nil {
+		return &op, err
+	}
+
+	// Re-read authoritative operation state after acquiring the lease so stale
+	// callers never replay or double-write an already-transitioned operation.
+	fresh, err := e.store.OperationByID(op.OperationID)
+	if err != nil {
+		return &op, err
+	}
+	op = fresh
+	switch {
+	case op.State == StatePrepared:
+		// Proceed below.
+	case op.State == StateApplied || IsTerminal(op.State):
+		return &op, nil
+	default:
+		return e.reconcileWithLease(ctx, lease, op.OperationID, actor)
+	}
+	if err := e.assertNotPaused(ctx); err != nil {
+		return &op, err
+	}
+	if err := e.assertInboundAvailable(op.NodeID, op.InboundID); err != nil {
+		return &op, err
+	}
 	// A prepared operation has a bounded confirmation window.
 	if !op.ExpiresAt.IsZero() && e.clock().After(op.ExpiresAt) {
 		if err := e.transition(&op, StateAborted, CodeOperationExpired,
@@ -50,27 +80,16 @@ func (e *Engine) Execute(ctx context.Context, ref, actor string) (*storage.Opera
 		}
 		return &op, snapshotErr(CodeOperationExpired, "operation %s expired before execution; prepare a fresh operation", op.OperationID)
 	}
-
 	mutation, err := e.mutationFor(op)
 	if err != nil {
 		return &op, err
 	}
-
 	// The stored snapshot must still be intact before it can authorize anything.
 	prepared, err := e.loadSnapshot(&op)
 	if err != nil {
 		if terr := e.transition(&op, StateAborted, CodeRollbackIneligible, err.Error()); terr != nil {
 			return &op, terr
 		}
-		return &op, err
-	}
-
-	lease, err := e.locks.Acquire(ctx, op.NodeID, op.InboundID, op.OperationID)
-	if err != nil {
-		return &op, err
-	}
-	defer func() { _ = e.locks.Release(lease) }()
-	if err := e.locks.Verify(lease); err != nil {
 		return &op, err
 	}
 
@@ -90,13 +109,8 @@ func (e *Engine) Execute(ctx context.Context, ref, actor string) (*storage.Opera
 		return &op, snapshotErr(CodeDriftDetected,
 			"live configuration changed since preparation; a fresh preparation is required")
 	}
-	if err := e.locks.Verify(lease); err != nil {
+	if err := e.verifyLease(lease); err != nil {
 		return &op, err
-	}
-	select {
-	case <-lease.Lost():
-		return &op, snapshotErr(CodeLockNotHeld, "lease was lost during execution")
-	default:
 	}
 
 	// The proposed change must still be valid against the live state.
@@ -123,37 +137,31 @@ func (e *Engine) Execute(ctx context.Context, ref, actor string) (*storage.Opera
 	// The pause state is checked immediately before every new external mutation,
 	// after the durable `applying` state is persisted, so the window between the
 	// operator's confirmation and the transmitted request is as small as
-	// possible.
+	// possible. Reconcile directly using the already-held lease.
 	if err := e.assertNotPaused(ctx); err != nil {
-		// No request has been transmitted, but a durable `applying` record means
-		// the outcome is formally ambiguous, so it is resolved by reading the
-		// live configuration rather than by assumption. Reconciliation needs the
-		// inbound lease, which this call still holds.
 		if terr := e.transition(&op, StateOutcomeUnknown, CodePaused, err.Error()); terr != nil {
 			return &op, terr
 		}
-		if rerr := e.locks.Release(lease); rerr != nil {
-			return &op, rerr
-		}
-		return e.ReconcileOperation(ctx, &op, actor)
+		return e.reconcileWithLease(ctx, lease, op.OperationID, actor)
 	}
 
-	updateErr := e.sendUpdate(ctx, expectedAfter)
+	updateErr := e.sendUpdate(ctx, lease, expectedAfter)
+	if se, ok := updateErr.(*SnapshotError); ok && se.Code == CodeLockNotHeld {
+		_ = e.transition(&op, StateOutcomeUnknown, CodeLockNotHeld, updateErr.Error())
+		return &op, updateErr
+	}
 	if err := e.transition(&op, StateVerifying, "", ""); err != nil {
 		return &op, err
 	}
-	if updateErr != nil {
-		// A timeout or transport error does not prove the remote write failed.
-		// The state is resolved by reading the live configuration, never by
-		// blindly retrying.
-		return e.resolveAfterUpdate(ctx, &op, prepared, live, expectedAfter, mutation, updateErr)
-	}
-	return e.resolveAfterUpdate(ctx, &op, prepared, live, expectedAfter, mutation, nil)
+	return e.resolveAfterUpdate(ctx, lease, &op, prepared, live, expectedAfter, mutation, updateErr)
 }
 
-// sendUpdate transmits the mutation request and classifies the outcome at both
-// the transport and tool layers.
-func (e *Engine) sendUpdate(ctx context.Context, after map[string]any) error {
+// sendUpdate verifies lease ownership and transmits the mutation request,
+// classifying the outcome at both the transport and tool layers.
+func (e *Engine) sendUpdate(ctx context.Context, l *lease, after map[string]any) error {
+	if err := e.verifyLease(l); err != nil {
+		return err
+	}
 	res, err := e.mcp.CallTool(ctx, e.updateTool(), after)
 	if err != nil {
 		if res != nil && res.IsError {
@@ -175,6 +183,7 @@ func (e *Engine) sendUpdate(ctx context.Context, after map[string]any) error {
 // action.
 func (e *Engine) resolveAfterUpdate(
 	ctx context.Context,
+	l *lease,
 	op *storage.Operation,
 	before *Snapshot,
 	live *Snapshot,
@@ -188,7 +197,7 @@ func (e *Engine) resolveAfterUpdate(
 		if terr := e.transition(op, StateOutcomeUnknown, CodeVerificationTimeout, fetchErr.Error()); terr != nil {
 			return op, terr
 		}
-		return e.ReconcileOperation(ctx, op, op.Actor)
+		return e.reconcileWithLease(ctx, l, op.OperationID, op.Actor)
 	}
 
 	if verification.Verified {
@@ -211,7 +220,7 @@ func (e *Engine) resolveAfterUpdate(
 			"live state could not be established after update"); terr != nil {
 			return op, terr
 		}
-		return e.ReconcileOperation(ctx, op, op.Actor)
+		return e.reconcileWithLease(ctx, l, op.OperationID, op.Actor)
 	}
 
 	state := ClassifyRemoteState(before, expectedAfter, observed)
@@ -249,18 +258,29 @@ func (e *Engine) resolveAfterUpdate(
 		return op, snapshotErr(CodeDriftDetected,
 			"verification failed and unrelated administrative changes were detected; no automatic restore")
 
+	case RemoteAmbiguous:
+		if terr := e.transition(op, StateVerificationFailed, CodeAmbiguousOwnership,
+			"live configuration contains an unexpected value whose ownership cannot be established"); terr != nil {
+			return op, terr
+		}
+		return e.quarantine(op, CodeAmbiguousOwnership,
+			"verification failed with an unexpected value; automatic restoration refused")
+
 	case RemotePartial:
-		// This operation owns every observed change, so automatic compensation
-		// is safe.
+		// This operation strictly owns every observed change (subset of exact
+		// intended field values), so automatic compensation is safe.
 		if terr := e.transition(op, StateVerificationFailed, CodeVerificationFailed,
 			fmt.Sprintf("partial mutation detected: %v", verification.Failures)); terr != nil {
 			return op, terr
+		}
+		if err := e.verifyLease(l); err != nil {
+			return e.quarantine(op, CodeLockNotHeld, err.Error())
 		}
 		if terr := e.transition(op, StateRollingBack, CodeAutoRollback,
 			"automatic compensation of a partial mutation"); terr != nil {
 			return op, terr
 		}
-		restored, err := e.restoreBefore(ctx, op, before)
+		restored, err := e.restoreBefore(ctx, l, op, before)
 		op.RestoredRevision = restored
 		if err != nil {
 			if terr := e.transition(op, StateRollbackFailed, CodeVerificationFailed, err.Error()); terr != nil {
@@ -284,7 +304,7 @@ func (e *Engine) resolveAfterUpdate(
 			"remote state could not be classified"); terr != nil {
 			return op, terr
 		}
-		return e.ReconcileOperation(ctx, op, op.Actor)
+		return e.reconcileWithLease(ctx, l, op.OperationID, op.Actor)
 	}
 }
 

@@ -72,6 +72,7 @@ const (
 	CodeNoRemoteChange      = "no_remote_change"
 	CodeAutoRollback        = "automatic_compensation"
 	CodeReconciled          = "reconciled"
+	CodeAmbiguousOwnership  = "ambiguous_remote_ownership"
 )
 
 // MCP is the subset of the MCP client the engine needs (mockable in tests).
