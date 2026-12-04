@@ -403,6 +403,105 @@ func TestReopenAfterMigrationPreservesSafetyRecords(t *testing.T) {
 	}
 }
 
+func TestFreshDatabaseHasMilestone2BenchmarkSchema(t *testing.T) {
+	s := openTest(t)
+	tables := []string{
+		"benchmark_agents",
+		"benchmark_endpoints",
+		"benchmark_jobs",
+		"benchmark_attempts",
+		"benchmark_results",
+		"benchmark_aggregates",
+		"experiment_definitions",
+		"experiment_evaluations",
+		"benchmark_seen_nonces",
+	}
+	forbiddenCols := map[string]bool{
+		"before_json":    true,
+		"after_json":     true,
+		"settings":       true,
+		"streamSettings": true,
+		"clients":        true,
+	}
+	for _, tbl := range tables {
+		cols, err := tableColumns(t, s, tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cols) == 0 {
+			t.Fatalf("benchmark table %q was not created", tbl)
+		}
+		for col := range cols {
+			if forbiddenCols[col] {
+				t.Fatalf("benchmark table %q must not store snapshot/credential column %q", tbl, col)
+			}
+		}
+	}
+	for _, idx := range []string{
+		"idx_bench_agents_token_hash",
+		"idx_bench_jobs_dedupe",
+		"idx_bench_results_isp_time",
+		"idx_bench_attempts_job",
+		"idx_bench_agg_isp_exp",
+		"idx_exp_eval_exp_time",
+		"idx_bench_nonces_exp",
+	} {
+		if !indexExists(t, s, idx) {
+			t.Errorf("benchmark index %q was not created", idx)
+		}
+	}
+}
+
+func TestV140UpgradeToV150PreservesSafetyAndTelemetry(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v140.db")
+	// Start from v1.3.0 seeded DB, migrate via current Open (or simulate v1.4.0 state
+	// by dropping the Milestone 2 tables first), then reopen repeatedly.
+	seedV130Database(t, dbPath)
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	if _, err := s.InsertOperation(Operation{
+		OperationID: "op-v140", CreatedAt: now, UpdatedAt: now,
+		NodeID: "master", InboundID: 1, Action: "ROTATE_PORT", State: StateApplied,
+		BeforeJSON: "enc", BeforeSHA256: "sha", BeforeRevision: "rev",
+		SnapshotSchemaVersion: SnapshotSchemaVersion, SnapshotKeyID: "k1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an existing v1.4.0 database that did not yet have Milestone 2 tables.
+	for _, tbl := range []string{
+		"benchmark_seen_nonces", "experiment_evaluations", "experiment_definitions",
+		"benchmark_aggregates", "benchmark_attempts", "benchmark_results",
+		"benchmark_jobs", "benchmark_endpoints", "benchmark_agents",
+	} {
+		if _, err := s.db.Exec("DROP TABLE IF EXISTS " + tbl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+
+	for i := 0; i < 3; i++ {
+		reopened, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("v1.4.0 -> v1.5.0 open #%d failed: %v", i+1, err)
+		}
+		op, err := reopened.OperationByID("op-v140")
+		if err != nil || op.State != StateApplied {
+			t.Fatalf("v1.4.0 operation lost on open #%d: %+v err=%v", i+1, op, err)
+		}
+		if v, err := reopened.Setting("language"); err != nil || v != "fa" {
+			t.Fatalf("setting lost on open #%d: %q err=%v", i+1, v, err)
+		}
+		cols, err := tableColumns(t, reopened, "benchmark_results")
+		if err != nil || len(cols) == 0 {
+			t.Fatalf("benchmark_results missing on open #%d: err=%v", i+1, err)
+		}
+		reopened.Close()
+	}
+}
+
 func tableColumns(t *testing.T, s *Store, table string) (map[string]bool, error) {
 	t.Helper()
 	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")

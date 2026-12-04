@@ -284,3 +284,38 @@ func TestNodeLabelsConfigAndHelpers(t *testing.T) {
 		t.Fatalf("NodeInboundLabel fallback = %q", got)
 	}
 }
+
+func TestBenchmarkConfigDefaultsDisabledAndSafe(t *testing.T) {
+	def := Default()
+	if def.Benchmark.Enabled || def.Benchmark.Scheduler.Enabled || def.Benchmark.Endpoint.Enabled {
+		t.Fatalf("benchmark subsystem, scheduler, and endpoint must be disabled by default: %+v", def.Benchmark)
+	}
+	if def.Benchmark.RetentionDays != 30 || def.Benchmark.MaxClockSkewSeconds != 120 || def.Benchmark.MaxRequestBytes != 262144 {
+		t.Fatalf("benchmark safety defaults wrong: %+v", def.Benchmark)
+	}
+	if def.Benchmark.Scheduler.MaxConcurrentPerAgent != 1 || def.Benchmark.Scheduler.GlobalDailyMB != 2048 {
+		t.Fatalf("scheduler defaults wrong: %+v", def.Benchmark.Scheduler)
+	}
+	if def.Benchmark.Endpoint.Listen != "127.0.0.1:9444" || def.Benchmark.Endpoint.MaxConcurrency != 4 {
+		t.Fatalf("endpoint defaults wrong: %+v", def.Benchmark.Endpoint)
+	}
+
+	path := filepath.Join(t.TempDir(), "bench.yaml")
+	yaml := "mode: panel\nbenchmark:\n  endpoint:\n    listen: \"9555\"\noptimizer:\n  auto_apply: true\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Optimizer.AutoApply {
+		t.Fatal("optimizer auto_apply must remain forced false")
+	}
+	if loaded.Benchmark.Enabled || loaded.Benchmark.Scheduler.Enabled {
+		t.Fatal("omitted benchmark and scheduler flags must remain disabled")
+	}
+	if loaded.Benchmark.Endpoint.Listen != ":9555" {
+		t.Fatalf("endpoint bare port not normalized: %q", loaded.Benchmark.Endpoint.Listen)
+	}
+}

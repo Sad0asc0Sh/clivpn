@@ -127,15 +127,53 @@ type OptimizerRankingConfig struct {
 
 // OptimizerConfig configures the offline AIO evaluation engine.
 //
-// Milestone 1 ships the evaluation engine in read-only shadow mode only:
-// `enabled` and `auto_apply` must remain false, and no code path can apply an
-// evaluation result to a production inbound.
+// Milestone 2 extends this with read-only shadow benchmark measurement:
+// `enabled` and `auto_apply` remain disabled by default, and `auto_apply` is
+// forced false at load time.
 type OptimizerConfig struct {
 	Enabled   bool                   `yaml:"enabled"`
-	Mode      string                 `yaml:"mode"`       // shadow only in v1.4.0
+	Mode      string                 `yaml:"mode"`       // shadow only in v1.5.0
 	AutoApply bool                   `yaml:"auto_apply"` // MUST stay false
 	Policy    OptimizerPolicyConfig  `yaml:"policy"`
 	Ranking   OptimizerRankingConfig `yaml:"ranking"`
+}
+
+// BenchmarkSchedulerConfig controls bounded active benchmark scheduling.
+// The scheduler is disabled by default and carries zero mutation privileges.
+type BenchmarkSchedulerConfig struct {
+	Enabled                  bool `yaml:"enabled"`
+	MaxConcurrentPerAgent    int  `yaml:"max_concurrent_per_agent"`
+	MaxConcurrentPerEndpoint int  `yaml:"max_concurrent_per_endpoint"`
+	MaxConcurrentGlobal      int  `yaml:"max_concurrent_global"`
+	PerAgentDailyMB          int  `yaml:"per_agent_daily_mb"`
+	PerNodeDailyMB           int  `yaml:"per_node_daily_mb"`
+	GlobalDailyMB            int  `yaml:"global_daily_mb"`
+	JobTimeoutSeconds        int  `yaml:"job_timeout_seconds"`
+	MaxRetries               int  `yaml:"max_retries"`
+}
+
+// BenchmarkEndpointConfig configures the optional controlled benchmark endpoint.
+type BenchmarkEndpointConfig struct {
+	Enabled         bool     `yaml:"enabled"`
+	Listen          string   `yaml:"listen"`
+	EndpointID      string   `yaml:"endpoint_id,omitempty"`
+	TokenHashes     []string `yaml:"token_hashes,omitempty"`
+	MaxConcurrency  int      `yaml:"max_concurrency"`
+	MaxDownloadMB   int      `yaml:"max_download_mb"`
+	MaxUploadMB     int      `yaml:"max_upload_mb"`
+	DailyBudgetMB   int      `yaml:"daily_budget_mb"`
+	RateLimitPerMin int      `yaml:"rate_limit_per_min"`
+}
+
+// BenchmarkConfig configures the read-only Milestone 2 measurement foundation.
+type BenchmarkConfig struct {
+	Enabled              bool                     `yaml:"enabled"`
+	RetentionDays        int                      `yaml:"retention_days"`
+	MaxClockSkewSeconds  int                      `yaml:"max_clock_skew_seconds"`
+	MaxRequestBytes      int                      `yaml:"max_request_bytes"`
+	AgentRateLimitPerMin int                      `yaml:"agent_rate_limit_per_min"`
+	Scheduler            BenchmarkSchedulerConfig `yaml:"scheduler"`
+	Endpoint             BenchmarkEndpointConfig  `yaml:"endpoint"`
 }
 
 // UpdateConfig controls the GitHub-release self-updater.
@@ -160,6 +198,7 @@ type Config struct {
 	AI          AIConfig          `yaml:"ai"`
 	Remediation RemediationConfig `yaml:"remediation"`
 	Optimizer   OptimizerConfig   `yaml:"optimizer"`
+	Benchmark   BenchmarkConfig   `yaml:"benchmark"`
 	Update      UpdateConfig      `yaml:"update"`
 }
 
@@ -249,6 +288,33 @@ func Default() *Config {
 				Jitter:         0.05,
 			},
 		},
+		Benchmark: BenchmarkConfig{
+			Enabled:              false,
+			RetentionDays:        30,
+			MaxClockSkewSeconds:  120,
+			MaxRequestBytes:      262144,
+			AgentRateLimitPerMin: 60,
+			Scheduler: BenchmarkSchedulerConfig{
+				Enabled:                  false,
+				MaxConcurrentPerAgent:    1,
+				MaxConcurrentPerEndpoint: 2,
+				MaxConcurrentGlobal:      4,
+				PerAgentDailyMB:          256,
+				PerNodeDailyMB:           512,
+				GlobalDailyMB:            2048,
+				JobTimeoutSeconds:        120,
+				MaxRetries:               2,
+			},
+			Endpoint: BenchmarkEndpointConfig{
+				Enabled:         false,
+				Listen:          "127.0.0.1:9444",
+				MaxConcurrency:  4,
+				MaxDownloadMB:   64,
+				MaxUploadMB:     64,
+				DailyBudgetMB:   2048,
+				RateLimitPerMin: 120,
+			},
+		},
 		Update: UpdateConfig{Repo: "sad0asc0sh/clivpn", AutoCheck: true},
 	}
 }
@@ -330,6 +396,61 @@ func Load(path string) (*Config, error) {
 		cfg.Optimizer.Mode = "shadow"
 	}
 	cfg.Optimizer.AutoApply = false
+	if cfg.Benchmark.RetentionDays <= 0 {
+		cfg.Benchmark.RetentionDays = 30
+	}
+	if cfg.Benchmark.MaxClockSkewSeconds <= 0 {
+		cfg.Benchmark.MaxClockSkewSeconds = 120
+	}
+	if cfg.Benchmark.MaxRequestBytes <= 0 {
+		cfg.Benchmark.MaxRequestBytes = 262144
+	}
+	if cfg.Benchmark.AgentRateLimitPerMin <= 0 {
+		cfg.Benchmark.AgentRateLimitPerMin = 60
+	}
+	if cfg.Benchmark.Scheduler.MaxConcurrentPerAgent <= 0 {
+		cfg.Benchmark.Scheduler.MaxConcurrentPerAgent = 1
+	}
+	if cfg.Benchmark.Scheduler.MaxConcurrentPerEndpoint <= 0 {
+		cfg.Benchmark.Scheduler.MaxConcurrentPerEndpoint = 2
+	}
+	if cfg.Benchmark.Scheduler.MaxConcurrentGlobal <= 0 {
+		cfg.Benchmark.Scheduler.MaxConcurrentGlobal = 4
+	}
+	if cfg.Benchmark.Scheduler.PerAgentDailyMB <= 0 {
+		cfg.Benchmark.Scheduler.PerAgentDailyMB = 256
+	}
+	if cfg.Benchmark.Scheduler.PerNodeDailyMB <= 0 {
+		cfg.Benchmark.Scheduler.PerNodeDailyMB = 512
+	}
+	if cfg.Benchmark.Scheduler.GlobalDailyMB <= 0 {
+		cfg.Benchmark.Scheduler.GlobalDailyMB = 2048
+	}
+	if cfg.Benchmark.Scheduler.JobTimeoutSeconds <= 0 {
+		cfg.Benchmark.Scheduler.JobTimeoutSeconds = 120
+	}
+	if cfg.Benchmark.Scheduler.MaxRetries < 0 {
+		cfg.Benchmark.Scheduler.MaxRetries = 0
+	}
+	if strings.TrimSpace(cfg.Benchmark.Endpoint.Listen) == "" {
+		cfg.Benchmark.Endpoint.Listen = "127.0.0.1:9444"
+	}
+	cfg.Benchmark.Endpoint.Listen = normalizeListenAddr(cfg.Benchmark.Endpoint.Listen)
+	if cfg.Benchmark.Endpoint.MaxConcurrency <= 0 {
+		cfg.Benchmark.Endpoint.MaxConcurrency = 4
+	}
+	if cfg.Benchmark.Endpoint.MaxDownloadMB <= 0 {
+		cfg.Benchmark.Endpoint.MaxDownloadMB = 64
+	}
+	if cfg.Benchmark.Endpoint.MaxUploadMB <= 0 {
+		cfg.Benchmark.Endpoint.MaxUploadMB = 64
+	}
+	if cfg.Benchmark.Endpoint.DailyBudgetMB <= 0 {
+		cfg.Benchmark.Endpoint.DailyBudgetMB = 2048
+	}
+	if cfg.Benchmark.Endpoint.RateLimitPerMin <= 0 {
+		cfg.Benchmark.Endpoint.RateLimitPerMin = 120
+	}
 	cfg.Panel.Listen = normalizeListenAddr(cfg.Panel.Listen)
 	cfg.SubProxy.ListenAddr = normalizeListenAddr(cfg.SubProxy.ListenAddr)
 	if len(cfg.Collector.TargetCountries) > 0 {
