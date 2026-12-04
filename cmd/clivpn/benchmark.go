@@ -43,6 +43,12 @@ func dispatchAIOCommand(out io.Writer, sub string, args []string) error {
 		return runAIOEndpoint(out, args)
 	case "experiment":
 		return runAIOExperiment(out, args)
+	case "capability":
+		return runAIOCapability(out, args)
+	case "profile":
+		return runAIOProfile(out, args)
+	case "lab":
+		return runAIOLab(out, args)
 	default:
 		return fmt.Errorf("unknown aio subcommand %q", sub)
 	}
@@ -111,31 +117,50 @@ func runAIOStatus(out io.Writer, args []string) error {
 	activeJobs, _ := st.ActiveBenchmarkJobs()
 	pausedVal, _ := st.Setting("benchmark_paused")
 	used24h, _ := st.BenchmarkBytesUsedSince("", "", now.Add(-24*time.Hour))
+	invs, _ := st.ListCoreInventory()
+	labProfs, _ := st.ListLabProfiles()
+	labRuns, _ := st.ListLabRuns("", 50)
 
 	payload := struct {
-		ReadOnly             bool  `json:"read_only"`
-		AutoApply            bool  `json:"auto_apply"`
-		DeploymentAuthorized bool  `json:"deployment_authorized"`
-		BenchmarkEnabled     bool  `json:"benchmark_enabled"`
-		SchedulerEnabled     bool  `json:"scheduler_enabled"`
-		SchedulerPaused      bool  `json:"scheduler_paused"`
-		RegisteredAgents     int   `json:"registered_agents"`
-		Endpoints            int   `json:"endpoints"`
-		ActiveJobs           int   `json:"active_jobs"`
-		Aggregates           int   `json:"aggregates"`
-		BytesUsed24h         int64 `json:"bytes_used_24h"`
+		ReadOnly                 bool   `json:"read_only"`
+		AutoApply                bool   `json:"auto_apply"`
+		DeploymentAuthorized     bool   `json:"deployment_authorized"`
+		BenchmarkEnabled         bool   `json:"benchmark_enabled"`
+		SchedulerEnabled         bool   `json:"scheduler_enabled"`
+		SchedulerPaused          bool   `json:"scheduler_paused"`
+		RegisteredAgents         int    `json:"registered_agents"`
+		Endpoints                int    `json:"endpoints"`
+		ActiveJobs               int    `json:"active_jobs"`
+		Aggregates               int    `json:"aggregates"`
+		BytesUsed24h             int64  `json:"bytes_used_24h"`
+		CapabilityEnabled        bool   `json:"capability_enabled"`
+		CapabilityDiscoveryMode  string `json:"capability_discovery_mode"`
+		LabEnabled               bool   `json:"lab_enabled"`
+		LabMode                  string `json:"lab_mode"`
+		LabAllowProductionAccess bool   `json:"lab_allow_production_access"`
+		CoreInventories          int    `json:"core_inventories"`
+		LabProfiles              int    `json:"lab_profiles"`
+		LabRuns                  int    `json:"lab_runs"`
 	}{
-		ReadOnly:             true,
-		AutoApply:            cfg.Optimizer.AutoApply,
-		DeploymentAuthorized: false,
-		BenchmarkEnabled:     cfg.Benchmark.Enabled,
-		SchedulerEnabled:     cfg.Benchmark.Scheduler.Enabled,
-		SchedulerPaused:      strings.TrimSpace(pausedVal) == "1",
-		RegisteredAgents:     len(agents),
-		Endpoints:            len(endpoints),
-		ActiveJobs:           len(activeJobs),
-		Aggregates:           len(aggs),
-		BytesUsed24h:         used24h,
+		ReadOnly:                 true,
+		AutoApply:                cfg.Optimizer.AutoApply,
+		DeploymentAuthorized:     false,
+		BenchmarkEnabled:         cfg.Benchmark.Enabled,
+		SchedulerEnabled:         cfg.Benchmark.Scheduler.Enabled,
+		SchedulerPaused:          strings.TrimSpace(pausedVal) == "1",
+		RegisteredAgents:         len(agents),
+		Endpoints:                len(endpoints),
+		ActiveJobs:               len(activeJobs),
+		Aggregates:               len(aggs),
+		BytesUsed24h:             used24h,
+		CapabilityEnabled:        cfg.Capability.Enabled,
+		CapabilityDiscoveryMode:  cfg.Capability.DiscoveryMode,
+		LabEnabled:               cfg.Lab.Enabled,
+		LabMode:                  cfg.Lab.Mode,
+		LabAllowProductionAccess: false,
+		CoreInventories:          len(invs),
+		LabProfiles:              len(labProfs),
+		LabRuns:                  len(labRuns),
 	}
 	if *asJSON {
 		return writeJSONOut(out, payload)

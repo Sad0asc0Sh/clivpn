@@ -208,11 +208,11 @@ func Matrix(cells []storage.Cell, labels ...map[string]string) string {
 		}
 	}
 	type matrixRow struct {
-		ispLabel                                               string
-		route                                                  string
-		badge, color                                           string
-		success, p50, retrans, upRetrans, throttle, score      float64
-		goodput, upGoodput                                     string
+		ispLabel                                          string
+		route                                             string
+		badge, color                                      string
+		success, p50, retrans, upRetrans, throttle, score float64
+		goodput, upGoodput                                string
 	}
 	rows := make([]matrixRow, 0, len(cells))
 	for _, c := range cells {
@@ -352,7 +352,7 @@ func BuildSpeedRows(cells []storage.Cell, inbounds []storage.Inbound) []SpeedRow
 			NodeID: c.NodeID, InboundID: c.InboundID,
 			Protocol: c.Protocol, Transport: c.Transport, Security: sec,
 			ActiveFlows: c.ActiveFlows,
-			Success: s, P50: c.P50, P95: c.P95, EarlyDrop: e,
+			Success:     s, P50: c.P50, P95: c.P95, EarlyDrop: e,
 			RetransPct: r, UpRetransPct: ur,
 			ThrottlePct: th, UpThrottlePct: uth,
 			GoodputKBps: c.GoodputKBps, UpGoodputKBps: c.UpGoodputKBps,

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
@@ -20,38 +21,44 @@ import (
 // JobSpec is the panel-issued specification for one predefined benchmark job.
 // Arbitrary shell commands or destination URLs are structurally disallowed.
 type JobSpec struct {
-	JobID           string                   `json:"job_id"`
-	AgentID         string                   `json:"agent_id"`
-	EndpointID      string                   `json:"endpoint_id"`
-	JobKind         benchmark.JobKind        `json:"job_kind"`
-	WorkloadID      string                   `json:"workload_id"`
-	WorkloadVersion string                   `json:"workload_version"`
-	Params          benchmark.JobParams      `json:"params"`
-	ByteBudget      int64                    `json:"byte_budget,omitempty"`
-	NodeID          string                   `json:"node_id,omitempty"`
-	InboundID       int                      `json:"inbound_id,omitempty"`
-	ConfigRevision  string                   `json:"config_revision,omitempty"`
-	Protocol        string                   `json:"protocol,omitempty"`
-	Transport       string                   `json:"transport,omitempty"`
-	Security        string                   `json:"security,omitempty"`
-	CoreVersion     string                   `json:"core_version,omitempty"`
-	ClientVersion   string                   `json:"client_version,omitempty"`
-	Region          string                   `json:"region,omitempty"`
-	AccessType      benchmark.AccessType     `json:"access_type,omitempty"`
-	ExperimentID    string                   `json:"experiment_id,omitempty"`
-	ExperimentArm   string                   `json:"experiment_arm,omitempty"`
-	PairID          string                   `json:"pair_id,omitempty"`
-	EvidenceSource  benchmark.EvidenceSource `json:"evidence_source,omitempty"`
+	JobID                string                       `json:"job_id"`
+	LeaseToken           string                       `json:"lease_token,omitempty"`
+	AgentID              string                       `json:"agent_id"`
+	EndpointID           string                       `json:"endpoint_id"`
+	JobKind              benchmark.JobKind            `json:"job_kind"`
+	WorkloadID           string                       `json:"workload_id"`
+	WorkloadVersion      string                       `json:"workload_version"`
+	Params               benchmark.JobParams          `json:"params"`
+	ByteBudget           int64                        `json:"byte_budget,omitempty"`
+	NodeID               string                       `json:"node_id,omitempty"`
+	InboundID            int                          `json:"inbound_id,omitempty"`
+	ConfigRevision       string                       `json:"config_revision,omitempty"`
+	Protocol             string                       `json:"protocol,omitempty"`
+	Transport            string                       `json:"transport,omitempty"`
+	Security             string                       `json:"security,omitempty"`
+	CoreVersion          string                       `json:"core_version,omitempty"`
+	ClientVersion        string                       `json:"client_version,omitempty"`
+	Region               string                       `json:"region,omitempty"`
+	AccessType           benchmark.AccessType         `json:"access_type,omitempty"`
+	PathClassification   benchmark.PathClassification `json:"path_classification,omitempty"`
+	AgentNetworkIdentity string                       `json:"agent_network_identity,omitempty"`
+	CorroborationToken   string                       `json:"corroboration_token,omitempty"`
+	ExperimentID         string                       `json:"experiment_id,omitempty"`
+	ExperimentArm        string                       `json:"experiment_arm,omitempty"`
+	PairID               string                       `json:"pair_id,omitempty"`
+	EvidenceSource       benchmark.EvidenceSource     `json:"evidence_source,omitempty"`
 }
 
 // RunnerConfig bounds what endpoints and resources a Runner may touch.
 type RunnerConfig struct {
-	Allowlist     *endpoint.Allowlist
-	EndpointToken string
-	HTTPClient    *http.Client
-	AgentVersion  string
-	MaxJobBytes   int64
-	Now           func() time.Time
+	Allowlist            *endpoint.Allowlist
+	EndpointToken        string
+	HTTPClient           *http.Client
+	AgentVersion         string
+	MaxJobBytes          int64
+	PathClassification   benchmark.PathClassification
+	AgentNetworkIdentity string
+	Now                  func() time.Time
 }
 
 // Runner executes predefined, bounded benchmark workloads strictly against an
@@ -129,12 +136,9 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 	}
 	_ = epURL
 
-	timeout := time.Duration(spec.Params.TimeoutMs) * time.Millisecond
+	timeout := benchmark.SafeDurationMs(spec.Params.TimeoutMs, 5*time.Minute)
 	if timeout <= 0 {
 		timeout = 60 * time.Second
-	}
-	if timeout > 5*time.Minute {
-		timeout = 5 * time.Minute
 	}
 	jobCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -157,12 +161,6 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 	if epEntry.MaxUploadBytes > 0 && ulBytes > epEntry.MaxUploadBytes {
 		return benchmark.ResultSubmission{}, fmt.Errorf("requested upload_bytes %d exceeds endpoint max %d", ulBytes, epEntry.MaxUploadBytes)
 	}
-	if dlBytes+ulBytes > r.cfg.MaxJobBytes {
-		return benchmark.ResultSubmission{}, fmt.Errorf("requested bytes %d exceed agent max_job_bytes %d", dlBytes+ulBytes, r.cfg.MaxJobBytes)
-	}
-	if spec.ByteBudget > 0 && dlBytes+ulBytes > spec.ByteBudget {
-		return benchmark.ResultSubmission{}, fmt.Errorf("requested bytes %d exceed job byte_budget %d", dlBytes+ulBytes, spec.ByteBudget)
-	}
 
 	probeCount := spec.Params.ProbeCount
 	if probeCount <= 0 {
@@ -174,6 +172,39 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 	}
 	if probeCount > 100 {
 		probeCount = 100
+	}
+
+	var estWarmupBytes int64
+	if (spec.JobKind == benchmark.JobDownload || spec.JobKind == benchmark.JobCombinedSpeed) && dlBytes > 0 && spec.Params.WarmupMs > 0 {
+		wb := dlBytes / 8
+		if wb > 256<<10 {
+			wb = 256 << 10
+		}
+		if wb > 4096 {
+			estWarmupBytes = wb
+		}
+	}
+	plannedProbes := 0
+	if spec.JobKind == benchmark.JobRTT || spec.JobKind == benchmark.JobCombinedSpeed || spec.JobKind == benchmark.JobGamingQuality {
+		plannedProbes += probeCount
+	}
+	if spec.Params.MeasureLoadedRTT && (dlBytes > 0 || ulBytes > 0) {
+		plannedProbes += 16
+	}
+	estProbeBytes, okProbe := benchmark.SafeMulInt64(int64(plannedProbes), benchmark.ApproxProbeBytesPerRTT)
+	totalTransferReq, okXfer := benchmark.SafeAddInt64(dlBytes, ulBytes)
+	totalWithWarmup, okWarm := benchmark.SafeAddInt64(totalTransferReq, estWarmupBytes)
+	totalPlannedBytes, okAll := benchmark.SafeAddInt64(totalWithWarmup, estProbeBytes)
+	if !okProbe || !okXfer || !okWarm || !okAll {
+		return benchmark.ResultSubmission{}, fmt.Errorf("requested benchmark byte budget overflow")
+	}
+	if totalPlannedBytes > r.cfg.MaxJobBytes {
+		return benchmark.ResultSubmission{}, fmt.Errorf("requested bytes %d (incl warmup=%d probes=%d) exceed agent max_job_bytes %d",
+			totalPlannedBytes, estWarmupBytes, estProbeBytes, r.cfg.MaxJobBytes)
+	}
+	if spec.ByteBudget > 0 && totalPlannedBytes > spec.ByteBudget {
+		return benchmark.ResultSubmission{}, fmt.Errorf("requested bytes %d (incl warmup=%d probes=%d) exceed job byte_budget %d",
+			totalPlannedBytes, estWarmupBytes, estProbeBytes, spec.ByteBudget)
 	}
 
 	workloadVer := strings.TrimSpace(spec.WorkloadVersion)
@@ -191,19 +222,23 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 
 	winStart := r.nowFn().UTC()
 	var (
-		mu          sync.Mutex
-		attempts    []benchmark.AttemptRecord
-		connectMs   []float64
-		rttSamples  []float64
-		loadedRTT   []float64
-		dlAttBytes  int64
-		dlXferBytes int64
-		dlDur       time.Duration
-		ulAttBytes  int64
-		ulXferBytes int64
-		ulDur       time.Duration
-		seq         int
-		cancelWhy   string
+		mu                 sync.Mutex
+		attempts           []benchmark.AttemptRecord
+		connectMs          []float64
+		rttSamples         []float64
+		loadedRTT          []float64
+		dlAttBytes         int64
+		dlXferBytes        int64
+		dlDur              time.Duration
+		ulAttBytes         int64
+		ulXferBytes        int64
+		ulDur              time.Duration
+		warmupBytes        int64
+		probeBytes         int64
+		interruptedBytes   int64
+		endpointInstanceID string
+		seq                int
+		cancelWhy          string
 	)
 	recordAttempt := func(rec benchmark.AttemptRecord) {
 		mu.Lock()
@@ -221,6 +256,17 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 			connectMs = append(connectMs, ms)
 			mu.Unlock()
 		}
+	}
+	recordInstance := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		mu.Lock()
+		if endpointInstanceID == "" {
+			endpointInstanceID = id
+		}
+		mu.Unlock()
 	}
 
 	runRTTProbe := func(isLoaded bool) {
@@ -259,7 +305,9 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 			} else if errors.Is(err, context.Canceled) {
 				rec.Interrupted = true
 				rec.ErrorCode = "canceled"
+				mu.Lock()
 				cancelWhy = "context_canceled"
+				mu.Unlock()
 			} else {
 				rec.ConnectFailed = true
 				rec.ErrorCode = "transport_error"
@@ -267,8 +315,16 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 			recordAttempt(rec)
 			return
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		recordInstance(resp.Header.Get(endpoint.HeaderEndpointInstance))
+		readN, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
+		probeCost := benchmark.ApproxProbeBytesPerRTT
+		if readN > probeCost {
+			probeCost = readN
+		}
+		mu.Lock()
+		probeBytes, _ = benchmark.SafeAddInt64(probeBytes, probeCost)
+		mu.Unlock()
 		if resp.StatusCode != http.StatusOK {
 			rec.ErrorCode = fmt.Sprintf("http_%d", resp.StatusCode)
 			recordAttempt(rec)
@@ -277,6 +333,7 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		rttMs := float64(elapsed.Microseconds()) / 1000.0
 		rec.RTTMs = rttMs
 		rec.Succeeded = true
+		rec.TransferredBytes = readN
 		recordAttempt(rec)
 		mu.Lock()
 		if isLoaded {
@@ -332,16 +389,12 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		}
 	}
 
-	// 2. Download phase (warmup discarded from steady-state goodput).
+	// 2. Download phase (warmup accounted separately & discarded from steady-state goodput).
 	if (spec.JobKind == benchmark.JobDownload || spec.JobKind == benchmark.JobCombinedSpeed) && dlBytes > 0 && jobCtx.Err() == nil {
-		if spec.Params.WarmupMs > 0 {
-			warmupBytes := dlBytes / 8
-			if warmupBytes > 256<<10 {
-				warmupBytes = 256 << 10
-			}
-			if warmupBytes > 4096 {
-				_, _, _ = r.singleDownload(jobCtx, spec.EndpointID, warmupBytes)
-			}
+		if estWarmupBytes > 0 {
+			gotW, _, wInst, _ := r.singleDownload(jobCtx, spec.EndpointID, estWarmupBytes)
+			recordInstance(wInst)
+			warmupBytes, _ = benchmark.SafeAddInt64(warmupBytes, gotW)
 		}
 		startLoadedProber()
 		dlStart := r.nowFn()
@@ -359,7 +412,8 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 			wg.Add(1)
 			go func(n int64) {
 				defer wg.Done()
-				got, dialMs, dErr := r.singleDownload(jobCtx, spec.EndpointID, n)
+				got, dialMs, instID, dErr := r.singleDownload(jobCtx, spec.EndpointID, n)
+				recordInstance(instID)
 				if dialMs >= 0 {
 					recordConnect(dialMs)
 				}
@@ -392,14 +446,20 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 				}
 				mu.Lock()
 				dlAttBytes += n
-				dlXferBytes += got
+				if rec.Succeeded {
+					dlXferBytes += got
+				} else if got > 0 {
+					interruptedBytes, _ = benchmark.SafeAddInt64(interruptedBytes, got)
+				}
 				mu.Unlock()
 				recordAttempt(rec)
 			}(want)
 		}
 		wg.Wait()
 		stopLoadedProber()
-		dlDur = normalizeTransferDuration(r.nowFn().Sub(dlStart), dlXferBytes)
+		if dlXferBytes > 0 {
+			dlDur = normalizeTransferDuration(r.nowFn().Sub(dlStart), dlXferBytes)
+		}
 	}
 
 	// 3. Upload phase.
@@ -420,7 +480,8 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 			wg.Add(1)
 			go func(n int64) {
 				defer wg.Done()
-				confirmed, dialMs, uErr := r.singleUpload(jobCtx, spec.EndpointID, n)
+				confirmed, written, dialMs, instID, uErr := r.singleUpload(jobCtx, spec.EndpointID, n)
+				recordInstance(instID)
 				if dialMs >= 0 {
 					recordConnect(dialMs)
 				}
@@ -450,14 +511,26 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 				}
 				mu.Lock()
 				ulAttBytes += n
-				ulXferBytes += confirmed
+				if rec.Succeeded {
+					ulXferBytes += confirmed
+				} else {
+					partial := confirmed
+					if written > partial {
+						partial = written
+					}
+					if partial > 0 {
+						interruptedBytes, _ = benchmark.SafeAddInt64(interruptedBytes, partial)
+					}
+				}
 				mu.Unlock()
 				recordAttempt(rec)
 			}(want)
 		}
 		wg.Wait()
 		stopLoadedProber()
-		ulDur = normalizeTransferDuration(r.nowFn().Sub(ulStart), ulXferBytes)
+		if ulXferBytes > 0 {
+			ulDur = normalizeTransferDuration(r.nowFn().Sub(ulStart), ulXferBytes)
+		}
 	}
 
 	winEnd := r.nowFn().UTC()
@@ -488,37 +561,64 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 	authRel, _ := benchmark.ComputeReliability(totAtt, totSucc, totFail, totTO, totConnFail, totInt, totComp)
 	dlDurMs := dlDur.Milliseconds()
 	ulDurMs := ulDur.Milliseconds()
-	dlMetric := benchmark.ComputeGoodputMetric(dlAttBytes, dlXferBytes, time.Duration(dlDurMs)*time.Millisecond, "download_not_measured")
-	ulMetric := benchmark.ComputeGoodputMetric(ulAttBytes, ulXferBytes, time.Duration(ulDurMs)*time.Millisecond, "upload_not_measured")
+	dlMetric := benchmark.ComputeGoodputMetric(dlAttBytes, dlXferBytes, benchmark.SafeDurationMs(dlDurMs, 24*time.Hour), "download_not_measured")
+	ulMetric := benchmark.ComputeGoodputMetric(ulAttBytes, ulXferBytes, benchmark.SafeDurationMs(ulDurMs, 24*time.Hour), "upload_not_measured")
 	lat := benchmark.ComputeLatencyStats(connectMs, rttSamples, loadedRTT)
 
 	if cancelWhy == "" && jobCtx.Err() != nil {
 		cancelWhy = contextErrReason(jobCtx.Err())
 	}
 
+	pathClass := spec.PathClassification
+	if pathClass == "" {
+		pathClass = r.cfg.PathClassification
+	}
+	if pathClass == "" {
+		pathClass = benchmark.PathUnverified
+	}
+	if endpointInstanceID != "" && spec.CorroborationToken == "" && pathClass == benchmark.PathOperatorAttested {
+		pathClass = benchmark.PathIndependentlyCorroborated
+	}
+
+	destIdent := epURL.Host
+	if h := epURL.Hostname(); net.ParseIP(h) != nil {
+		if p := epURL.Port(); p != "" {
+			destIdent = fmt.Sprintf("endpoint:%s:%s", spec.EndpointID, p)
+		} else {
+			destIdent = "endpoint:" + spec.EndpointID
+		}
+	}
+
 	sub := benchmark.ResultSubmission{
-		SchemaVersion:   benchmark.ResultSchemaVersion,
-		ResultID:        resID,
-		JobID:           spec.JobID,
-		AgentID:         spec.AgentID,
-		EndpointID:      spec.EndpointID,
-		EvidenceSource:  src,
-		GoodputKind:     benchmark.GoodputApplication,
-		NodeID:          spec.NodeID,
-		InboundID:       spec.InboundID,
-		ConfigRevision:  spec.ConfigRevision,
-		Protocol:        spec.Protocol,
-		Transport:       spec.Transport,
-		Security:        spec.Security,
-		CoreVersion:     spec.CoreVersion,
-		ClientVersion:   firstNonEmpty(spec.ClientVersion, r.cfg.AgentVersion),
-		WorkloadID:      spec.WorkloadID,
-		WorkloadVersion: workloadVer,
-		Region:          spec.Region,
-		AccessType:      spec.AccessType,
-		ExperimentID:    spec.ExperimentID,
-		ExperimentArm:   spec.ExperimentArm,
-		PairID:          spec.PairID,
+		SchemaVersion:        benchmark.ResultSchemaVersion,
+		ResultID:             resID,
+		JobID:                spec.JobID,
+		LeaseToken:           spec.LeaseToken,
+		AgentID:              spec.AgentID,
+		EndpointID:           spec.EndpointID,
+		EvidenceSource:       src,
+		GoodputKind:          benchmark.GoodputApplication,
+		PathClassification:   pathClass,
+		AgentNetworkIdentity: firstNonEmpty(spec.AgentNetworkIdentity, r.cfg.AgentNetworkIdentity),
+		DestinationIdentity:  destIdent,
+		EndpointInstanceID:   endpointInstanceID,
+		ConnectionContext:    fmt.Sprintf("tls_http:%s", epURL.Scheme),
+		CorroborationToken:   spec.CorroborationToken,
+		NodeID:               spec.NodeID,
+		InboundID:            spec.InboundID,
+		ConfigRevision:       spec.ConfigRevision,
+		Protocol:             spec.Protocol,
+		Transport:            spec.Transport,
+		Security:             spec.Security,
+		CoreVersion:          spec.CoreVersion,
+		ClientVersion:        firstNonEmpty(spec.ClientVersion, r.cfg.AgentVersion),
+		WorkloadID:           spec.WorkloadID,
+		WorkloadVersion:      workloadVer,
+		Region:               spec.Region,
+		AccessType:           spec.AccessType,
+		ExperimentID:         spec.ExperimentID,
+		ExperimentArm:        spec.ExperimentArm,
+		PairID:               spec.PairID,
 
 		MeasuredAt:   winEnd,
 		WindowStart:  winStart,
@@ -547,6 +647,10 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		ULDurationMs:       ulDurMs,
 		ULGoodputMbps:      ulMetric,
 
+		WarmupBytes:      warmupBytes,
+		ProbeBytes:       probeBytes,
+		InterruptedBytes: interruptedBytes,
+
 		ConnectMs:          lat.ConnectMs,
 		RTTP50Ms:           lat.P50Ms,
 		RTTP95Ms:           lat.P95Ms,
@@ -557,6 +661,11 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		PacketLossRate:     lat.PacketLossRate,
 		RetransmissionRate: lat.RetransmissionRate,
 		AttemptRecords:     attempts,
+	}
+	if appTot, ok := benchmark.TotalAccountedAppBytes(sub); ok && appTot > 0 {
+		if wb, ok := benchmark.EstimateWireBytes(appTot, totAtt); ok {
+			sub.EstimatedWireBytes = wb
+		}
 	}
 	sub.PayloadSHA256 = sub.CanonicalPayloadHash()
 	return sub, nil
@@ -607,10 +716,10 @@ func (r *Runner) setEndpointAuth(req *http.Request) {
 	}
 }
 
-func (r *Runner) singleDownload(ctx context.Context, endpointID string, numBytes int64) (int64, float64, error) {
+func (r *Runner) singleDownload(ctx context.Context, endpointID string, numBytes int64) (int64, float64, string, error) {
 	u, _, err := r.cfg.Allowlist.Resolve(endpointID, endpoint.PathDownload)
 	if err != nil {
-		return 0, -1, err
+		return 0, -1, "", err
 	}
 	q := u.Query()
 	q.Set("bytes", fmt.Sprintf("%d", numBytes))
@@ -619,68 +728,71 @@ func (r *Runner) singleDownload(ctx context.Context, endpointID string, numBytes
 	trace, ct := newConnectTrace(r.nowFn)
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, u.String(), nil)
 	if err != nil {
-		return 0, ct.DialMs(), err
+		return 0, ct.DialMs(), "", err
 	}
 	r.setEndpointAuth(req)
 
 	resp, err := r.hc.Do(req)
 	dialMs := ct.DialMs()
 	if err != nil {
-		return 0, dialMs, err
+		return 0, dialMs, "", err
 	}
 	defer resp.Body.Close()
+	instID := resp.Header.Get(endpoint.HeaderEndpointInstance)
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return 0, dialMs, fmt.Errorf("download_http_%d", resp.StatusCode)
+		return 0, dialMs, instID, fmt.Errorf("download_http_%d", resp.StatusCode)
 	}
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, numBytes+1))
 	if n > numBytes {
-		return n, dialMs, fmt.Errorf("download_exceeded_requested_bytes")
+		return n, dialMs, instID, fmt.Errorf("download_exceeded_requested_bytes")
 	}
-	return n, dialMs, err
+	return n, dialMs, instID, err
 }
 
-func (r *Runner) singleUpload(ctx context.Context, endpointID string, numBytes int64) (int64, float64, error) {
+func (r *Runner) singleUpload(ctx context.Context, endpointID string, numBytes int64) (confirmed int64, written int64, dialMs float64, instID string, err error) {
 	u, _, err := r.cfg.Allowlist.Resolve(endpointID, endpoint.PathUpload)
 	if err != nil {
-		return 0, -1, err
+		return 0, 0, -1, "", err
 	}
 
 	trace, ct := newConnectTrace(r.nowFn)
 	bodyReader := newSyntheticReader(numBytes)
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, u.String(), bodyReader)
 	if err != nil {
-		return 0, ct.DialMs(), err
+		return 0, 0, ct.DialMs(), "", err
 	}
 	req.ContentLength = numBytes
 	req.Header.Set("Content-Type", "application/octet-stream")
 	r.setEndpointAuth(req)
 
 	resp, err := r.hc.Do(req)
-	dialMs := ct.DialMs()
+	dialMs = ct.DialMs()
+	written = numBytes - bodyReader.rem
 	if err != nil {
-		return 0, dialMs, err
+		return 0, written, dialMs, "", err
 	}
 	defer resp.Body.Close()
+	instID = resp.Header.Get(endpoint.HeaderEndpointInstance)
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 	if resp.StatusCode != http.StatusOK {
-		return 0, dialMs, fmt.Errorf("upload_http_%d", resp.StatusCode)
+		return 0, written, dialMs, instID, fmt.Errorf("upload_http_%d", resp.StatusCode)
 	}
 	var ack struct {
 		OK            bool  `json:"ok"`
 		ReceivedBytes int64 `json:"received_bytes"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(raw), &ack); err != nil || !ack.OK {
-		return 0, dialMs, fmt.Errorf("invalid_upload_ack")
+		return 0, written, dialMs, instID, fmt.Errorf("invalid_upload_ack")
 	}
-	confirmed := ack.ReceivedBytes
+	confirmed = ack.ReceivedBytes
 	if confirmed > numBytes {
 		confirmed = numBytes
 	}
 	if confirmed < 0 {
 		confirmed = 0
 	}
-	return confirmed, dialMs, nil
+	return confirmed, written, dialMs, instID, nil
 }
 
 func roundMillisNonZero(d time.Duration, forceMin bool) int64 {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -57,36 +58,40 @@ type BenchmarkEndpoint struct {
 
 // BenchmarkJob is one durable scheduled or manual benchmark job.
 type BenchmarkJob struct {
-	JobID           string    `json:"job_id"`
-	DedupeKey       string    `json:"dedupe_key,omitempty"`
-	AgentID         string    `json:"agent_id"`
-	EndpointID      string    `json:"endpoint_id"`
-	NodeID          string    `json:"node_id"`
-	InboundID       int       `json:"inbound_id"`
-	ConfigRevision  string    `json:"config_revision"`
-	Protocol        string    `json:"protocol"`
-	Transport       string    `json:"transport"`
-	Security        string    `json:"security"`
-	JobKind         string    `json:"job_kind"`
-	WorkloadID      string    `json:"workload_id"`
-	WorkloadVersion string    `json:"workload_version"`
-	ParamsJSON      string    `json:"params_json"`
-	ExperimentID    string    `json:"experiment_id,omitempty"`
-	ExperimentArm   string    `json:"experiment_arm,omitempty"`
-	PairID          string    `json:"pair_id,omitempty"`
-	State           string    `json:"state"` // pending | leased | running | completed | failed | cancelled | expired
-	ByteBudget      int64     `json:"byte_budget"`
-	BytesUsed       int64     `json:"bytes_used"`
-	RetryCount      int       `json:"retry_count"`
-	MaxRetries      int       `json:"max_retries"`
-	LeaseToken      string    `json:"lease_token,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
-	ScheduledAt     time.Time `json:"scheduled_at,omitempty"`
-	StartedAt       time.Time `json:"started_at,omitempty"`
-	FinishedAt      time.Time `json:"finished_at,omitempty"`
-	ExpiresAt       time.Time `json:"expires_at,omitempty"`
-	ErrorDetail     string    `json:"error_detail,omitempty"`
-	CreatedBy       string    `json:"created_by,omitempty"`
+	JobID             string    `json:"job_id"`
+	DedupeKey         string    `json:"dedupe_key,omitempty"`
+	AgentID           string    `json:"agent_id"`
+	EndpointID        string    `json:"endpoint_id"`
+	NodeID            string    `json:"node_id"`
+	InboundID         int       `json:"inbound_id"`
+	ConfigRevision    string    `json:"config_revision"`
+	Protocol          string    `json:"protocol"`
+	Transport         string    `json:"transport"`
+	Security          string    `json:"security"`
+	JobKind           string    `json:"job_kind"`
+	WorkloadID        string    `json:"workload_id"`
+	WorkloadVersion   string    `json:"workload_version"`
+	CoreVersion       string    `json:"core_version,omitempty"`
+	ClientVersion     string    `json:"client_version,omitempty"`
+	ExpectedPathClass string    `json:"expected_path_class,omitempty"`
+	AllowMultiResult  bool      `json:"allow_multi_result,omitempty"`
+	ParamsJSON        string    `json:"params_json"`
+	ExperimentID      string    `json:"experiment_id,omitempty"`
+	ExperimentArm     string    `json:"experiment_arm,omitempty"`
+	PairID            string    `json:"pair_id,omitempty"`
+	State             string    `json:"state"` // pending | leased | running | completed | failed | cancelled | expired
+	ByteBudget        int64     `json:"byte_budget"`
+	BytesUsed         int64     `json:"bytes_used"`
+	RetryCount        int       `json:"retry_count"`
+	MaxRetries        int       `json:"max_retries"`
+	LeaseToken        string    `json:"lease_token,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	ScheduledAt       time.Time `json:"scheduled_at,omitempty"`
+	StartedAt         time.Time `json:"started_at,omitempty"`
+	FinishedAt        time.Time `json:"finished_at,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at,omitempty"`
+	ErrorDetail       string    `json:"error_detail,omitempty"`
+	CreatedBy         string    `json:"created_by,omitempty"`
 }
 
 // BenchmarkAttemptRecord is one individual probe or transfer attempt inside a result.
@@ -114,78 +119,95 @@ type BenchmarkAttemptRecord struct {
 // BenchmarkResultRecord stores one server-validated benchmark result with
 // explicit metric states and provenance. It never holds inbound snapshots.
 type BenchmarkResultRecord struct {
-	ResultID           string    `json:"result_id"`
-	JobID              string    `json:"job_id"`
-	AgentID            string    `json:"agent_id"`
-	EndpointID         string    `json:"endpoint_id"`
-	SchemaVersion      int       `json:"schema_version"`
-	PayloadSHA256      string    `json:"payload_sha256"`
-	EvidenceSource     string    `json:"evidence_source"`
-	NodeID             string    `json:"node_id"`
-	InboundID          int       `json:"inbound_id"`
-	ConfigRevision     string    `json:"config_revision"`
-	Protocol           string    `json:"protocol"`
-	Transport          string    `json:"transport"`
-	Security           string    `json:"security"`
-	CoreVersion        string    `json:"core_version"`
-	ClientVersion      string    `json:"client_version"`
-	WorkloadID         string    `json:"workload_id"`
-	WorkloadVersion    string    `json:"workload_version"`
-	ISPFamily          string    `json:"isp_family"`
-	ASN                uint      `json:"asn"`
-	Region             string    `json:"region"`
-	AccessType         string    `json:"access_type"`
-	AccessTypeVerified bool      `json:"access_type_verified"`
-	ExperimentID       string    `json:"experiment_id,omitempty"`
-	ExperimentArm      string    `json:"experiment_arm,omitempty"`
-	PairID             string    `json:"pair_id,omitempty"`
-	MeasuredAt         time.Time `json:"measured_at"`
-	ReceivedAt         time.Time `json:"received_at"`
-	WindowStart        time.Time `json:"window_start"`
-	WindowEnd          time.Time `json:"window_end"`
-	WarmupMs           int64     `json:"warmup_ms"`
-	DurationMs         int64     `json:"duration_ms"`
-	Parallelism        int       `json:"parallelism"`
-	Attempts           int       `json:"attempts"`
-	Successes          int       `json:"successes"`
-	Failures           int       `json:"failures"`
-	Timeouts           int       `json:"timeouts"`
-	ConnectFailures    int       `json:"connect_failures"`
-	Interrupted        int       `json:"interrupted"`
-	Completed          int       `json:"completed"`
-	DLAttemptedBytes   int64     `json:"dl_attempted_bytes"`
-	DLTransferredBytes int64     `json:"dl_transferred_bytes"`
-	DLDurationMs       int64     `json:"dl_duration_ms"`
-	DLGoodputMbps      float64   `json:"dl_goodput_mbps"`
-	DLGoodputState     string    `json:"dl_goodput_state"`
-	ULAttemptedBytes   int64     `json:"ul_attempted_bytes"`
-	ULTransferredBytes int64     `json:"ul_transferred_bytes"`
-	ULDurationMs       int64     `json:"ul_duration_ms"`
-	ULGoodputMbps      float64   `json:"ul_goodput_mbps"`
-	ULGoodputState     string    `json:"ul_goodput_state"`
-	ConnectMs          float64   `json:"connect_ms"`
-	ConnectState       string    `json:"connect_state"`
-	RTTP50Ms           float64   `json:"rtt_p50_ms"`
-	RTTP50State        string    `json:"rtt_p50_state"`
-	RTTP95Ms           float64   `json:"rtt_p95_ms"`
-	RTTP95State        string    `json:"rtt_p95_state"`
-	RTTP99Ms           float64   `json:"rtt_p99_ms"`
-	RTTP99State        string    `json:"rtt_p99_state"`
-	LoadedRTTMs        float64   `json:"loaded_rtt_ms"`
-	LoadedRTTState     string    `json:"loaded_rtt_state"`
-	JitterMs           float64   `json:"jitter_ms"`
-	JitterState        string    `json:"jitter_state"`
-	PacketLossRate     float64   `json:"packet_loss_rate"`
-	PacketLossState    string    `json:"packet_loss_state"`
-	RetransRate        float64   `json:"retrans_rate"`
-	RetransState       string    `json:"retrans_state"`
-	CancelReason       string    `json:"cancel_reason,omitempty"`
-	ValidationStatus   string    `json:"validation_status"`
-	ValidationFlags    []string  `json:"validation_flags,omitempty"`
-	Invalidated        bool      `json:"invalidated"`
-	InvalidatedReason  string    `json:"invalidated_reason,omitempty"`
-	InvalidatedBy      string    `json:"invalidated_by,omitempty"`
-	InvalidatedAt      time.Time `json:"invalidated_at,omitempty"`
+	ResultID             string    `json:"result_id"`
+	JobID                string    `json:"job_id"`
+	LeaseToken           string    `json:"lease_token,omitempty"`
+	AgentID              string    `json:"agent_id"`
+	EndpointID           string    `json:"endpoint_id"`
+	SchemaVersion        int       `json:"schema_version"`
+	PayloadSHA256        string    `json:"payload_sha256"`
+	EvidenceSource       string    `json:"evidence_source"`
+	PathClassification   string    `json:"path_classification"`
+	AgentNetworkIdentity string    `json:"agent_network_identity,omitempty"`
+	DestinationIdentity  string    `json:"destination_identity,omitempty"`
+	EndpointInstanceID   string    `json:"endpoint_instance_id,omitempty"`
+	ConnectionContext    string    `json:"connection_context,omitempty"`
+	CorroborationToken   string    `json:"corroboration_token,omitempty"`
+	LabRunID             string    `json:"lab_run_id,omitempty"`
+	ProfileID            string    `json:"profile_id,omitempty"`
+	ProfileRevision      int       `json:"profile_revision,omitempty"`
+	CoreBinarySHA256     string    `json:"core_binary_sha256,omitempty"`
+	RegistryRevision     string    `json:"registry_revision,omitempty"`
+	ValidationStages     []string  `json:"validation_stages,omitempty"`
+	NodeID               string    `json:"node_id"`
+	InboundID            int       `json:"inbound_id"`
+	ConfigRevision       string    `json:"config_revision"`
+	Protocol             string    `json:"protocol"`
+	Transport            string    `json:"transport"`
+	Security             string    `json:"security"`
+	CoreVersion          string    `json:"core_version"`
+	ClientVersion        string    `json:"client_version"`
+	WorkloadID           string    `json:"workload_id"`
+	WorkloadVersion      string    `json:"workload_version"`
+	ISPFamily            string    `json:"isp_family"`
+	ASN                  uint      `json:"asn"`
+	Region               string    `json:"region"`
+	AccessType           string    `json:"access_type"`
+	AccessTypeVerified   bool      `json:"access_type_verified"`
+	ExperimentID         string    `json:"experiment_id,omitempty"`
+	ExperimentArm        string    `json:"experiment_arm,omitempty"`
+	PairID               string    `json:"pair_id,omitempty"`
+	MeasuredAt           time.Time `json:"measured_at"`
+	ReceivedAt           time.Time `json:"received_at"`
+	WindowStart          time.Time `json:"window_start"`
+	WindowEnd            time.Time `json:"window_end"`
+	WarmupMs             int64     `json:"warmup_ms"`
+	DurationMs           int64     `json:"duration_ms"`
+	Parallelism          int       `json:"parallelism"`
+	Attempts             int       `json:"attempts"`
+	Successes            int       `json:"successes"`
+	Failures             int       `json:"failures"`
+	Timeouts             int       `json:"timeouts"`
+	ConnectFailures      int       `json:"connect_failures"`
+	Interrupted          int       `json:"interrupted"`
+	Completed            int       `json:"completed"`
+	DLAttemptedBytes     int64     `json:"dl_attempted_bytes"`
+	DLTransferredBytes   int64     `json:"dl_transferred_bytes"`
+	DLDurationMs         int64     `json:"dl_duration_ms"`
+	DLGoodputMbps        float64   `json:"dl_goodput_mbps"`
+	DLGoodputState       string    `json:"dl_goodput_state"`
+	ULAttemptedBytes     int64     `json:"ul_attempted_bytes"`
+	ULTransferredBytes   int64     `json:"ul_transferred_bytes"`
+	ULDurationMs         int64     `json:"ul_duration_ms"`
+	ULGoodputMbps        float64   `json:"ul_goodput_mbps"`
+	ULGoodputState       string    `json:"ul_goodput_state"`
+	WarmupBytes          int64     `json:"warmup_bytes,omitempty"`
+	ProbeBytes           int64     `json:"probe_bytes,omitempty"`
+	InterruptedBytes     int64     `json:"interrupted_bytes,omitempty"`
+	EstimatedWireBytes   int64     `json:"estimated_wire_bytes,omitempty"`
+	ConnectMs            float64   `json:"connect_ms"`
+	ConnectState         string    `json:"connect_state"`
+	RTTP50Ms             float64   `json:"rtt_p50_ms"`
+	RTTP50State          string    `json:"rtt_p50_state"`
+	RTTP95Ms             float64   `json:"rtt_p95_ms"`
+	RTTP95State          string    `json:"rtt_p95_state"`
+	RTTP99Ms             float64   `json:"rtt_p99_ms"`
+	RTTP99State          string    `json:"rtt_p99_state"`
+	LoadedRTTMs          float64   `json:"loaded_rtt_ms"`
+	LoadedRTTState       string    `json:"loaded_rtt_state"`
+	JitterMs             float64   `json:"jitter_ms"`
+	JitterState          string    `json:"jitter_state"`
+	PacketLossRate       float64   `json:"packet_loss_rate"`
+	PacketLossState      string    `json:"packet_loss_state"`
+	RetransRate          float64   `json:"retrans_rate"`
+	RetransState         string    `json:"retrans_state"`
+	CancelReason         string    `json:"cancel_reason,omitempty"`
+	ValidationStatus     string    `json:"validation_status"`
+	ValidationFlags      []string  `json:"validation_flags,omitempty"`
+	Invalidated          bool      `json:"invalidated"`
+	InvalidatedReason    string    `json:"invalidated_reason,omitempty"`
+	InvalidatedBy        string    `json:"invalidated_by,omitempty"`
+	InvalidatedAt        time.Time `json:"invalidated_at,omitempty"`
 }
 
 // BenchmarkResultFilter bounds historical queries over benchmark_results.
@@ -256,6 +278,7 @@ type ExperimentDefinitionRecord struct {
 	ContextJSON       string    `json:"context_json"`
 	PolicyVersion     string    `json:"policy_version"`
 	AllowProtocolDiff bool      `json:"allow_protocol_diff"`
+	AllowLabEvidence  bool      `json:"allow_lab_evidence,omitempty"`
 	Status            string    `json:"status"`
 	CreatedBy         string    `json:"created_by"`
 	CreatedAt         time.Time `json:"created_at"`
@@ -536,6 +559,40 @@ func migrateBenchmark(db *sql.DB) error {
 			return fmt.Errorf("benchmark schema: %w", err)
 		}
 	}
+
+	// Milestone 3 idempotent upgrades on Milestone 2 benchmark/experiment tables.
+	if err := ensureColumns(db, "benchmark_jobs", []colDef{
+		{name: "core_version", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "client_version", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "expected_path_class", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "allow_multi_result", ddl: "INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		return err
+	}
+	if err := ensureColumns(db, "benchmark_results", []colDef{
+		{name: "lease_token", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "path_classification", ddl: "TEXT NOT NULL DEFAULT 'path_unverified'"},
+		{name: "agent_network_identity", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "destination_identity", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "endpoint_instance_id", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "connection_context", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "corroboration_token", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "lab_run_id", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "profile_id", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "profile_revision", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "core_binary_sha256", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "registry_revision", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "validation_stages_json", ddl: "TEXT NOT NULL DEFAULT '[]'"},
+		{name: "warmup_bytes", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "probe_bytes", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "interrupted_bytes", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "estimated_wire_bytes", ddl: "INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_bench_results_path ON benchmark_results (path_classification, evidence_source)`); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -744,20 +801,24 @@ func (s *Store) ListBenchmarkEndpoints() ([]BenchmarkEndpoint, error) {
 // --- Jobs ---
 
 const jobColumns = `job_id,dedupe_key,agent_id,endpoint_id,node_id,inbound_id,config_revision,
-	protocol,transport,security,job_kind,workload_id,workload_version,params_json,
+	protocol,transport,security,job_kind,workload_id,workload_version,core_version,client_version,
+	expected_path_class,allow_multi_result,params_json,
 	experiment_id,experiment_arm,pair_id,state,byte_budget,bytes_used,retry_count,max_retries,
 	lease_token,created_at,scheduled_at,started_at,finished_at,expires_at,error_detail,created_by`
 
 func scanBenchmarkJob(scan func(dest ...any) error) (BenchmarkJob, error) {
 	var j BenchmarkJob
 	var dedupe sql.NullString
+	var allowMulti int
 	var created, scheduled, started, finished, expires int64
 	if err := scan(&j.JobID, &dedupe, &j.AgentID, &j.EndpointID, &j.NodeID, &j.InboundID, &j.ConfigRevision,
-		&j.Protocol, &j.Transport, &j.Security, &j.JobKind, &j.WorkloadID, &j.WorkloadVersion, &j.ParamsJSON,
+		&j.Protocol, &j.Transport, &j.Security, &j.JobKind, &j.WorkloadID, &j.WorkloadVersion,
+		&j.CoreVersion, &j.ClientVersion, &j.ExpectedPathClass, &allowMulti, &j.ParamsJSON,
 		&j.ExperimentID, &j.ExperimentArm, &j.PairID, &j.State, &j.ByteBudget, &j.BytesUsed, &j.RetryCount, &j.MaxRetries,
 		&j.LeaseToken, &created, &scheduled, &started, &finished, &expires, &j.ErrorDetail, &j.CreatedBy); err != nil {
 		return BenchmarkJob{}, err
 	}
+	j.AllowMultiResult = allowMulti == 1
 	j.DedupeKey = dedupe.String
 	j.CreatedAt = timeFromUnix(created)
 	j.ScheduledAt = timeFromUnix(scheduled)
@@ -772,9 +833,10 @@ func (s *Store) CreateBenchmarkJob(j BenchmarkJob) error {
 		return fmt.Errorf("job_id is required")
 	}
 	_, err := s.db.Exec(`INSERT INTO benchmark_jobs (`+jobColumns+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (`+strings.TrimSuffix(strings.Repeat("?,", 34), ",")+`)`,
 		j.JobID, nullableText(j.DedupeKey), j.AgentID, j.EndpointID, j.NodeID, j.InboundID, j.ConfigRevision,
-		j.Protocol, j.Transport, j.Security, j.JobKind, j.WorkloadID, j.WorkloadVersion, j.ParamsJSON,
+		j.Protocol, j.Transport, j.Security, j.JobKind, j.WorkloadID, j.WorkloadVersion,
+		j.CoreVersion, j.ClientVersion, j.ExpectedPathClass, boolInt(j.AllowMultiResult), j.ParamsJSON,
 		j.ExperimentID, j.ExperimentArm, j.PairID, j.State, j.ByteBudget, j.BytesUsed, j.RetryCount, j.MaxRetries,
 		j.LeaseToken, unixOrZero(j.CreatedAt), unixOrZero(j.ScheduledAt), unixOrZero(j.StartedAt),
 		unixOrZero(j.FinishedAt), unixOrZero(j.ExpiresAt), j.ErrorDetail, j.CreatedBy)
@@ -896,27 +958,82 @@ func (s *Store) CancelActiveBenchmarkJobs(reason string, at time.Time) (int64, e
 	return res.RowsAffected()
 }
 
-// BenchmarkBytesUsedSince returns total bytes accounted by jobs/results since cutoff
-// for an agent, node, or globally (when filter keys are empty).
-func (s *Store) BenchmarkBytesUsedSince(agentID, nodeID string, since time.Time) (int64, error) {
-	q := `SELECT COALESCE(SUM(dl_transferred_bytes + ul_transferred_bytes), 0)
+func safeAddStorageInt64(a, b int64) (int64, bool) {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64, false
+	}
+	return a + b, true
+}
+
+// BenchmarkBudgetBreakdown separates measured application bytes, warm-up/probe
+// overhead, interrupted/failed jobs, active/pending reservations, and wire estimates.
+type BenchmarkBudgetBreakdown struct {
+	ResultAppPayloadBytes int64 `json:"result_app_payload_bytes"`
+	ResultOverheadBytes   int64 `json:"result_overhead_bytes"`
+	EstimatedWireBytes    int64 `json:"estimated_wire_bytes"`
+	ReservedActiveBytes   int64 `json:"reserved_active_bytes"`
+	FailedTerminalBytes   int64 `json:"failed_terminal_bytes"`
+	TotalAccountedBytes   int64 `json:"total_accounted_bytes"`
+	Overflowed            bool  `json:"overflowed,omitempty"`
+}
+
+// BenchmarkBudgetBreakdownSince returns detailed overflow-safe byte accounting
+// across benchmark results, active/pending reservations, and terminal failed jobs.
+func (s *Store) BenchmarkBudgetBreakdownSince(agentID, nodeID string, since time.Time) (BenchmarkBudgetBreakdown, error) {
+	var b BenchmarkBudgetBreakdown
+	addSafe := func(dst *int64, v int64) {
+		sum, ok := safeAddStorageInt64(*dst, v)
+		*dst = sum
+		if !ok {
+			b.Overflowed = true
+		}
+	}
+
+	rq := `SELECT dl_transferred_bytes, ul_transferred_bytes, warmup_bytes, probe_bytes, interrupted_bytes, estimated_wire_bytes
 		FROM benchmark_results WHERE received_at>=?`
-	args := []any{unixOrZero(since)}
+	rargs := []any{unixOrZero(since)}
 	if agentID != "" {
-		q += ` AND agent_id=?`
-		args = append(args, agentID)
+		rq += ` AND agent_id=?`
+		rargs = append(rargs, agentID)
 	}
 	if nodeID != "" {
-		q += ` AND node_id=?`
-		args = append(args, nodeID)
+		rq += ` AND node_id=?`
+		rargs = append(rargs, nodeID)
 	}
-	var resBytes int64
-	if err := s.db.QueryRow(q, args...).Scan(&resBytes); err != nil {
-		return 0, err
+	rows, err := s.db.Query(rq, rargs...)
+	if err != nil {
+		return b, err
 	}
-	// Also count reserved byte budgets of currently leased/running jobs so
-	// concurrent in-flight jobs cannot overshoot the budget.
-	jq := `SELECT COALESCE(SUM(byte_budget), 0) FROM benchmark_jobs WHERE state IN ('leased','running') AND created_at>=?`
+	defer rows.Close()
+	for rows.Next() {
+		var dl, ul, wu, pr, intr, wire int64
+		if err := rows.Scan(&dl, &ul, &wu, &pr, &intr, &wire); err != nil {
+			return b, err
+		}
+		addSafe(&b.ResultAppPayloadBytes, dl)
+		addSafe(&b.ResultAppPayloadBytes, ul)
+		addSafe(&b.ResultOverheadBytes, wu)
+		addSafe(&b.ResultOverheadBytes, pr)
+		addSafe(&b.ResultOverheadBytes, intr)
+		if wire <= 0 {
+			wire = dl + ul + wu + pr + intr
+		}
+		addSafe(&b.EstimatedWireBytes, wire)
+	}
+	if err := rows.Err(); err != nil {
+		return b, err
+	}
+
+	// Count reserved budgets on all non-terminal jobs (pending/leased/running) plus
+	// consumed bytes from retries/terminated jobs that do not have a result row.
+	jq := `SELECT state, byte_budget, bytes_used FROM benchmark_jobs
+		WHERE created_at>=? AND NOT EXISTS (SELECT 1 FROM benchmark_results br WHERE br.job_id=benchmark_jobs.job_id)`
 	jargs := []any{unixOrZero(since)}
 	if agentID != "" {
 		jq += ` AND agent_id=?`
@@ -926,11 +1043,46 @@ func (s *Store) BenchmarkBytesUsedSince(agentID, nodeID string, since time.Time)
 		jq += ` AND node_id=?`
 		jargs = append(jargs, nodeID)
 	}
-	var inflight int64
-	if err := s.db.QueryRow(jq, jargs...).Scan(&inflight); err != nil {
+	jrows, err := s.db.Query(jq, jargs...)
+	if err != nil {
+		return b, err
+	}
+	defer jrows.Close()
+	for jrows.Next() {
+		var st string
+		var budget, used int64
+		if err := jrows.Scan(&st, &budget, &used); err != nil {
+			return b, err
+		}
+		switch st {
+		case "pending", "leased", "running":
+			addSafe(&b.ReservedActiveBytes, budget)
+			if used > 0 {
+				addSafe(&b.FailedTerminalBytes, used)
+			}
+		case "failed", "expired", "cancelled":
+			addSafe(&b.FailedTerminalBytes, used)
+		}
+	}
+	if err := jrows.Err(); err != nil {
+		return b, err
+	}
+
+	b.TotalAccountedBytes = b.ResultAppPayloadBytes
+	addSafe(&b.TotalAccountedBytes, b.ResultOverheadBytes)
+	addSafe(&b.TotalAccountedBytes, b.ReservedActiveBytes)
+	addSafe(&b.TotalAccountedBytes, b.FailedTerminalBytes)
+	return b, nil
+}
+
+// BenchmarkBytesUsedSince returns total bytes accounted by jobs/results since cutoff
+// for an agent, node, or globally (when filter keys are empty).
+func (s *Store) BenchmarkBytesUsedSince(agentID, nodeID string, since time.Time) (int64, error) {
+	bd, err := s.BenchmarkBudgetBreakdownSince(agentID, nodeID, since)
+	if err != nil {
 		return 0, err
 	}
-	return resBytes + inflight, nil
+	return bd.TotalAccountedBytes, nil
 }
 
 // --- Replay Nonces ---
@@ -952,13 +1104,16 @@ func (s *Store) RecordBenchmarkNonce(agentID, nonce string, seenAt, expiresAt ti
 
 // --- Results & Attempts ---
 
-const resultColumns = `result_id,job_id,agent_id,endpoint_id,schema_version,payload_sha256,evidence_source,
+const resultColumns = `result_id,job_id,lease_token,agent_id,endpoint_id,schema_version,payload_sha256,
+	evidence_source,path_classification,agent_network_identity,destination_identity,endpoint_instance_id,connection_context,corroboration_token,
+	lab_run_id,profile_id,profile_revision,core_binary_sha256,registry_revision,validation_stages_json,
 	node_id,inbound_id,config_revision,protocol,transport,security,core_version,client_version,
 	workload_id,workload_version,isp_family,asn,region,access_type,access_type_verified,
 	experiment_id,experiment_arm,pair_id,measured_at,received_at,window_start,window_end,
 	warmup_ms,duration_ms,parallelism,attempts,successes,failures,timeouts,connect_failures,interrupted,completed,
 	dl_attempted_bytes,dl_transferred_bytes,dl_duration_ms,dl_goodput_mbps,dl_goodput_state,
 	ul_attempted_bytes,ul_transferred_bytes,ul_duration_ms,ul_goodput_mbps,ul_goodput_state,
+	warmup_bytes,probe_bytes,interrupted_bytes,estimated_wire_bytes,
 	connect_ms,connect_state,rtt_p50_ms,rtt_p50_state,rtt_p95_ms,rtt_p95_state,rtt_p99_ms,rtt_p99_state,
 	loaded_rtt_ms,loaded_rtt_state,jitter_ms,jitter_state,packet_loss_rate,packet_loss_state,
 	retrans_rate,retrans_state,cancel_reason,validation_status,validation_flags_json,
@@ -968,29 +1123,177 @@ func scanBenchmarkResult(scan func(dest ...any) error) (BenchmarkResultRecord, e
 	var r BenchmarkResultRecord
 	var accVer, inv int
 	var measured, received, wStart, wEnd, invAt int64
-	var flagsJSON string
-	if err := scan(&r.ResultID, &r.JobID, &r.AgentID, &r.EndpointID, &r.SchemaVersion, &r.PayloadSHA256, &r.EvidenceSource,
+	var flagsJSON, stagesJSON string
+	if err := scan(&r.ResultID, &r.JobID, &r.LeaseToken, &r.AgentID, &r.EndpointID, &r.SchemaVersion, &r.PayloadSHA256,
+		&r.EvidenceSource, &r.PathClassification, &r.AgentNetworkIdentity, &r.DestinationIdentity, &r.EndpointInstanceID, &r.ConnectionContext, &r.CorroborationToken,
+		&r.LabRunID, &r.ProfileID, &r.ProfileRevision, &r.CoreBinarySHA256, &r.RegistryRevision, &stagesJSON,
 		&r.NodeID, &r.InboundID, &r.ConfigRevision, &r.Protocol, &r.Transport, &r.Security, &r.CoreVersion, &r.ClientVersion,
 		&r.WorkloadID, &r.WorkloadVersion, &r.ISPFamily, &r.ASN, &r.Region, &r.AccessType, &accVer,
 		&r.ExperimentID, &r.ExperimentArm, &r.PairID, &measured, &received, &wStart, &wEnd,
 		&r.WarmupMs, &r.DurationMs, &r.Parallelism, &r.Attempts, &r.Successes, &r.Failures, &r.Timeouts, &r.ConnectFailures, &r.Interrupted, &r.Completed,
 		&r.DLAttemptedBytes, &r.DLTransferredBytes, &r.DLDurationMs, &r.DLGoodputMbps, &r.DLGoodputState,
 		&r.ULAttemptedBytes, &r.ULTransferredBytes, &r.ULDurationMs, &r.ULGoodputMbps, &r.ULGoodputState,
+		&r.WarmupBytes, &r.ProbeBytes, &r.InterruptedBytes, &r.EstimatedWireBytes,
 		&r.ConnectMs, &r.ConnectState, &r.RTTP50Ms, &r.RTTP50State, &r.RTTP95Ms, &r.RTTP95State, &r.RTTP99Ms, &r.RTTP99State,
 		&r.LoadedRTTMs, &r.LoadedRTTState, &r.JitterMs, &r.JitterState, &r.PacketLossRate, &r.PacketLossState,
 		&r.RetransRate, &r.RetransState, &r.CancelReason, &r.ValidationStatus, &flagsJSON,
 		&inv, &r.InvalidatedReason, &r.InvalidatedBy, &invAt); err != nil {
 		return BenchmarkResultRecord{}, err
 	}
+	if strings.TrimSpace(r.PathClassification) == "" {
+		r.PathClassification = "path_unverified"
+	}
 	r.AccessTypeVerified = accVer == 1
 	r.Invalidated = inv == 1
 	_ = json.Unmarshal([]byte(flagsJSON), &r.ValidationFlags)
+	_ = json.Unmarshal([]byte(stagesJSON), &r.ValidationStages)
 	r.MeasuredAt = timeFromUnix(measured)
 	r.ReceivedAt = timeFromUnix(received)
 	r.WindowStart = timeFromUnix(wStart)
 	r.WindowEnd = timeFromUnix(wEnd)
 	r.InvalidatedAt = timeFromUnix(invAt)
 	return r, nil
+}
+
+// CheckBenchmarkResultIdempotency checks if resultID already exists for agentID/jobID.
+// Returns (true, false, nil) if exact duplicate; (false, true, ErrConflict) on mismatch;
+// (false, false, nil) if unseen.
+func (s *Store) CheckBenchmarkResultIdempotency(resultID, jobID, agentID, payloadSHA256 string) (replayed bool, conflict bool, err error) {
+	var existJob, existAgent, existSHA string
+	err = s.db.QueryRow(`SELECT job_id, agent_id, payload_sha256 FROM benchmark_results WHERE result_id=?`, resultID).
+		Scan(&existJob, &existAgent, &existSHA)
+	if err == sql.ErrNoRows {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	if existJob != jobID || existAgent != agentID || existSHA != payloadSHA256 {
+		return false, true, fmt.Errorf("%w: result_id %s already exists with differing payload or job", ErrConflict, resultID)
+	}
+	return true, false, nil
+}
+
+func insertBenchmarkResultTx(tx *sql.Tx, r BenchmarkResultRecord, attempts []BenchmarkAttemptRecord) error {
+	if r.ValidationFlags == nil {
+		r.ValidationFlags = []string{}
+	}
+	if r.ValidationStages == nil {
+		r.ValidationStages = []string{}
+	}
+	if strings.TrimSpace(r.PathClassification) == "" {
+		r.PathClassification = "path_unverified"
+	}
+	flagsRaw, _ := json.Marshal(r.ValidationFlags)
+	stagesRaw, _ := json.Marshal(r.ValidationStages)
+	if _, err := tx.Exec(`INSERT INTO benchmark_results (`+resultColumns+`)
+		VALUES (`+strings.TrimSuffix(strings.Repeat("?,", 89), ",")+`)`,
+		r.ResultID, r.JobID, r.LeaseToken, r.AgentID, r.EndpointID, r.SchemaVersion, r.PayloadSHA256,
+		r.EvidenceSource, r.PathClassification, r.AgentNetworkIdentity, r.DestinationIdentity, r.EndpointInstanceID, r.ConnectionContext, r.CorroborationToken,
+		r.LabRunID, r.ProfileID, r.ProfileRevision, r.CoreBinarySHA256, r.RegistryRevision, string(stagesRaw),
+		r.NodeID, r.InboundID, r.ConfigRevision, r.Protocol, r.Transport, r.Security, r.CoreVersion, r.ClientVersion,
+		r.WorkloadID, r.WorkloadVersion, r.ISPFamily, r.ASN, r.Region, r.AccessType, boolInt(r.AccessTypeVerified),
+		r.ExperimentID, r.ExperimentArm, r.PairID, unixOrZero(r.MeasuredAt), unixOrZero(r.ReceivedAt),
+		unixOrZero(r.WindowStart), unixOrZero(r.WindowEnd),
+		r.WarmupMs, r.DurationMs, r.Parallelism, r.Attempts, r.Successes, r.Failures, r.Timeouts, r.ConnectFailures, r.Interrupted, r.Completed,
+		r.DLAttemptedBytes, r.DLTransferredBytes, r.DLDurationMs, r.DLGoodputMbps, r.DLGoodputState,
+		r.ULAttemptedBytes, r.ULTransferredBytes, r.ULDurationMs, r.ULGoodputMbps, r.ULGoodputState,
+		r.WarmupBytes, r.ProbeBytes, r.InterruptedBytes, r.EstimatedWireBytes,
+		r.ConnectMs, r.ConnectState, r.RTTP50Ms, r.RTTP50State, r.RTTP95Ms, r.RTTP95State, r.RTTP99Ms, r.RTTP99State,
+		r.LoadedRTTMs, r.LoadedRTTState, r.JitterMs, r.JitterState, r.PacketLossRate, r.PacketLossState,
+		r.RetransRate, r.RetransState, r.CancelReason, r.ValidationStatus, string(flagsRaw),
+		boolInt(r.Invalidated), r.InvalidatedReason, r.InvalidatedBy, unixOrZero(r.InvalidatedAt)); err != nil {
+		return err
+	}
+	for _, a := range attempts {
+		if _, err := tx.Exec(`INSERT INTO benchmark_attempts
+			(attempt_id,result_id,job_id,seq,direction,attempted_bytes,transferred_bytes,warmup_ms,duration_ms,
+			 connect_ms,rtt_ms,goodput_mbps,succeeded,timed_out,connect_failed,interrupted,error_code,recorded_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			a.AttemptID, r.ResultID, r.JobID, a.Seq, a.Direction, a.AttemptedBytes, a.TransferredBytes,
+			a.WarmupMs, a.DurationMs, a.ConnectMs, a.RTTMs, a.GoodputMbps, boolInt(a.Succeeded),
+			boolInt(a.TimedOut), boolInt(a.ConnectFailed), boolInt(a.Interrupted), a.ErrorCode, unixOrZero(a.RecordedAt)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CompleteBenchmarkJobWithResult atomically enforces idempotency, job state,
+// lease token matching, and single-execution result uniqueness before storing
+// the result and closing the job in one SQLite transaction.
+func (s *Store) CompleteBenchmarkJobWithResult(
+	r BenchmarkResultRecord,
+	attempts []BenchmarkAttemptRecord,
+	expectedLeaseToken string,
+	allowMultiResult bool,
+	toState string,
+	bytesUsed int64,
+	finishedAt time.Time,
+	errDetail string,
+) (replayed bool, conflict bool, stateConflict bool, err error) {
+	if strings.TrimSpace(r.ResultID) == "" || strings.TrimSpace(r.JobID) == "" {
+		return false, false, false, fmt.Errorf("result_id and job_id are required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, false, false, err
+	}
+	defer tx.Rollback()
+
+	var existJob, existAgent, existSHA string
+	err = tx.QueryRow(`SELECT job_id, agent_id, payload_sha256 FROM benchmark_results WHERE result_id=?`, r.ResultID).
+		Scan(&existJob, &existAgent, &existSHA)
+	if err == nil {
+		if existJob == r.JobID && existAgent == r.AgentID && existSHA == r.PayloadSHA256 {
+			return true, false, false, nil
+		}
+		return false, true, false, fmt.Errorf("%w: result_id %s already exists with differing payload", ErrConflict, r.ResultID)
+	}
+	if err != sql.ErrNoRows {
+		return false, false, false, err
+	}
+
+	var curState, curLease string
+	var jobAllowMulti int
+	var prevBytesUsed int64
+	if err := tx.QueryRow(`SELECT state, lease_token, allow_multi_result, bytes_used FROM benchmark_jobs WHERE job_id=?`, r.JobID).
+		Scan(&curState, &curLease, &jobAllowMulti, &prevBytesUsed); err != nil {
+		return false, false, false, err
+	}
+	if curState != "leased" && curState != "running" {
+		return false, false, true, fmt.Errorf("%w: job %s is in state %q, expected leased or running", ErrStateConflict, r.JobID, curState)
+	}
+	if expectedLeaseToken != "" && curLease != expectedLeaseToken {
+		return false, false, true, fmt.Errorf("%w: job %s lease token mismatch", ErrStateConflict, r.JobID)
+	}
+	if !allowMultiResult && jobAllowMulti == 0 {
+		var cnt int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM benchmark_results WHERE job_id=?`, r.JobID).Scan(&cnt); err != nil {
+			return false, false, false, err
+		}
+		if cnt > 0 {
+			return false, true, false, fmt.Errorf("%w: job %s already has a recorded execution result", ErrConflict, r.JobID)
+		}
+	}
+
+	if err := insertBenchmarkResultTx(tx, r, attempts); err != nil {
+		return false, false, false, err
+	}
+	totBytes, _ := safeAddStorageInt64(prevBytesUsed, bytesUsed)
+	res, err := tx.Exec(`UPDATE benchmark_jobs SET state=?, bytes_used=?, finished_at=?, error_detail=?
+		WHERE job_id=? AND state=?`,
+		toState, totBytes, unixOrZero(finishedAt), errDetail, r.JobID, curState)
+	if err != nil {
+		return false, false, false, err
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n != 1 {
+		return false, false, true, ErrStateConflict
+	}
+	if err := tx.Commit(); err != nil {
+		return false, false, false, err
+	}
+	return false, false, false, nil
 }
 
 // InsertBenchmarkResult inserts a validated benchmark result and its attempt
@@ -1019,39 +1322,9 @@ func (s *Store) InsertBenchmarkResult(r BenchmarkResultRecord, attempts []Benchm
 		return false, false, err
 	}
 
-	if r.ValidationFlags == nil {
-		r.ValidationFlags = []string{}
-	}
-	flagsRaw, _ := json.Marshal(r.ValidationFlags)
-	if _, err := tx.Exec(`INSERT INTO benchmark_results (`+resultColumns+`)
-		VALUES (`+strings.TrimSuffix(strings.Repeat("?,", 72), ",")+`)`,
-		r.ResultID, r.JobID, r.AgentID, r.EndpointID, r.SchemaVersion, r.PayloadSHA256, r.EvidenceSource,
-		r.NodeID, r.InboundID, r.ConfigRevision, r.Protocol, r.Transport, r.Security, r.CoreVersion, r.ClientVersion,
-		r.WorkloadID, r.WorkloadVersion, r.ISPFamily, r.ASN, r.Region, r.AccessType, boolInt(r.AccessTypeVerified),
-		r.ExperimentID, r.ExperimentArm, r.PairID, unixOrZero(r.MeasuredAt), unixOrZero(r.ReceivedAt),
-		unixOrZero(r.WindowStart), unixOrZero(r.WindowEnd),
-		r.WarmupMs, r.DurationMs, r.Parallelism, r.Attempts, r.Successes, r.Failures, r.Timeouts, r.ConnectFailures, r.Interrupted, r.Completed,
-		r.DLAttemptedBytes, r.DLTransferredBytes, r.DLDurationMs, r.DLGoodputMbps, r.DLGoodputState,
-		r.ULAttemptedBytes, r.ULTransferredBytes, r.ULDurationMs, r.ULGoodputMbps, r.ULGoodputState,
-		r.ConnectMs, r.ConnectState, r.RTTP50Ms, r.RTTP50State, r.RTTP95Ms, r.RTTP95State, r.RTTP99Ms, r.RTTP99State,
-		r.LoadedRTTMs, r.LoadedRTTState, r.JitterMs, r.JitterState, r.PacketLossRate, r.PacketLossState,
-		r.RetransRate, r.RetransState, r.CancelReason, r.ValidationStatus, string(flagsRaw),
-		boolInt(r.Invalidated), r.InvalidatedReason, r.InvalidatedBy, unixOrZero(r.InvalidatedAt)); err != nil {
+	if err := insertBenchmarkResultTx(tx, r, attempts); err != nil {
 		return false, false, err
 	}
-
-	for _, a := range attempts {
-		if _, err := tx.Exec(`INSERT INTO benchmark_attempts
-			(attempt_id,result_id,job_id,seq,direction,attempted_bytes,transferred_bytes,warmup_ms,duration_ms,
-			 connect_ms,rtt_ms,goodput_mbps,succeeded,timed_out,connect_failed,interrupted,error_code,recorded_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			a.AttemptID, r.ResultID, r.JobID, a.Seq, a.Direction, a.AttemptedBytes, a.TransferredBytes,
-			a.WarmupMs, a.DurationMs, a.ConnectMs, a.RTTMs, a.GoodputMbps, boolInt(a.Succeeded),
-			boolInt(a.TimedOut), boolInt(a.ConnectFailed), boolInt(a.Interrupted), a.ErrorCode, unixOrZero(a.RecordedAt)); err != nil {
-			return false, false, err
-		}
-	}
-
 	if err := tx.Commit(); err != nil {
 		return false, false, err
 	}
@@ -1264,38 +1537,39 @@ func (s *Store) QueryBenchmarkAggregates(f BenchmarkAggregateFilter, now time.Ti
 func (s *Store) InsertExperimentDefinition(d ExperimentDefinitionRecord) error {
 	_, err := s.db.Exec(`INSERT INTO experiment_definitions
 		(experiment_id,name,baseline_arm,candidate_arm,baseline_revision,candidate_revision,
-		 workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,status,created_by,created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,allow_lab_evidence,status,created_by,created_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		d.ExperimentID, d.Name, d.BaselineArm, d.CandidateArm, d.BaselineRevision, d.CandidateRevision,
 		d.WorkloadID, d.WorkloadVersion, d.EndpointID, d.ContextJSON, d.PolicyVersion, boolInt(d.AllowProtocolDiff),
-		d.Status, d.CreatedBy, unixOrZero(d.CreatedAt))
+		boolInt(d.AllowLabEvidence), d.Status, d.CreatedBy, unixOrZero(d.CreatedAt))
 	return err
 }
 
 func scanExperimentDef(scan func(dest ...any) error) (ExperimentDefinitionRecord, error) {
 	var d ExperimentDefinitionRecord
-	var allow int
+	var allow, allowLab int
 	var created int64
 	if err := scan(&d.ExperimentID, &d.Name, &d.BaselineArm, &d.CandidateArm, &d.BaselineRevision,
 		&d.CandidateRevision, &d.WorkloadID, &d.WorkloadVersion, &d.EndpointID, &d.ContextJSON,
-		&d.PolicyVersion, &allow, &d.Status, &d.CreatedBy, &created); err != nil {
+		&d.PolicyVersion, &allow, &allowLab, &d.Status, &d.CreatedBy, &created); err != nil {
 		return ExperimentDefinitionRecord{}, err
 	}
 	d.AllowProtocolDiff = allow == 1
+	d.AllowLabEvidence = allowLab == 1
 	d.CreatedAt = timeFromUnix(created)
 	return d, nil
 }
 
 func (s *Store) ExperimentDefinitionByID(experimentID string) (ExperimentDefinitionRecord, error) {
 	row := s.db.QueryRow(`SELECT experiment_id,name,baseline_arm,candidate_arm,baseline_revision,candidate_revision,
-		workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,status,created_by,created_at
+		workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,allow_lab_evidence,status,created_by,created_at
 		FROM experiment_definitions WHERE experiment_id=?`, experimentID)
 	return scanExperimentDef(row.Scan)
 }
 
 func (s *Store) ListExperimentDefinitions() ([]ExperimentDefinitionRecord, error) {
 	rows, err := s.db.Query(`SELECT experiment_id,name,baseline_arm,candidate_arm,baseline_revision,candidate_revision,
-		workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,status,created_by,created_at
+		workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,allow_lab_evidence,status,created_by,created_at
 		FROM experiment_definitions ORDER BY created_at DESC, experiment_id`)
 	if err != nil {
 		return nil, err

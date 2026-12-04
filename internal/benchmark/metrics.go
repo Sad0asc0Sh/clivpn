@@ -9,6 +9,113 @@ import (
 	"clivpn/internal/stats"
 )
 
+// ApproxProbeBytesPerRTT estimates minimum request+response application/framing
+// footprint for each lightweight RTT probe when accounting total traffic budgets.
+const ApproxProbeBytesPerRTT int64 = 512
+
+// SafeAddInt64 adds two non-negative int64 values and returns (sum, false) on
+// overflow or negative input.
+func SafeAddInt64(a, b int64) (int64, bool) {
+	if a < 0 || b < 0 {
+		return 0, false
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64, false
+	}
+	return a + b, true
+}
+
+// SafeMulInt64 multiplies two non-negative int64 values safely, returning false
+// on negative inputs or int64 overflow.
+func SafeMulInt64(a, b int64) (int64, bool) {
+	if a < 0 || b < 0 {
+		return 0, false
+	}
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64, false
+	}
+	return a * b, true
+}
+
+// SafeMBToBytes converts MiB to bytes without int64 overflow.
+func SafeMBToBytes(mb int) (int64, bool) {
+	if mb < 0 {
+		return 0, false
+	}
+	return SafeMulInt64(int64(mb), 1<<20)
+}
+
+// SafeDurationMs converts positive milliseconds to time.Duration clamped safely
+// so large inputs cannot wrap int64 negative.
+func SafeDurationMs(ms int64, maxCap time.Duration) time.Duration {
+	if ms <= 0 {
+		return 0
+	}
+	maxMs := int64(math.MaxInt64 / int64(time.Millisecond))
+	if maxCap > 0 {
+		capMs := int64(maxCap / time.Millisecond)
+		if capMs < maxMs {
+			maxMs = capMs
+		}
+	}
+	if ms >= maxMs {
+		if maxCap > 0 {
+			return maxCap
+		}
+		return time.Duration(maxMs) * time.Millisecond
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// EstimateWireBytes derives a conservative wire-byte estimate from application
+// bytes (~6% TLS/HTTP/TCP header overhead plus ~64 bytes framing per attempt)
+// strictly distinguishing wire estimates from application goodput bytes.
+func EstimateWireBytes(appBytes int64, attempts int) (int64, bool) {
+	if appBytes < 0 || attempts < 0 {
+		return 0, false
+	}
+	overheadPct := (appBytes / 100) * 6
+	if appBytes%100 > 0 && appBytes > 0 {
+		overheadPct++
+	}
+	perAttempt, ok := SafeMulInt64(int64(attempts), 64)
+	if !ok {
+		return math.MaxInt64, false
+	}
+	sum1, ok := SafeAddInt64(appBytes, overheadPct)
+	if !ok {
+		return math.MaxInt64, false
+	}
+	return SafeAddInt64(sum1, perAttempt)
+}
+
+// TotalAccountedAppBytes sums DL, UL, warm-up, probe, and interrupted bytes
+// using overflow-safe int64 arithmetic.
+func TotalAccountedAppBytes(sub ResultSubmission) (int64, bool) {
+	parts := []int64{
+		sub.DLTransferredBytes,
+		sub.ULTransferredBytes,
+		sub.WarmupBytes,
+		sub.ProbeBytes,
+		sub.InterruptedBytes,
+	}
+	var total int64
+	for _, p := range parts {
+		if p < 0 {
+			return 0, false
+		}
+		var ok bool
+		total, ok = SafeAddInt64(total, p)
+		if !ok {
+			return math.MaxInt64, false
+		}
+	}
+	return total, true
+}
+
 // ComputeGoodputMbps calculates application goodput in megabits per second
 // (1 Mbps = 1,000,000 bits/sec) as useful application bytes divided by elapsed
 // transfer duration. It never coerces zero duration to zero Mbps.

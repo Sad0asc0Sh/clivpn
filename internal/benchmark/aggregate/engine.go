@@ -1,7 +1,8 @@
 // Package aggregate implements deterministic statistical aggregation and
 // ISP coverage reporting over validated benchmark results, separating independent
 // evidence from repeated bursts, preserving failed/slow runs, flagging outliers
-// cleanly without silent dropping, and isolating non-operational sources.
+// cleanly without silent dropping, filtering stale/flagged/future rows prior
+// to cohort statistics, and isolating non-operational and lab sources.
 package aggregate
 
 import (
@@ -28,56 +29,88 @@ const (
 	QualityInsufficientEvidence    = "INSUFFICIENT_EVIDENCE"
 	QualityNonOperationalSource    = "NON_OPERATIONAL_SOURCE"
 	QualityForeignOrDatacenterOnly = "FOREIGN_OR_DATACENTER_ONLY"
+	QualityUnverifiedPath          = "UNVERIFIED_PATH"
 )
+
+// ExcludedSample records an observation filtered before statistical aggregation
+// so stale, flagged, rejected, invalidated, or future-dated records remain auditable.
+type ExcludedSample struct {
+	ResultID   string    `json:"result_id"`
+	JobID      string    `json:"job_id"`
+	AgentID    string    `json:"agent_id"`
+	ISPFamily  string    `json:"isp_family"`
+	MeasuredAt time.Time `json:"measured_at,omitempty"`
+	ReasonCode string    `json:"reason_code"`
+	Detail     string    `json:"detail,omitempty"`
+}
+
+// ComputeReport bundles eligible cohort aggregates alongside an exclusion audit
+// trail for samples filtered prior to statistics calculation.
+type ComputeReport struct {
+	Aggregates       []Aggregate      `json:"aggregates"`
+	ExcludedSamples  []ExcludedSample `json:"excluded_samples,omitempty"`
+	ExcludedByReason map[string]int   `json:"excluded_by_reason,omitempty"`
+}
 
 // PartitionKey defines the strict cohort boundaries across which benchmark
 // observations must NEVER be silently mixed.
 type PartitionKey struct {
-	EvidenceSource  benchmark.EvidenceSource `json:"evidence_source"`
-	ISPFamily       string                   `json:"isp_family"`
-	ASN             uint                     `json:"asn"`
-	NodeID          string                   `json:"node_id"`
-	InboundID       int                      `json:"inbound_id"`
-	ConfigRevision  string                   `json:"config_revision"`
-	Protocol        string                   `json:"protocol"`
-	Transport       string                   `json:"transport"`
-	Security        string                   `json:"security"`
-	WorkloadID      string                   `json:"workload_id"`
-	WorkloadVersion string                   `json:"workload_version"`
-	EndpointID      string                   `json:"endpoint_id"`
-	ExperimentID    string                   `json:"experiment_id,omitempty"`
+	EvidenceSource     benchmark.EvidenceSource     `json:"evidence_source"`
+	PathClassification benchmark.PathClassification `json:"path_classification"`
+	ISPFamily          string                       `json:"isp_family"`
+	ASN                uint                         `json:"asn"`
+	Region             string                       `json:"region"`
+	AccessType         string                       `json:"access_type"`
+	NodeID             string                       `json:"node_id"`
+	InboundID          int                          `json:"inbound_id"`
+	ConfigRevision     string                       `json:"config_revision"`
+	Protocol           string                       `json:"protocol"`
+	Transport          string                       `json:"transport"`
+	Security           string                       `json:"security"`
+	CoreVersion        string                       `json:"core_version"`
+	ClientVersion      string                       `json:"client_version"`
+	WorkloadID         string                       `json:"workload_id"`
+	WorkloadVersion    string                       `json:"workload_version"`
+	EndpointID         string                       `json:"endpoint_id"`
+	ExperimentID       string                       `json:"experiment_id,omitempty"`
+	ExperimentArm      string                       `json:"experiment_arm,omitempty"`
 }
 
 // Key returns a deterministic collision-free identifier for the partition.
 func (k PartitionKey) Key() string {
-	raw := fmt.Sprintf("%s|%s|%d|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s",
-		k.EvidenceSource, k.ISPFamily, k.ASN, k.NodeID, k.InboundID,
-		k.ConfigRevision, k.Protocol, k.Transport, k.Security,
-		k.WorkloadID, k.WorkloadVersion, k.EndpointID, k.ExperimentID)
+	raw := fmt.Sprintf("%s|%s|%s|%d|%s|%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s",
+		k.EvidenceSource, k.PathClassification, k.ISPFamily, k.ASN, k.Region, k.AccessType,
+		k.NodeID, k.InboundID, k.ConfigRevision, k.Protocol, k.Transport, k.Security,
+		k.CoreVersion, k.ClientVersion, k.WorkloadID, k.WorkloadVersion,
+		k.EndpointID, k.ExperimentID, k.ExperimentArm)
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:16])
 }
 
-// MetricSummary captures distribution percentiles, dispersion, confidence
-// intervals (only when n >= 5), and explicit outlier counts without discarding data.
+// MetricSummary captures distribution percentiles of per-job summaries,
+// dispersion, Student-t confidence intervals (only when n >= 5 AND independence
+// holds), and explicit outlier counts without discarding slow/bad observations.
 type MetricSummary struct {
-	State        optimizer.MetricState `json:"state"`
-	Count        int                   `json:"count"`
-	Median       float64               `json:"median,omitempty"`
-	P50          float64               `json:"p50,omitempty"`
-	P95          float64               `json:"p95,omitempty"`
-	P99          float64               `json:"p99,omitempty"`
-	P99Available bool                  `json:"p99_available,omitempty"`
-	IQR          float64               `json:"iqr,omitempty"`
-	MAD          float64               `json:"mad,omitempty"`
-	Mean         float64               `json:"mean,omitempty"`
-	CI95Low      float64               `json:"ci95_low,omitempty"`
-	CI95High     float64               `json:"ci95_high,omitempty"`
-	CIAvailable  bool                  `json:"ci_available,omitempty"`
-	OutlierCount int                   `json:"outlier_count,omitempty"`
-	Unit         string                `json:"unit,omitempty"`
-	Definition   string                `json:"definition,omitempty"`
-	Reason       string                `json:"reason,omitempty"`
+	State             optimizer.MetricState `json:"state"`
+	DistributionScope string                `json:"distribution_scope,omitempty"`
+	Count             int                   `json:"count"`
+	Median            float64               `json:"median,omitempty"`
+	P50               float64               `json:"p50,omitempty"`
+	P95               float64               `json:"p95,omitempty"`
+	P99               float64               `json:"p99,omitempty"`
+	P99Available      bool                  `json:"p99_available,omitempty"`
+	IQR               float64               `json:"iqr,omitempty"`
+	MAD               float64               `json:"mad,omitempty"`
+	Mean              float64               `json:"mean,omitempty"`
+	CI95Low           float64               `json:"ci95_low,omitempty"`
+	CI95High          float64               `json:"ci95_high,omitempty"`
+	CIAvailable       bool                  `json:"ci_available,omitempty"`
+	IndependenceMet   bool                  `json:"independence_met,omitempty"`
+	UncertaintyNote   string                `json:"uncertainty_note,omitempty"`
+	OutlierCount      int                   `json:"outlier_count,omitempty"`
+	Unit              string                `json:"unit,omitempty"`
+	Definition        string                `json:"definition,omitempty"`
+	Reason            string                `json:"reason,omitempty"`
 }
 
 // Aggregate summarizes one strictly partitioned cohort of validated benchmark results.
@@ -87,7 +120,13 @@ type Aggregate struct {
 	OperationalEligible      bool                     `json:"operational_eligible"`
 	EvidenceQuality          string                   `json:"evidence_quality"`
 	CoverageStatus           benchmark.CoverageStatus `json:"coverage_status"`
+	PathTrustAssumption      string                   `json:"path_trust_assumption,omitempty"`
+	RegisteredAgents         int                      `json:"registered_agents,omitempty"`
+	DistinctObservedAgents   int                      `json:"distinct_observed_agents"`
+	IndependentAgents        int                      `json:"independent_agents"`
+	IndependentWindows       int                      `json:"independent_windows"`
 	CompletedWorkloads       int                      `json:"completed_workloads"`
+	FailedWorkloads          int                      `json:"failed_workloads"`
 	TotalAttempts            int                      `json:"total_attempts"`
 	TotalSuccesses           int                      `json:"total_successes"`
 	TotalFailures            int                      `json:"total_failures"`
@@ -95,8 +134,7 @@ type Aggregate struct {
 	TotalConnectFailures     int                      `json:"total_connect_failures"`
 	TotalInterrupted         int                      `json:"total_interrupted"`
 	AuthoritativeSuccessRate optimizer.Metric         `json:"authoritative_success_rate"`
-	IndependentAgents        int                      `json:"independent_agents"`
-	IndependentWindows       int                      `json:"independent_windows"`
+	ExcludedStaleCount       int                      `json:"excluded_stale_count,omitempty"`
 	DistinctRegions          []string                 `json:"distinct_regions,omitempty"`
 	AccessTypes              []string                 `json:"access_types,omitempty"`
 	ForeignOrVPSCount        int                      `json:"foreign_or_vps_count,omitempty"`
@@ -121,17 +159,20 @@ type Aggregate struct {
 // independence thresholds.
 type Options struct {
 	MaxAge                time.Duration
+	MaxFutureSkew         time.Duration
 	WindowBucket          time.Duration
 	MinCompletedWorkloads int
 	MinAttempts           int
 	MinIndependentAgents  int
 	MinIndependentWindows int
+	RegisteredAgentCount  int
 }
 
-// DefaultOptions returns conservative Milestone 2 evidence acceptance thresholds.
+// DefaultOptions returns conservative evidence acceptance thresholds.
 func DefaultOptions() Options {
 	return Options{
 		MaxAge:                24 * time.Hour,
+		MaxFutureSkew:         5 * time.Minute,
 		WindowBucket:          15 * time.Minute,
 		MinCompletedWorkloads: 3,
 		MinAttempts:           30,
@@ -159,10 +200,10 @@ func tCritical95(df int) float64 {
 	return 1.95996
 }
 
-// summarizeMetric preserves all usable samples, flags Tukey/MAD outliers
-// explicitly without dropping slow or bad observations, and computes P99 (>=20)
-// and Student-t 95% CI (>=5) only when supported by sample count.
-func summarizeMetric(vals []float64, sawUnsupported, sawMissing bool, unit, def, reason string) MetricSummary {
+// summarizeMetric preserves all usable per-job summary samples, explicitly
+// labels distribution scope, flags Tukey/MAD outliers without discarding slow
+// or bad observations, and computes Student-t 95% CI (>=5 AND independence).
+func summarizeMetric(vals []float64, independenceMet bool, sawUnsupported, sawMissing bool, unit, def, reason string) MetricSummary {
 	if len(vals) == 0 {
 		st := optimizer.MetricMissing
 		r := reason
@@ -174,7 +215,13 @@ func summarizeMetric(vals []float64, sawUnsupported, sawMissing bool, unit, def,
 		} else if !sawMissing && r == "" {
 			r = "not_measured"
 		}
-		return MetricSummary{State: st, Unit: unit, Definition: def, Reason: r}
+		return MetricSummary{
+			State:             st,
+			DistributionScope: "per_job_summary_distribution",
+			Unit:              unit,
+			Definition:        def,
+			Reason:            r,
+		}
 	}
 
 	sorted := append([]float64(nil), vals...)
@@ -212,23 +259,25 @@ func summarizeMetric(vals []float64, sawUnsupported, sawMissing bool, unit, def,
 	}
 
 	out := MetricSummary{
-		State:        optimizer.MetricMeasured,
-		Count:        n,
-		Median:       med,
-		P50:          med,
-		P95:          p95,
-		IQR:          iqr,
-		MAD:          mad,
-		Mean:         mean,
-		OutlierCount: outliers,
-		Unit:         unit,
-		Definition:   def,
+		State:             optimizer.MetricMeasured,
+		DistributionScope: "per_job_summary_distribution",
+		Count:             n,
+		Median:            med,
+		P50:               med,
+		P95:               p95,
+		IQR:               iqr,
+		MAD:               mad,
+		Mean:              mean,
+		IndependenceMet:   independenceMet,
+		OutlierCount:      outliers,
+		Unit:              unit,
+		Definition:        def,
 	}
 	if n >= 20 {
 		out.P99 = stats.Percentile(sorted, 99)
 		out.P99Available = true
 	}
-	if n >= 5 {
+	if n >= 5 && independenceMet {
 		var sq float64
 		for _, v := range sorted {
 			d := v - mean
@@ -239,7 +288,11 @@ func summarizeMetric(vals []float64, sawUnsupported, sawMissing bool, unit, def,
 		out.CI95Low = mean - margin
 		out.CI95High = mean + margin
 		out.CIAvailable = true
+	} else if n >= 5 && !independenceMet {
+		out.UncertaintyNote = "confidence_interval_omitted_insufficient_sample_independence"
+		out.Reason = "insufficient_sample_independence"
 	} else {
+		out.UncertaintyNote = "confidence_interval_requires_at_least_5_independent_observations"
 		out.Reason = "insufficient_samples_for_ci_min_5"
 	}
 	return out
@@ -257,12 +310,25 @@ func isForeignOrVPS(rec storage.BenchmarkResultRecord) bool {
 	return false
 }
 
-// Compute groups non-invalidated, non-rejected BenchmarkResultRecords by
-// strict PartitionKey and computes deterministic statistical summaries.
+func isCompletedWorkload(r storage.BenchmarkResultRecord) bool {
+	return r.Successes > 0 && strings.TrimSpace(r.CancelReason) == ""
+}
+
+// Compute filters ineligible rows and returns strictly partitioned cohort aggregates.
 func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Time) []Aggregate {
+	return ComputeDetailed(results, opts, now).Aggregates
+}
+
+// ComputeDetailed filters invalidated, rejected, flagged, future-dated, and stale
+// rows BEFORE cohort aggregation, returning both cohort aggregates and an audit
+// report of excluded observations with explicit reason codes.
+func ComputeDetailed(results []storage.BenchmarkResultRecord, opts Options, now time.Time) ComputeReport {
 	def := DefaultOptions()
 	if opts.MaxAge <= 0 {
 		opts.MaxAge = def.MaxAge
+	}
+	if opts.MaxFutureSkew <= 0 {
+		opts.MaxFutureSkew = def.MaxFutureSkew
 	}
 	if opts.WindowBucket <= 0 {
 		opts.WindowBucket = def.WindowBucket
@@ -280,42 +346,100 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 		opts.MinIndependentWindows = def.MinIndependentWindows
 	}
 
-	buckets := map[string]*struct {
-		key  PartitionKey
-		rows []storage.BenchmarkResultRecord
-	}{}
+	report := ComputeReport{
+		ExcludedByReason: make(map[string]int),
+	}
+	exclude := func(r storage.BenchmarkResultRecord, reason, detail string) {
+		report.ExcludedSamples = append(report.ExcludedSamples, ExcludedSample{
+			ResultID:   r.ResultID,
+			JobID:      r.JobID,
+			AgentID:    r.AgentID,
+			ISPFamily:  r.ISPFamily,
+			MeasuredAt: r.MeasuredAt,
+			ReasonCode: reason,
+			Detail:     detail,
+		})
+		report.ExcludedByReason[reason]++
+	}
+
+	type bucket struct {
+		key           PartitionKey
+		rows          []storage.BenchmarkResultRecord
+		staleOnlyRows []storage.BenchmarkResultRecord
+		excludedStale int
+	}
+	buckets := map[string]*bucket{}
+	getBucket := func(pk PartitionKey) *bucket {
+		k := pk.Key()
+		b, ok := buckets[k]
+		if !ok {
+			b = &bucket{key: pk}
+			buckets[k] = b
+		}
+		return b
+	}
 
 	for _, r := range results {
-		if r.Invalidated || r.ValidationStatus == benchmark.ValidationRejected {
-			continue
-		}
 		isp := r.ISPFamily
 		if strings.TrimSpace(isp) == "" {
 			isp = "unknown"
 		}
-		pk := PartitionKey{
-			EvidenceSource:  benchmark.EvidenceSource(r.EvidenceSource),
-			ISPFamily:       isp,
-			ASN:             r.ASN,
-			NodeID:          r.NodeID,
-			InboundID:       r.InboundID,
-			ConfigRevision:  r.ConfigRevision,
-			Protocol:        r.Protocol,
-			Transport:       r.Transport,
-			Security:        r.Security,
-			WorkloadID:      r.WorkloadID,
-			WorkloadVersion: r.WorkloadVersion,
-			EndpointID:      r.EndpointID,
-			ExperimentID:    r.ExperimentID,
+		if r.Invalidated {
+			exclude(r, "invalidated", r.InvalidatedReason)
+			continue
 		}
-		k := pk.Key()
-		b, ok := buckets[k]
-		if !ok {
-			b = &struct {
-				key  PartitionKey
-				rows []storage.BenchmarkResultRecord
-			}{key: pk}
-			buckets[k] = b
+		if r.ValidationStatus == benchmark.ValidationRejected {
+			exclude(r, "validation_rejected", "")
+			continue
+		}
+		if r.ValidationStatus == benchmark.ValidationFlagged || len(r.ValidationFlags) > 0 {
+			exclude(r, "validation_flagged", strings.Join(r.ValidationFlags, ","))
+			continue
+		}
+		if r.MeasuredAt.IsZero() {
+			exclude(r, "missing_measured_at", "")
+			continue
+		}
+		if r.MeasuredAt.After(now.Add(opts.MaxFutureSkew)) {
+			exclude(r, "future_dated", r.MeasuredAt.UTC().Format(time.RFC3339))
+			continue
+		}
+
+		pathClass := benchmark.PathClassification(strings.TrimSpace(r.PathClassification))
+		if pathClass == "" {
+			pathClass = benchmark.PathUnverified
+		}
+		acc := strings.TrimSpace(r.AccessType)
+		if acc == "" {
+			acc = string(benchmark.AccessUnknown)
+		}
+		pk := PartitionKey{
+			EvidenceSource:     benchmark.EvidenceSource(r.EvidenceSource),
+			PathClassification: pathClass,
+			ISPFamily:          isp,
+			ASN:                r.ASN,
+			Region:             geoip.CleanProvince(r.Region),
+			AccessType:         acc,
+			NodeID:             r.NodeID,
+			InboundID:          r.InboundID,
+			ConfigRevision:     r.ConfigRevision,
+			Protocol:           r.Protocol,
+			Transport:          r.Transport,
+			Security:           r.Security,
+			CoreVersion:        r.CoreVersion,
+			ClientVersion:      r.ClientVersion,
+			WorkloadID:         r.WorkloadID,
+			WorkloadVersion:    r.WorkloadVersion,
+			EndpointID:         r.EndpointID,
+			ExperimentID:       r.ExperimentID,
+			ExperimentArm:      r.ExperimentArm,
+		}
+		b := getBucket(pk)
+		if now.Sub(r.MeasuredAt) > opts.MaxAge {
+			exclude(r, "stale_observation", r.MeasuredAt.UTC().Format(time.RFC3339))
+			b.staleOnlyRows = append(b.staleOnlyRows, r)
+			b.excludedStale++
+			continue
 		}
 		b.rows = append(b.rows, r)
 	}
@@ -323,6 +447,46 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 	out := make([]Aggregate, 0, len(buckets))
 	for ak, b := range buckets {
 		rows := b.rows
+		if len(rows) == 0 {
+			var latestStale time.Time
+			for _, sr := range b.staleOnlyRows {
+				if latestStale.IsZero() || sr.MeasuredAt.After(latestStale) {
+					latestStale = sr.MeasuredAt
+				}
+			}
+			quality := QualityStale
+			if !b.key.EvidenceSource.IsOperationalEligible() {
+				quality = QualityNonOperationalSource
+			}
+			emptyMsg := "all_observations_stale_excluded"
+			out = append(out, Aggregate{
+				Key:                 b.key,
+				AggregateKey:        ak,
+				OperationalEligible: false,
+				EvidenceQuality:     quality,
+				CoverageStatus:      benchmark.CoverageInsufficient,
+				PathTrustAssumption: b.key.PathClassification.TrustAssumption(),
+				RegisteredAgents:    opts.RegisteredAgentCount,
+				ExcludedStaleCount:  b.excludedStale,
+				DownloadMbps:        summarizeMetric(nil, false, false, true, "Mbps", "useful_application_bytes/elapsed", emptyMsg),
+				UploadMbps:          summarizeMetric(nil, false, false, true, "Mbps", "useful_application_bytes/elapsed", emptyMsg),
+				ConnectMs:           summarizeMetric(nil, false, false, true, "ms", "tcp_handshake_ms", emptyMsg),
+				RTTP50Ms:            summarizeMetric(nil, false, false, true, "ms", "application_rtt_p50", emptyMsg),
+				RTTP95Ms:            summarizeMetric(nil, false, false, true, "ms", "application_rtt_p95", emptyMsg),
+				LoadedRTTMs:         summarizeMetric(nil, false, false, true, "ms", "loaded_application_rtt_p95", emptyMsg),
+				JitterMs:            summarizeMetric(nil, false, false, true, "ms", benchmark.JitterDefIPDV, emptyMsg),
+				PacketLossRate:      summarizeMetric(nil, false, true, true, "fraction", "measured_packet_loss", "unsupported_in_userspace_http"),
+				RetransmissionRate:  summarizeMetric(nil, false, true, true, "fraction", "measured_tcp_retransmission", "unsupported_in_userspace_http"),
+				FirstMeasuredAt:     latestStale,
+				LastMeasuredAt:      latestStale,
+				ComputedAt:          now,
+				ExpiresAt:           latestStale.Add(opts.MaxAge),
+				Fresh:               false,
+				Caveats:             []string{fmt.Sprintf("all %d observation(s) exceeded max_age %s and were excluded prior to statistics", len(b.staleOnlyRows), opts.MaxAge)},
+			})
+			continue
+		}
+
 		agents := map[string]bool{}
 		windows := map[int64]bool{}
 		regions := map[string]bool{}
@@ -330,6 +494,8 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 
 		var (
 			firstAt, lastAt time.Time
+			completedWL     int
+			failedWL        int
 			totAtt          int
 			totSucc         int
 			totFail         int
@@ -367,6 +533,12 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 				if lastAt.IsZero() || r.MeasuredAt.After(lastAt) {
 					lastAt = r.MeasuredAt
 				}
+			}
+
+			if isCompletedWorkload(r) {
+				completedWL++
+			} else {
+				failedWL++
 			}
 
 			totAtt += r.Attempts
@@ -418,7 +590,7 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 		regList := mapKeysSorted(regions)
 		accList := mapKeysSorted(accessTypes)
 
-		fresh := !lastAt.IsZero() && now.Sub(lastAt) <= opts.MaxAge && !now.Before(lastAt.Add(-2*time.Minute))
+		fresh := !lastAt.IsZero() && now.Sub(lastAt) <= opts.MaxAge && !now.Before(lastAt.Add(-opts.MaxFutureSkew))
 		expiresAt := lastAt.Add(opts.MaxAge)
 
 		var (
@@ -433,6 +605,14 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 			quality = QualityNonOperationalSource
 			coverage = benchmark.CoverageInsufficient
 			caveats = append(caveats, fmt.Sprintf("source %q is non-operational and cannot enter production ISP evidence", b.key.EvidenceSource))
+		case b.key.PathClassification == benchmark.PathControlledLab || !b.key.PathClassification.Valid():
+			quality = QualityNonOperationalSource
+			coverage = benchmark.CoverageInsufficient
+			caveats = append(caveats, fmt.Sprintf("path classification %q is not operational ISP field evidence", b.key.PathClassification))
+		case b.key.InboundID > 0 && !b.key.PathClassification.EligibleForInboundOperational():
+			quality = QualityUnverifiedPath
+			coverage = benchmark.CoverageInsufficient
+			caveats = append(caveats, fmt.Sprintf("path classification %q is unverified for inbound #%d evaluation", b.key.PathClassification, b.key.InboundID))
 		case foreignVPS > 0 && foreignVPS == len(rows):
 			quality = QualityForeignOrDatacenterOnly
 			coverage = benchmark.CoverageInsufficient
@@ -441,14 +621,14 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 			quality = QualityStale
 			coverage = benchmark.CoverageInsufficient
 			caveats = append(caveats, fmt.Sprintf("latest measurement at %s exceeded max_age %s", lastAt.UTC().Format(time.RFC3339), opts.MaxAge))
-		case len(rows) < opts.MinCompletedWorkloads || totAtt < opts.MinAttempts:
+		case completedWL < opts.MinCompletedWorkloads || totAtt < opts.MinAttempts:
 			quality = QualityInsufficientEvidence
 			if len(agents) == 1 {
 				coverage = benchmark.CoverageSingleAgentLimited
 			} else {
 				coverage = benchmark.CoverageInsufficient
 			}
-			caveats = append(caveats, fmt.Sprintf("below screening minimum (%d/%d workloads, %d/%d attempts)", len(rows), opts.MinCompletedWorkloads, totAtt, opts.MinAttempts))
+			caveats = append(caveats, fmt.Sprintf("below screening minimum (%d/%d completed workloads, %d/%d attempts; failed_workloads=%d)", completedWL, opts.MinCompletedWorkloads, totAtt, opts.MinAttempts, failedWL))
 		case len(agents) < opts.MinIndependentAgents || len(windows) < opts.MinIndependentWindows:
 			quality = QualityLimitedSingleAgent
 			coverage = benchmark.CoverageSingleAgentLimited
@@ -466,14 +646,27 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 		if foreignVPS > 0 && foreignVPS < len(rows) {
 			caveats = append(caveats, fmt.Sprintf("%d/%d sample(s) flagged as foreign/VPS or ISP-mismatched", foreignVPS, len(rows)))
 		}
+		if b.excludedStale > 0 {
+			caveats = append(caveats, fmt.Sprintf("%d stale sample(s) excluded prior to cohort statistics", b.excludedStale))
+		}
+		if ta := b.key.PathClassification.TrustAssumption(); ta != "" {
+			caveats = append(caveats, ta)
+		}
 
+		ciIndependent := len(agents) >= 2 || len(windows) >= 3
 		agg := Aggregate{
 			Key:                      b.key,
 			AggregateKey:             ak,
 			OperationalEligible:      eligible,
 			EvidenceQuality:          quality,
 			CoverageStatus:           coverage,
-			CompletedWorkloads:       len(rows),
+			PathTrustAssumption:      b.key.PathClassification.TrustAssumption(),
+			RegisteredAgents:         opts.RegisteredAgentCount,
+			DistinctObservedAgents:   len(agents),
+			IndependentAgents:        len(agents),
+			IndependentWindows:       len(windows),
+			CompletedWorkloads:       completedWL,
+			FailedWorkloads:          failedWL,
 			TotalAttempts:            totAtt,
 			TotalSuccesses:           totSucc,
 			TotalFailures:            totFail,
@@ -481,20 +674,19 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 			TotalConnectFailures:     totConnFail,
 			TotalInterrupted:         totInt,
 			AuthoritativeSuccessRate: authSR,
-			IndependentAgents:        len(agents),
-			IndependentWindows:       len(windows),
+			ExcludedStaleCount:       b.excludedStale,
 			DistinctRegions:          regList,
 			AccessTypes:              accList,
 			ForeignOrVPSCount:        foreignVPS,
-			DownloadMbps:             summarizeMetric(dlVals, false, true, "Mbps", "useful_application_bytes/elapsed", "download_not_measured"),
-			UploadMbps:               summarizeMetric(ulVals, false, true, "Mbps", "useful_application_bytes/elapsed", "upload_not_measured"),
-			ConnectMs:                summarizeMetric(connVals, false, true, "ms", "tcp_handshake_ms", "connect_not_measured"),
-			RTTP50Ms:                 summarizeMetric(p50Vals, false, true, "ms", "application_rtt_p50", "rtt_not_measured"),
-			RTTP95Ms:                 summarizeMetric(p95Vals, false, true, "ms", "application_rtt_p95", "rtt_not_measured"),
-			LoadedRTTMs:              summarizeMetric(loadedVals, false, true, "ms", "loaded_application_rtt_p95", "loaded_rtt_not_measured"),
-			JitterMs:                 summarizeMetric(jitterVals, false, true, "ms", benchmark.JitterDefIPDV, "jitter_not_measured"),
-			PacketLossRate:           summarizeMetric(lossVals, lossUnsupported, true, "fraction", "measured_packet_loss", "unsupported_in_userspace_http"),
-			RetransmissionRate:       summarizeMetric(retransVals, retransUnsupported, true, "fraction", "measured_tcp_retransmission", "unsupported_in_userspace_http"),
+			DownloadMbps:             summarizeMetric(dlVals, ciIndependent, false, true, "Mbps", "useful_application_bytes/elapsed", "download_not_measured"),
+			UploadMbps:               summarizeMetric(ulVals, ciIndependent, false, true, "Mbps", "useful_application_bytes/elapsed", "upload_not_measured"),
+			ConnectMs:                summarizeMetric(connVals, ciIndependent, false, true, "ms", "tcp_handshake_ms", "connect_not_measured"),
+			RTTP50Ms:                 summarizeMetric(p50Vals, ciIndependent, false, true, "ms", "application_rtt_p50", "rtt_not_measured"),
+			RTTP95Ms:                 summarizeMetric(p95Vals, ciIndependent, false, true, "ms", "application_rtt_p95", "rtt_not_measured"),
+			LoadedRTTMs:              summarizeMetric(loadedVals, ciIndependent, false, true, "ms", "loaded_application_rtt_p95", "loaded_rtt_not_measured"),
+			JitterMs:                 summarizeMetric(jitterVals, ciIndependent, false, true, "ms", benchmark.JitterDefIPDV, "jitter_not_measured"),
+			PacketLossRate:           summarizeMetric(lossVals, ciIndependent, lossUnsupported, true, "fraction", "measured_packet_loss", "unsupported_in_userspace_http"),
+			RetransmissionRate:       summarizeMetric(retransVals, ciIndependent, retransUnsupported, true, "fraction", "measured_tcp_retransmission", "unsupported_in_userspace_http"),
 			FirstMeasuredAt:          firstAt,
 			LastMeasuredAt:           lastAt,
 			ComputedAt:               now,
@@ -511,7 +703,8 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 		}
 		return out[i].AggregateKey < out[j].AggregateKey
 	})
-	return out
+	report.Aggregates = out
+	return report
 }
 
 // ISPCoverageReport describes verified active evidence coverage for one target
@@ -602,7 +795,9 @@ func BuildISPCoverage(aggs []Aggregate, now time.Time) []ISPCoverageReport {
 		}
 		sort.Slice(rep.ObservedASNs, func(i, j int) bool { return rep.ObservedASNs[i] < rep.ObservedASNs[j] })
 		rep.Regions = mapKeysSorted(regs)
-		rep.VerifiedAgents = best.IndependentAgents
+		if best.OperationalEligible || best.Key.PathClassification.EligibleForInboundOperational() {
+			rep.VerifiedAgents = best.IndependentAgents
+		}
 		rep.IndependentWindows = best.IndependentWindows
 		rep.CompletedWorkloads = sumWorkloads
 		rep.TotalAttempts = sumAttempts

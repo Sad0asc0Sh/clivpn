@@ -16,7 +16,6 @@ import (
 	"clivpn/internal/benchmark/agent"
 	"clivpn/internal/benchmark/aggregate"
 	"clivpn/internal/benchmark/scheduler"
-	"clivpn/internal/config"
 	"clivpn/internal/geoip"
 	"clivpn/internal/optimizer"
 	"clivpn/internal/storage"
@@ -62,7 +61,7 @@ func TestPanelAPISecurityReplayIdempotencyAndNoRawIP(t *testing.T) {
 	now := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
 	st, agID, rawTok := openEvidenceStore(t, now)
 
-	schedCfg := config.BenchmarkSchedulerConfig{
+	schedCfg := benchmark.SchedulerConfig{
 		Enabled:                  true,
 		MaxConcurrentPerAgent:    2,
 		MaxConcurrentPerEndpoint: 4,
@@ -74,7 +73,7 @@ func TestPanelAPISecurityReplayIdempotencyAndNoRawIP(t *testing.T) {
 		MaxRetries:               1,
 	}
 	sched := scheduler.New(st, schedCfg, func() time.Time { return now })
-	bCfg := config.BenchmarkConfig{
+	bCfg := benchmark.Config{
 		Enabled:              true,
 		MaxClockSkewSeconds:  120,
 		MaxRequestBytes:      64 << 10,
@@ -99,7 +98,7 @@ func TestPanelAPISecurityReplayIdempotencyAndNoRawIP(t *testing.T) {
 		NodeID: "node-de", InboundID: 9, ConfigRevision: "rev-1",
 		Protocol: "vless", Transport: "xhttp", Security: "reality",
 		JobKind: string(benchmark.JobCombinedSpeed), WorkloadID: "wl-1", WorkloadVersion: benchmark.DefaultWorkloadVersion,
-		State: "leased", ByteBudget: 10 << 20, CreatedAt: now, StartedAt: now, ExpiresAt: now.Add(time.Minute),
+		State: "leased", LeaseToken: "lease-api-1", ByteBudget: 10 << 20, CreatedAt: now, StartedAt: now, ExpiresAt: now.Add(time.Minute),
 	}); err != nil {
 		t.Fatalf("CreateBenchmarkJob: %v", err)
 	}
@@ -147,9 +146,17 @@ func TestPanelAPISecurityReplayIdempotencyAndNoRawIP(t *testing.T) {
 		SchemaVersion:      benchmark.ResultSchemaVersion,
 		ResultID:           "res-bad-1",
 		JobID:              "job-api-1",
+		LeaseToken:         "lease-api-1",
 		AgentID:            agID,
 		EndpointID:         "ep-de-1",
 		EvidenceSource:     benchmark.SourceActiveBenchmark,
+		PathClassification: benchmark.PathOperatorAttested,
+		NodeID:             "node-de",
+		InboundID:          9,
+		ConfigRevision:     "rev-1",
+		Protocol:           "vless",
+		Transport:          "xhttp",
+		Security:           "reality",
 		WorkloadID:         "wl-1",
 		WorkloadVersion:    benchmark.DefaultWorkloadVersion,
 		MeasuredAt:         now,
@@ -285,8 +292,9 @@ func TestBridgeReportsAndExperimentPersistence(t *testing.T) {
 			_, _, err := st.InsertBenchmarkResult(storage.BenchmarkResultRecord{
 				ResultID: rid, JobID: jid, AgentID: ag, EndpointID: "ep-de-1",
 				SchemaVersion: benchmark.ResultSchemaVersion, PayloadSHA256: rid,
-				EvidenceSource: string(benchmark.SourceActiveBenchmark),
-				NodeID:         "n1", InboundID: 5, ConfigRevision: rev, Protocol: "vless", Transport: tr, Security: "reality",
+				EvidenceSource:     string(benchmark.SourceActiveBenchmark),
+				PathClassification: string(benchmark.PathOperatorAttested),
+				NodeID:             "n1", InboundID: 5, ConfigRevision: rev, Protocol: "vless", Transport: tr, Security: "reality",
 				WorkloadID: "wl-speed", WorkloadVersion: benchmark.DefaultWorkloadVersion,
 				ISPFamily: benchmark.ISPIrancell, ASN: 44244, Region: "Tehran", AccessType: string(benchmark.AccessMobile),
 				ExperimentID: "exp-bridge-1", ExperimentArm: arm, PairID: "pair-" + string(rune('a'+i)),

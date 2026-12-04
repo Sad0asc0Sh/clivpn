@@ -1,6 +1,7 @@
 package endpoint
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -16,10 +17,15 @@ import (
 	"time"
 )
 
+// HeaderEndpointInstance is emitted by controlled benchmark endpoints to allow
+// independent corroboration of destination service instance identity.
+const HeaderEndpointInstance = "X-CLIVPN-Endpoint-Instance"
+
 // Config bounds a controlled benchmark endpoint's auth, concurrency, transfer
 // sizes, request rate, and daily byte budget.
 type Config struct {
 	EndpointID       string
+	InstanceID       string
 	Listen           string
 	TokenHashes      []string
 	MaxConcurrency   int
@@ -48,6 +54,7 @@ func DefaultConfig() Config {
 // client traffic or IPs.
 type ServerMetrics struct {
 	EndpointID          string `json:"endpoint_id"`
+	InstanceID          string `json:"instance_id"`
 	ActiveConcurrency   int64  `json:"active_concurrency"`
 	MaxConcurrency      int    `json:"max_concurrency"`
 	DailyBudgetDay      string `json:"daily_budget_day"`
@@ -67,11 +74,12 @@ type ServerMetrics struct {
 // Server serves authenticated synthetic benchmark traffic strictly from memory
 // without persisting uploaded bytes, proxying URLs, or touching disk files.
 type Server struct {
-	cfg      Config
-	tokenSet []string
-	sem      chan struct{}
-	slab     []byte
-	nowFn    func() time.Time
+	cfg        Config
+	instanceID string
+	tokenSet   []string
+	sem        chan struct{}
+	slab       []byte
+	nowFn      func() time.Time
 
 	rateMu     sync.Mutex
 	rateWindow map[string][]time.Time
@@ -147,8 +155,16 @@ func NewServer(cfg Config) (*Server, error) {
 		slab[i] = byte(x)
 	}
 
+	instID := strings.TrimSpace(cfg.InstanceID)
+	if instID == "" {
+		var rnd [4]byte
+		_, _ = rand.Read(rnd[:])
+		instID = cfg.EndpointID + "-" + hex.EncodeToString(rnd[:])
+	}
+
 	return &Server{
 		cfg:        cfg,
+		instanceID: instID,
 		tokenSet:   hashes,
 		sem:        make(chan struct{}, cfg.MaxConcurrency),
 		slab:       slab,
@@ -268,11 +284,14 @@ func (s *Server) dailyRemaining(now time.Time) (day string, used, remaining int6
 	return day, s.budgetUsed, rem
 }
 
+func (s *Server) InstanceID() string { return s.instanceID }
+
 // Metrics returns a consistent snapshot of endpoint resource usage.
 func (s *Server) Metrics() ServerMetrics {
 	day, used, _ := s.dailyRemaining(s.nowFn())
 	return ServerMetrics{
 		EndpointID:          s.cfg.EndpointID,
+		InstanceID:          s.instanceID,
 		ActiveConcurrency:   s.activeConc.Load(),
 		MaxConcurrency:      s.cfg.MaxConcurrency,
 		DailyBudgetDay:      day,
@@ -338,10 +357,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.healthReqs.Add(1)
+	w.Header().Set(HeaderEndpointInstance, s.instanceID)
 	_, _, rem := s.dailyRemaining(s.nowFn())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                           true,
 		"endpoint_id":                  s.cfg.EndpointID,
+		"endpoint_instance_id":         s.instanceID,
 		"max_download_bytes":           s.cfg.MaxDownloadBytes,
 		"max_upload_bytes":             s.cfg.MaxUploadBytes,
 		"daily_budget_remaining_bytes": rem,
@@ -357,10 +378,12 @@ func (s *Server) handleRTT(w http.ResponseWriter, r *http.Request) {
 	}
 	s.rttReqs.Add(1)
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(HeaderEndpointInstance, s.instanceID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                  true,
-		"endpoint_id":         s.cfg.EndpointID,
-		"server_time_unix_ns": s.nowFn().UnixNano(),
+		"ok":                   true,
+		"endpoint_id":          s.cfg.EndpointID,
+		"endpoint_instance_id": s.instanceID,
+		"server_time_unix_ns":  s.nowFn().UnixNano(),
 	})
 }
 
@@ -397,6 +420,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
 	w.Header().Set("X-CLIVPN-Bench-Bytes", strconv.FormatInt(n, 10))
+	w.Header().Set(HeaderEndpointInstance, s.instanceID)
 	w.WriteHeader(http.StatusOK)
 
 	var sent int64
@@ -427,19 +451,48 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.nowFn()
-	if _, _, rem := s.dailyRemaining(now); rem <= 0 {
+	_, _, rem := s.dailyRemaining(now)
+	if rem <= 0 {
+		s.rejBudget.Add(1)
+		writeJSONError(w, http.StatusTooManyRequests, "daily_budget_exhausted")
+		return
+	}
+	if r.ContentLength > s.cfg.MaxUploadBytes {
+		s.rejValidation.Add(1)
+		writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("upload_exceeds_max_bytes:%d", s.cfg.MaxUploadBytes))
+		return
+	}
+	if r.ContentLength > rem {
 		s.rejBudget.Add(1)
 		writeJSONError(w, http.StatusTooManyRequests, "daily_budget_exhausted")
 		return
 	}
 
-	// Enforce strict upload byte limit before reading body, discarding straight to io.Discard.
-	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes)
+	readCap := s.cfg.MaxUploadBytes
+	budgetTight := false
+	if rem < readCap {
+		readCap = rem
+		budgetTight = true
+	}
+
+	// Enforce strict upload byte limit and remaining daily budget before consuming body.
+	r.Body = http.MaxBytesReader(w, r.Body, readCap)
 	start := s.nowFn()
 	n, err := io.Copy(io.Discard, r.Body)
+	if n > 0 {
+		s.totalULBytes.Add(n)
+	}
 	if err != nil {
+		if n > 0 {
+			_ = s.addActualBytesBudget(n, now)
+		}
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
+			if budgetTight {
+				s.rejBudget.Add(1)
+				writeJSONError(w, http.StatusTooManyRequests, "daily_budget_exhausted")
+				return
+			}
 			s.rejValidation.Add(1)
 			writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("upload_exceeds_max_bytes:%d", s.cfg.MaxUploadBytes))
 			return
@@ -452,17 +505,18 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusTooManyRequests, "daily_budget_exhausted")
 		return
 	}
-	s.totalULBytes.Add(n)
 	durMs := s.nowFn().Sub(start).Milliseconds()
 	if durMs < 0 {
 		durMs = 0
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set(HeaderEndpointInstance, s.instanceID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":             true,
-		"endpoint_id":    s.cfg.EndpointID,
-		"received_bytes": n,
-		"duration_ms":    durMs,
+		"ok":                   true,
+		"endpoint_id":          s.cfg.EndpointID,
+		"endpoint_instance_id": s.instanceID,
+		"received_bytes":       n,
+		"duration_ms":          durMs,
 	})
 }
 

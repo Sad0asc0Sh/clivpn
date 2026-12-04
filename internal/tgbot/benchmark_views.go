@@ -21,6 +21,7 @@ func benchmarkSubmenuKeyboard(language string) *InlineKeyboardMarkup {
 			{button("⬇️⬆️ Download & Upload", "bench:speed"), button("🎮 Gaming quality", "bench:gaming")},
 			{button("🛡️ Data validity", "bench:validity"), button("📜 Test history", "bench:history")},
 			{button("📊 Resource usage", "bench:resources"), button("🛑 Stop active tests", "bench:stop_confirm")},
+			{button("🧬 Capability Registry & Lab", "m3:menu")},
 			{button("🏠 Main menu", "menu")},
 		}}
 	}
@@ -29,6 +30,7 @@ func benchmarkSubmenuKeyboard(language string) *InlineKeyboardMarkup {
 		{button("⬇️⬆️ کیفیت دانلود و آپلود", "bench:speed"), button("🎮 کیفیت Gaming", "bench:gaming")},
 		{button("🛡️ اعتبار داده‌ها", "bench:validity"), button("📜 تاریخچه آزمایش‌ها", "bench:history")},
 		{button("📊 مصرف منابع آزمایش‌ها", "bench:resources"), button("🛑 توقف آزمایش‌های فعال", "bench:stop_confirm")},
+		{button("🧬 رجیستری و آزمایشگاه (M3)", "m3:menu")},
 		{button("🏠 منوی اصلی", "menu")},
 	}}
 }

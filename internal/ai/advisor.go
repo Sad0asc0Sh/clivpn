@@ -89,12 +89,39 @@ type ISPCoverageSummary struct {
 	Caveats            []string  `json:"caveats,omitempty"`
 }
 
+// CapabilitySummary summarizes read-only discovered protocol/core capability
+// state without exposing host file paths, credentials, or panel secrets.
+type CapabilitySummary struct {
+	RegistryRevision     string   `json:"registry_revision,omitempty"`
+	KnownCores           []string `json:"known_cores,omitempty"`
+	PanelAvailable       bool     `json:"panel_available"`
+	UnknownCount         int      `json:"unknown_count"`
+	ConflictingCount     int      `json:"conflicting_count"`
+	DeploymentAuthorized bool     `json:"deployment_authorized"` // always false
+}
+
+// LabValidationSummary summarizes an isolated laboratory run. Laboratory runs
+// never constitute operational Iranian ISP field evidence or deployment approval.
+type LabValidationSummary struct {
+	LabRunID               string `json:"lab_run_id"`
+	ProfileID              string `json:"profile_id"`
+	ProfileRevision        int    `json:"profile_revision"`
+	Status                 string `json:"status"`
+	ExecutionKind          string `json:"execution_kind"`
+	RealRuntimeValidated   bool   `json:"real_runtime_validated"`
+	SyntheticFixturePassed bool   `json:"synthetic_fixture_passed"`
+	OperationalEligible    bool   `json:"operational_eligible"`  // always false
+	DeploymentAuthorized   bool   `json:"deployment_authorized"` // always false
+}
+
 // Input is the full anonymized snapshot handed to the model.
 type Input struct {
 	GeneratedAt       time.Time                  `json:"generated_at"`
 	Routes            []RouteSummary             `json:"routes"`
 	BenchmarkEvidence []BenchmarkEvidenceSummary `json:"benchmark_evidence,omitempty"`
 	ISPCoverage       []ISPCoverageSummary       `json:"isp_coverage,omitempty"`
+	Capability        *CapabilitySummary         `json:"capability,omitempty"`
+	LabValidations    []LabValidationSummary     `json:"lab_validations,omitempty"`
 }
 
 var (
@@ -137,11 +164,36 @@ func Sanitize(in Input) Input {
 			b.EvidenceQuality = redact(b.EvidenceQuality)
 			b.JitterState = redact(b.JitterState)
 			b.PacketLossState = redact(b.PacketLossState)
-			if b.EvidenceSource == "synthetic_demo" || b.EvidenceSource == "imported_test_fixture" {
+			if b.EvidenceSource == "synthetic_demo" || b.EvidenceSource == "imported_test_fixture" || b.EvidenceSource == "lab_validation" {
 				b.OperationalEligible = false
 			}
 			b.DeploymentAuthorized = false
 			out.BenchmarkEvidence[i] = b
+		}
+	}
+	if in.Capability != nil {
+		cs := *in.Capability
+		cs.RegistryRevision = redact(cs.RegistryRevision)
+		if len(cs.KnownCores) > 0 {
+			cores := make([]string, len(cs.KnownCores))
+			for i, kc := range cs.KnownCores {
+				cores[i] = redact(kc)
+			}
+			cs.KnownCores = cores
+		}
+		cs.DeploymentAuthorized = false
+		out.Capability = &cs
+	}
+	if len(in.LabValidations) > 0 {
+		out.LabValidations = make([]LabValidationSummary, len(in.LabValidations))
+		for i, lv := range in.LabValidations {
+			lv.LabRunID = redact(lv.LabRunID)
+			lv.ProfileID = redact(lv.ProfileID)
+			lv.Status = redact(lv.Status)
+			lv.ExecutionKind = redact(lv.ExecutionKind)
+			lv.OperationalEligible = false
+			lv.DeploymentAuthorized = false
+			out.LabValidations[i] = lv
 		}
 	}
 	if len(in.ISPCoverage) > 0 {
@@ -207,17 +259,17 @@ func systemPrompt(lang string) string {
 		return "You are a network anti-DPI advisor for a 3x-ui proxy panel serving Iranian ISPs. " +
 			"Given anonymized aggregated route metrics (ISP/province, protocol/transport/security [reality/tls/none], " +
 			"success%, p50/p95 RTT, early-drop%, retrans_pct, throttle_pct, goodput_kbps, up_retrans_pct, up_throttle_pct, up_goodput_kbps, probe_score) " +
-			"plus optional sanitized benchmark_evidence and isp_coverage summaries, " +
+			"plus optional sanitized benchmark_evidence, isp_coverage, capability, and isolated lab_validations summaries, " +
 			"produce a concise actionable analysis: identify which exact Direct protocol+transport+security stack performs best per ISP for both Download and Upload, " +
 			"pinpoint routes suffering mid-stream DPI packet loss (retrans_pct/up_retrans_pct >= 8%) or burst-then-throttle capping (throttle_pct/up_throttle_pct >= 30% or low goodput_kbps/up_goodput_kbps) even if handshake success is 100%, " +
-			"highlight inbounds with probing risk (probe_score >= 40), highlight missing ISP coverage (INSUFFICIENT_EVIDENCE) and uncertainty, and suggest concrete review candidates " +
-			"(port rotation, REALITY target/SNI swap, transport switch e.g. tcp -> xhttp/ws). Your role is strictly advisory: deterministic policy gates remain authoritative; never authorize deployment, never output auto-apply commands, and never invent raw IPs, measurements, or credentials. Be brief."
+			"highlight inbounds with probing risk (probe_score >= 40), highlight missing ISP coverage (INSUFFICIENT_EVIDENCE) and capability UNKNOWN/CONFLICTING states, and suggest concrete review candidates " +
+			"(port rotation, REALITY target/SNI swap, transport switch e.g. tcp -> xhttp/ws). Treat lab_validations strictly as local isolated checks—NEVER as Iranian ISP field evidence. Your role is strictly advisory: deterministic policy gates remain authoritative; never authorize deployment, never output auto-apply commands, and never invent raw IPs, measurements, or credentials. Be brief."
 	}
 	return "شما مشاور ضد-DPI شبکه برای پنل 3x-ui و ISPهای ایران هستید. " +
-		"با دریافت متریک‌های تجمیعی و ناشناس مسیرها (ISP/استان، پروتکل/ترنسپورت/امنیت [reality/tls/none]، درصد موفقیت هندشیک، RTT p50/p95، افت زودهنگام، retrans_pct، throttle_pct، goodput_kbps، متریک‌های آپلود up_retrans_pct/up_throttle_pct/up_goodput_kbps و امتیاز probing) و خلاصه شواهد اندازه‌گیری (benchmark_evidence و isp_coverage)، " +
+		"با دریافت متریک‌های تجمیعی و ناشناس مسیرها (ISP/استان، پروتکل/ترنسپورت/امنیت [reality/tls/none]، درصد موفقیت هندشیک، RTT p50/p95، افت زودهنگام، retrans_pct، throttle_pct، goodput_kbps، متریک‌های آپلود up_retrans_pct/up_throttle_pct/up_goodput_kbps و امتیاز probing) و خلاصه شواهد اندازه‌گیری (benchmark_evidence، isp_coverage، capability و lab_validations)، " +
 		"یک تحلیل کوتاه و مشورتی ارائه دهید: مشخص کنید کدام ترکیب پروتکل+ترنسپورت+امنیت Direct برای هر ISP بهترین سرعت واقعی دانلود و آپلود را دارد، " +
 		"کدام مسیرها با وجود موفقیت ۱۰۰٪ هندشیک دچار افت بسته بین مسیر (retrans_pct/up_retrans_pct >= 8%) یا تروتل دانلود/آپلود (throttle_pct/up_throttle_pct >= 30%) شده‌اند، " +
-		"کدام اینباندها ریسک probing دارند (امتیاز >= 40)، کمبود پوشش اپراتورها (INSUFFICIENT_EVIDENCE) و عدم قطعیت‌ها را صریح بیان کنید. نقش شما فقط مشورتی است؛ موتور قطعی سیاست مرجع نهایی است؛ هرگز مجوز اعمال خودکار ندهید و IP خام، اندازه\u200cگیری یا اعتبارنامه جعل نکنید. مختصر باشید."
+		"کدام اینباندها ریسک probing دارند (امتیاز >= 40)، کمبود پوشش اپراتورها (INSUFFICIENT_EVIDENCE) و وضعیت‌های UNKNOWN قابلیت‌ها را صریح بیان کنید. نتایج lab_validations را هرگز به عنوان شواهد واقعی ISPهای ایران تلقی نکنید. نقش شما فقط مشورتی است؛ موتور قطعی سیاست مرجع نهایی است؛ هرگز مجوز اعمال خودکار ندهید و IP خام، اندازه\u200cگیری یا اعتبارنامه جعل نکنید. مختصر باشید."
 }
 
 // Analyze sends the anonymized snapshot and returns the model's analysis text.

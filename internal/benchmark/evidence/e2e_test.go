@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +17,6 @@ import (
 	"clivpn/internal/benchmark/aggregate"
 	"clivpn/internal/benchmark/endpoint"
 	"clivpn/internal/benchmark/scheduler"
-	"clivpn/internal/config"
 	"clivpn/internal/geoip"
 	"clivpn/internal/optimizer"
 	"clivpn/internal/storage"
@@ -56,10 +57,16 @@ func TestEndToEndAgentEndpointEvidenceFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("endpoint.NewServer: %v", err)
 	}
-	epHTTP := httptest.NewTLSServer(epSrv.Handler())
+	baseEP := epSrv.Handler()
+	epHTTP := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, endpoint.PathDownload) || strings.HasPrefix(r.URL.Path, endpoint.PathUpload) {
+			time.Sleep(110 * time.Millisecond)
+		}
+		baseEP.ServeHTTP(w, r)
+	}))
 	defer epHTTP.Close()
 
-	schedCfg := config.BenchmarkSchedulerConfig{
+	schedCfg := benchmark.SchedulerConfig{
 		Enabled:                  true,
 		MaxConcurrentPerAgent:    1,
 		MaxConcurrentPerEndpoint: 4,
@@ -71,7 +78,7 @@ func TestEndToEndAgentEndpointEvidenceFlow(t *testing.T) {
 		MaxRetries:               1,
 	}
 	sched := scheduler.New(st, schedCfg, nil)
-	bCfg := config.BenchmarkConfig{
+	bCfg := benchmark.Config{
 		Enabled:              true,
 		RetentionDays:        30,
 		MaxClockSkewSeconds:  120,
@@ -125,17 +132,18 @@ func TestEndToEndAgentEndpointEvidenceFlow(t *testing.T) {
 			t.Fatalf("UpsertBenchmarkAgent: %v", err)
 		}
 		pc, err := agent.NewPanelClient(agent.ClientConfig{
-			PanelURL:      panelHTTP.URL,
-			AgentID:       agID,
-			Token:         tok,
-			AgentVersion:  "v1.5.0-e2e",
-			Capabilities:  []string{"rtt", "download", "upload", "loaded_rtt"},
-			AccessType:    benchmark.AccessMobile,
-			Region:        "Tehran",
-			Allowlist:     al,
-			EndpointToken: epToken,
-			HTTPClient:    pinnedPanelHTTP,
-			EndpointHTTP:  epHTTP.Client(),
+			PanelURL:           panelHTTP.URL,
+			AgentID:            agID,
+			Token:              tok,
+			AgentVersion:       "v1.5.0-e2e",
+			Capabilities:       []string{"rtt", "download", "upload", "loaded_rtt"},
+			AccessType:         benchmark.AccessMobile,
+			PathClassification: benchmark.PathOperatorAttested,
+			Region:             "Tehran",
+			Allowlist:          al,
+			EndpointToken:      epToken,
+			HTTPClient:         pinnedPanelHTTP,
+			EndpointHTTP:       epHTTP.Client(),
 		})
 		if err != nil {
 			t.Fatalf("NewPanelClient: %v", err)
@@ -185,6 +193,12 @@ func TestEndToEndAgentEndpointEvidenceFlow(t *testing.T) {
 		if r.ISPFamily != benchmark.ISPIrancell {
 			t.Fatalf("expected GeoIP Irancell ISPFamily, got %s", r.ISPFamily)
 		}
+		if r.ValidationStatus != benchmark.ValidationValid || len(r.ValidationFlags) > 0 {
+			t.Fatalf("expected valid unflagged E2E result, got status=%s flags=%v path=%s", r.ValidationStatus, r.ValidationFlags, r.PathClassification)
+		}
+	}
+	if _, err := RefreshAggregates(st, aggregate.DefaultOptions(), time.Now().UTC()); err != nil {
+		t.Fatalf("RefreshAggregates error: %v", err)
 	}
 
 	aggs, err := LoadAggregates(st, storage.BenchmarkAggregateFilter{}, time.Now().UTC())

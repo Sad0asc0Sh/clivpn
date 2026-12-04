@@ -15,13 +15,13 @@ import (
 
 // Alert kinds.
 const (
-	KindRouteDisrupted = "ROUTE_DISRUPTED"
-	KindDPIThrottling  = "DPI_THROTTLING"
+	KindRouteDisrupted  = "ROUTE_DISRUPTED"
+	KindDPIThrottling   = "DPI_THROTTLING"
 	KindUploadThrottled = "UPLOAD_THROTTLED"
-	KindNetworkOutage  = "NETWORK_OUTAGE"
-	KindTunnelDown     = "TUNNEL_LINK_DOWN"
-	KindRecovered      = "RECOVERED"
-	KindProbingWarning = "PROBING_WARNING"
+	KindNetworkOutage   = "NETWORK_OUTAGE"
+	KindTunnelDown      = "TUNNEL_LINK_DOWN"
+	KindRecovered       = "RECOVERED"
+	KindProbingWarning  = "PROBING_WARNING"
 )
 
 // NeutralUnknownRTTPenalty prevents unmeasured RTT (0ms) from receiving a fake

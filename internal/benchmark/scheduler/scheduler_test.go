@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"clivpn/internal/benchmark"
-	"clivpn/internal/config"
 	"clivpn/internal/storage"
 )
 
@@ -54,7 +53,7 @@ func openSchedTestStore(t *testing.T, now time.Time) *storage.Store {
 func TestSchedulerDisabledByDefaultAndSafeShutdown(t *testing.T) {
 	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 	st := openSchedTestStore(t, now)
-	s := New(st, config.Default().Benchmark.Scheduler, func() time.Time { return now })
+	s := New(st, benchmark.DefaultConfig().Scheduler, func() time.Time { return now })
 	if s.Enabled() {
 		t.Fatal("default benchmark scheduler must be disabled")
 	}
@@ -74,7 +73,7 @@ func TestSchedulerConcurrencyBudgetsDedupePauseAndRecovery(t *testing.T) {
 	cur := now
 	st := openSchedTestStore(t, now)
 
-	s := New(st, config.BenchmarkSchedulerConfig{
+	s := New(st, benchmark.SchedulerConfig{
 		Enabled:                  true,
 		MaxConcurrentPerAgent:    1,
 		MaxConcurrentPerEndpoint: 2,

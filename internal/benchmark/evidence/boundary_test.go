@@ -4,13 +4,12 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-var forbiddenBenchmarkImports = map[string]bool{
+var forbiddenMutationPackages = map[string]bool{
 	"clivpn/internal/remediate": true,
 	"clivpn/internal/mcp":       true,
 	"clivpn/internal/xui":       true,
@@ -18,45 +17,119 @@ var forbiddenBenchmarkImports = map[string]bool{
 	"clivpn/internal/tuner":     true,
 }
 
-// TestArchitecturalIsolationFromMutationPackages enforces that Milestone 2
-// benchmark and experiment packages can never import remediation/mutation APIs.
+// TestArchitecturalIsolationFromMutationPackages enforces that Milestone 2 and
+// Milestone 3 isolated packages can NEVER directly or transitively import
+// remediation, MCP, 3x-ui mutation, subproxy, or host-tuning packages.
 func TestArchitecturalIsolationFromMutationPackages(t *testing.T) {
-	// Resolve repository root relative to internal/benchmark/evidence.
 	root := filepath.Clean(filepath.Join("..", "..", ".."))
-	dirs := []string{
-		filepath.Join(root, "internal", "benchmark"),
-		filepath.Join(root, "internal", "experiment"),
-		filepath.Join(root, "cmd", "clivpn-bench-agent"),
+	const modulePrefix = "clivpn/"
+
+	runtimeImports := map[string]map[string]bool{}
+	testImports := map[string]map[string]bool{}
+	fset := token.NewFileSet()
+
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			base := d.Name()
+			if base == ".git" || base == "vendor" || base == ".testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		relDir, err := filepath.Rel(root, filepath.Dir(path))
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(relDir)
+		if relSlash == "." {
+			return nil
+		}
+		pkgPath := modulePrefix + relSlash
+
+		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if err != nil {
+			return err
+		}
+		target := runtimeImports
+		if strings.HasSuffix(path, "_test.go") {
+			target = testImports
+		}
+		if target[pkgPath] == nil {
+			target[pkgPath] = map[string]bool{}
+		}
+		for _, imp := range f.Imports {
+			unquoted := strings.Trim(imp.Path.Value, `"`)
+			target[pkgPath][unquoted] = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir %s: %v", root, err)
 	}
-	for _, d := range dirs {
-		if _, err := os.Stat(d); err != nil {
-			t.Fatalf("required isolated package directory missing %s: %v", d, err)
+
+	isolatedPrefixes := []string{
+		"clivpn/internal/benchmark",
+		"clivpn/internal/experiment",
+		"clivpn/internal/capability",
+		"clivpn/internal/profile",
+		"clivpn/internal/lab",
+		"clivpn/cmd/clivpn-bench-agent",
+	}
+
+	var isolatedPkgs []string
+	seenIso := map[string]bool{}
+	for _, m := range []map[string]map[string]bool{runtimeImports, testImports} {
+		for pkg := range m {
+			for _, pfx := range isolatedPrefixes {
+				if pkg == pfx || strings.HasPrefix(pkg, pfx+"/") {
+					if !seenIso[pkg] {
+						seenIso[pkg] = true
+						isolatedPkgs = append(isolatedPkgs, pkg)
+					}
+				}
+			}
+		}
+	}
+	if len(isolatedPkgs) < 6 {
+		t.Fatalf("expected isolated Milestone 2/3 packages discovered, got %v", isolatedPkgs)
+	}
+
+	// Verify both runtime transitive closures AND test transitive closures.
+	walkForbidden := func(start string, seeds map[string]bool) {
+		visited := map[string]bool{start: true}
+		var queue []string
+		for imp := range seeds {
+			if forbiddenMutationPackages[imp] {
+				t.Errorf("direct forbidden import: %s imports %q", start, imp)
+			}
+			if strings.HasPrefix(imp, modulePrefix) && !visited[imp] {
+				visited[imp] = true
+				queue = append(queue, imp)
+			}
+		}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			for imp := range runtimeImports[cur] {
+				if forbiddenMutationPackages[imp] {
+					t.Errorf("transitive architectural breach: %s -> ... -> %s imports %q", start, cur, imp)
+				}
+				if strings.HasPrefix(imp, modulePrefix) && !visited[imp] {
+					visited[imp] = true
+					queue = append(queue, imp)
+				}
+			}
 		}
 	}
 
-	fset := token.NewFileSet()
-	for _, base := range dirs {
-		err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() || !strings.HasSuffix(path, ".go") {
-				return nil
-			}
-			f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
-			if err != nil {
-				return err
-			}
-			for _, imp := range f.Imports {
-				unquoted := strings.Trim(imp.Path.Value, `"`)
-				if forbiddenBenchmarkImports[unquoted] {
-					t.Errorf("%s imports forbidden mutation/production package %q", path, unquoted)
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("WalkDir %s: %v", base, err)
-		}
+	for _, start := range isolatedPkgs {
+		walkForbidden(start+" (runtime)", runtimeImports[start])
+		walkForbidden(start+" (tests)", testImports[start])
 	}
 }

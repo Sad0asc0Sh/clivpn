@@ -11,6 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"clivpn/internal/benchmark"
 	"clivpn/internal/notify"
 	"clivpn/internal/subproxy"
 )
@@ -138,42 +139,41 @@ type OptimizerConfig struct {
 	Ranking   OptimizerRankingConfig `yaml:"ranking"`
 }
 
-// BenchmarkSchedulerConfig controls bounded active benchmark scheduling.
-// The scheduler is disabled by default and carries zero mutation privileges.
-type BenchmarkSchedulerConfig struct {
-	Enabled                  bool `yaml:"enabled"`
-	MaxConcurrentPerAgent    int  `yaml:"max_concurrent_per_agent"`
-	MaxConcurrentPerEndpoint int  `yaml:"max_concurrent_per_endpoint"`
-	MaxConcurrentGlobal      int  `yaml:"max_concurrent_global"`
-	PerAgentDailyMB          int  `yaml:"per_agent_daily_mb"`
-	PerNodeDailyMB           int  `yaml:"per_node_daily_mb"`
-	GlobalDailyMB            int  `yaml:"global_daily_mb"`
-	JobTimeoutSeconds        int  `yaml:"job_timeout_seconds"`
-	MaxRetries               int  `yaml:"max_retries"`
+// BenchmarkSchedulerConfig aliases benchmark.SchedulerConfig for YAML config compatibility.
+type BenchmarkSchedulerConfig = benchmark.SchedulerConfig
+
+// BenchmarkEndpointConfig aliases benchmark.EndpointConfig for YAML config compatibility.
+type BenchmarkEndpointConfig = benchmark.EndpointConfig
+
+// BenchmarkConfig aliases benchmark.Config for YAML config compatibility.
+type BenchmarkConfig = benchmark.Config
+
+// CapabilityConfig controls bounded, read-only protocol capability discovery.
+// It is disabled by default and carries zero mutation privileges.
+type CapabilityConfig struct {
+	Enabled                 bool   `yaml:"enabled"`
+	DiscoveryMode           string `yaml:"discovery_mode"` // always forced "read_only"
+	XrayBinaryPath          string `yaml:"xray_binary_path,omitempty"`
+	XrayExpectedSHA256      string `yaml:"xray_expected_sha256,omitempty"`
+	SingBoxBinaryPath       string `yaml:"singbox_binary_path,omitempty"`
+	SingBoxExpectedSHA256   string `yaml:"singbox_expected_sha256,omitempty"`
+	DiscoveryTimeoutSeconds int    `yaml:"discovery_timeout_seconds"`
+	CacheTTLHours           int    `yaml:"cache_ttl_hours"`
 }
 
-// BenchmarkEndpointConfig configures the optional controlled benchmark endpoint.
-type BenchmarkEndpointConfig struct {
-	Enabled         bool     `yaml:"enabled"`
-	Listen          string   `yaml:"listen"`
-	EndpointID      string   `yaml:"endpoint_id,omitempty"`
-	TokenHashes     []string `yaml:"token_hashes,omitempty"`
-	MaxConcurrency  int      `yaml:"max_concurrency"`
-	MaxDownloadMB   int      `yaml:"max_download_mb"`
-	MaxUploadMB     int      `yaml:"max_upload_mb"`
-	DailyBudgetMB   int      `yaml:"daily_budget_mb"`
-	RateLimitPerMin int      `yaml:"rate_limit_per_min"`
-}
-
-// BenchmarkConfig configures the read-only Milestone 2 measurement foundation.
-type BenchmarkConfig struct {
-	Enabled              bool                     `yaml:"enabled"`
-	RetentionDays        int                      `yaml:"retention_days"`
-	MaxClockSkewSeconds  int                      `yaml:"max_clock_skew_seconds"`
-	MaxRequestBytes      int                      `yaml:"max_request_bytes"`
-	AgentRateLimitPerMin int                      `yaml:"agent_rate_limit_per_min"`
-	Scheduler            BenchmarkSchedulerConfig `yaml:"scheduler"`
-	Endpoint             BenchmarkEndpointConfig  `yaml:"endpoint"`
+// LabConfig controls the disabled-by-default isolated laboratory runner.
+// mode is always forced to "isolated" and allow_production_access is always false.
+type LabConfig struct {
+	Enabled               bool   `yaml:"enabled"`
+	Mode                  string `yaml:"mode"`                    // always forced "isolated"
+	AllowProductionAccess bool   `yaml:"allow_production_access"` // always forced false
+	WorkDir               string `yaml:"work_dir,omitempty"`
+	TimeoutSeconds        int    `yaml:"timeout_seconds"`
+	MaxConcurrentRuns     int    `yaml:"max_concurrent_runs"`
+	MaxArtifactMB         int    `yaml:"max_artifact_mb"`
+	MaxDownloadMB         int    `yaml:"max_download_mb"`
+	MaxUploadMB           int    `yaml:"max_upload_mb"`
+	RetentionDays         int    `yaml:"retention_days"`
 }
 
 // UpdateConfig controls the GitHub-release self-updater.
@@ -199,6 +199,8 @@ type Config struct {
 	Remediation RemediationConfig `yaml:"remediation"`
 	Optimizer   OptimizerConfig   `yaml:"optimizer"`
 	Benchmark   BenchmarkConfig   `yaml:"benchmark"`
+	Capability  CapabilityConfig  `yaml:"capability"`
+	Lab         LabConfig         `yaml:"lab"`
 	Update      UpdateConfig      `yaml:"update"`
 }
 
@@ -314,6 +316,23 @@ func Default() *Config {
 				DailyBudgetMB:   2048,
 				RateLimitPerMin: 120,
 			},
+		},
+		Capability: CapabilityConfig{
+			Enabled:                 false,
+			DiscoveryMode:           "read_only",
+			DiscoveryTimeoutSeconds: 5,
+			CacheTTLHours:           24,
+		},
+		Lab: LabConfig{
+			Enabled:               false,
+			Mode:                  "isolated",
+			AllowProductionAccess: false,
+			TimeoutSeconds:        15,
+			MaxConcurrentRuns:     2,
+			MaxArtifactMB:         4,
+			MaxDownloadMB:         1,
+			MaxUploadMB:           1,
+			RetentionDays:         14,
 		},
 		Update: UpdateConfig{Repo: "sad0asc0sh/clivpn", AutoCheck: true},
 	}
@@ -451,6 +470,60 @@ func Load(path string) (*Config, error) {
 	if cfg.Benchmark.Endpoint.RateLimitPerMin <= 0 {
 		cfg.Benchmark.Endpoint.RateLimitPerMin = 120
 	}
+	// Milestone 3 mandatory safety invariants: read-only capability discovery
+	// and strictly isolated laboratory execution without production access.
+	cfg.Capability.DiscoveryMode = "read_only"
+	if cfg.Capability.DiscoveryTimeoutSeconds <= 0 {
+		cfg.Capability.DiscoveryTimeoutSeconds = 5
+	}
+	if cfg.Capability.DiscoveryTimeoutSeconds > 15 {
+		cfg.Capability.DiscoveryTimeoutSeconds = 15
+	}
+	if cfg.Capability.CacheTTLHours <= 0 {
+		cfg.Capability.CacheTTLHours = 24
+	}
+
+	cfg.Lab.Mode = "isolated"
+	cfg.Lab.AllowProductionAccess = false
+	if cfg.Lab.TimeoutSeconds <= 0 {
+		cfg.Lab.TimeoutSeconds = 15
+	}
+	if cfg.Lab.TimeoutSeconds > 120 {
+		cfg.Lab.TimeoutSeconds = 120
+	}
+	if cfg.Lab.MaxConcurrentRuns <= 0 {
+		cfg.Lab.MaxConcurrentRuns = 2
+	}
+	if cfg.Lab.MaxConcurrentRuns > 4 {
+		cfg.Lab.MaxConcurrentRuns = 4
+	}
+	if cfg.Lab.MaxArtifactMB <= 0 {
+		cfg.Lab.MaxArtifactMB = 4
+	}
+	if cfg.Lab.MaxArtifactMB > 32 {
+		cfg.Lab.MaxArtifactMB = 32
+	}
+	if cfg.Lab.MaxDownloadMB <= 0 {
+		cfg.Lab.MaxDownloadMB = 1
+	}
+	if cfg.Lab.MaxDownloadMB > 16 {
+		cfg.Lab.MaxDownloadMB = 16
+	}
+	if cfg.Lab.MaxUploadMB <= 0 {
+		cfg.Lab.MaxUploadMB = 1
+	}
+	if cfg.Lab.MaxUploadMB > 16 {
+		cfg.Lab.MaxUploadMB = 16
+	}
+	if cfg.Lab.RetentionDays <= 0 {
+		cfg.Lab.RetentionDays = 14
+	}
+	if wd := strings.TrimSpace(cfg.Lab.WorkDir); wd != "" {
+		if err := validateSafeLabWorkDir(wd, cfg.Storage.DBPath); err != nil {
+			return nil, err
+		}
+		cfg.Lab.WorkDir = filepath.Clean(wd)
+	}
 	cfg.Panel.Listen = normalizeListenAddr(cfg.Panel.Listen)
 	cfg.SubProxy.ListenAddr = normalizeListenAddr(cfg.SubProxy.ListenAddr)
 	if len(cfg.Collector.TargetCountries) > 0 {
@@ -479,6 +552,26 @@ func Save(path string, cfg *Config) error {
 func Exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+func validateSafeLabWorkDir(workDir, dbPath string) error {
+	clean := filepath.Clean(workDir)
+	norm := strings.ToLower(strings.ReplaceAll(clean, "\\", "/"))
+	if strings.Contains(workDir, "..") || norm == "/" {
+		return fmt.Errorf("unsafe lab.work_dir %q", workDir)
+	}
+	for _, prod := range []string{"/etc/clivpn", "/var/lib/clivpn", "/etc/x-ui", "/usr/local/x-ui"} {
+		if norm == prod || strings.HasPrefix(norm, prod+"/") {
+			return fmt.Errorf("lab.work_dir %q cannot point into production path %q", workDir, prod)
+		}
+	}
+	if dbDir := strings.TrimSpace(filepath.Dir(dbPath)); dbDir != "" && dbDir != "." {
+		dbNorm := strings.ToLower(strings.ReplaceAll(filepath.Clean(dbDir), "\\", "/"))
+		if norm == dbNorm || strings.HasPrefix(norm, dbNorm+"/") {
+			return fmt.Errorf("lab.work_dir %q cannot overlap production storage directory %q", workDir, dbDir)
+		}
+	}
+	return nil
 }
 
 // NodeLabel resolves a friendly location label from node_labels (e.g.

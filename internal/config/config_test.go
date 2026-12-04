@@ -319,3 +319,53 @@ func TestBenchmarkConfigDefaultsDisabledAndSafe(t *testing.T) {
 		t.Fatalf("endpoint bare port not normalized: %q", loaded.Benchmark.Endpoint.Listen)
 	}
 }
+
+func TestMilestone3ConfigDefaultsDisabledAndSafetyInvariants(t *testing.T) {
+	def := Default()
+	if def.Capability.Enabled || def.Lab.Enabled {
+		t.Fatalf("capability and lab must be disabled by default: cap=%+v lab=%+v", def.Capability, def.Lab)
+	}
+	if def.Capability.DiscoveryMode != "read_only" || def.Lab.Mode != "isolated" || def.Lab.AllowProductionAccess {
+		t.Fatalf("unsafe Milestone 3 default invariants: cap=%+v lab=%+v", def.Capability, def.Lab)
+	}
+
+	path := filepath.Join(t.TempDir(), "m3.yaml")
+	yaml := `mode: panel
+capability:
+  enabled: true
+  discovery_mode: write_unsafe
+  discovery_timeout_seconds: 999
+lab:
+  enabled: true
+  mode: host_network
+  allow_production_access: true
+  max_concurrent_runs: 99
+optimizer:
+  auto_apply: true
+`
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Optimizer.AutoApply {
+		t.Fatal("optimizer.auto_apply must remain forced false")
+	}
+	if loaded.Capability.DiscoveryMode != "read_only" || loaded.Capability.DiscoveryTimeoutSeconds != 15 {
+		t.Fatalf("capability safety invariants failed: %+v", loaded.Capability)
+	}
+	if loaded.Lab.Mode != "isolated" || loaded.Lab.AllowProductionAccess || loaded.Lab.MaxConcurrentRuns != 4 {
+		t.Fatalf("lab safety invariants failed: %+v", loaded.Lab)
+	}
+
+	badPath := filepath.Join(t.TempDir(), "m3_bad_workdir.yaml")
+	badYAML := "mode: panel\nlab:\n  work_dir: /var/lib/clivpn/lab\n"
+	if err := os.WriteFile(badPath, []byte(badYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badPath); err == nil {
+		t.Fatal("expected production lab.work_dir to be rejected")
+	}
+}

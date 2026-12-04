@@ -145,7 +145,7 @@ func PanelExternalURL(cfg *config.Config) string {
 // RunPanel runs the master-panel daemon. The optional version is displayed in
 // the Telegram dashboard and defaults to the current release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.5.0"
+	panelVersion := "v1.6.0"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}
@@ -302,14 +302,16 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		botCfg := tgbot.FromConfig(cfg)
 		botCfg.Version = panelVersion
 		bot, botErr := tgbot.New(botCfg, tgbot.Dependencies{
-			Store:           store,
-			Remediation:     engine,
-			Advisor:         advisor,
-			AIInput:         func() (ai.Input, error) { return BuildAIInput(store, time.Hour), nil },
-			BenchmarkConfig: cfg.Benchmark,
-			BenchmarkStop:   benchSched.StopActiveJobs,
-			Doctor:          func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
-			Sync:            syncNow,
+			Store:            store,
+			Remediation:      engine,
+			Advisor:          advisor,
+			AIInput:          func() (ai.Input, error) { return BuildAIInput(store, time.Hour), nil },
+			BenchmarkConfig:  cfg.Benchmark,
+			BenchmarkStop:    benchSched.StopActiveJobs,
+			CapabilityConfig: cfg.Capability,
+			LabConfig:        cfg.Lab,
+			Doctor:           func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
+			Sync:             syncNow,
 			MCPStatus: func(ctx context.Context) string {
 				statusClient := mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
 				if _, err := statusClient.Initialize(ctx); err != nil {
@@ -353,6 +355,9 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	if cfg.Benchmark.RetentionDays > 0 {
 		_ = store.PruneBenchmark(cfg.Benchmark.RetentionDays, time.Now().UTC())
 	}
+	if cfg.Lab.RetentionDays > 0 {
+		_ = store.PruneMilestone3(cfg.Lab.RetentionDays, time.Now().UTC())
+	}
 
 	for {
 		select {
@@ -383,6 +388,9 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			_ = store.Prune(cfg.Storage.RetentionDays)
 			if cfg.Benchmark.RetentionDays > 0 {
 				_ = store.PruneBenchmark(cfg.Benchmark.RetentionDays, time.Now().UTC())
+			}
+			if cfg.Lab.RetentionDays > 0 {
+				_ = store.PruneMilestone3(cfg.Lab.RetentionDays, time.Now().UTC())
 			}
 		}
 	}
@@ -574,6 +582,7 @@ func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
 		})
 	}
 	enrichAIInputWithBenchmarks(store, &in, now.UTC())
+	enrichAIInputWithMilestone3(store, &in)
 	return in
 }
 
@@ -628,6 +637,52 @@ func enrichAIInputWithBenchmarks(store *storage.Store, in *ai.Input, now time.Ti
 			PacketLossState:      string(a.PacketLossRate.State),
 			LastMeasuredAt:       a.LastMeasuredAt,
 			DeploymentAuthorized: false,
+		})
+	}
+}
+
+func enrichAIInputWithMilestone3(store *storage.Store, in *ai.Input) {
+	if store == nil || in == nil {
+		return
+	}
+	revs, _ := store.ListCapabilityRegistryRevisions(1)
+	invs, _ := store.ListCoreInventory()
+	defs, _ := store.ListCapabilityDefinitions()
+	if len(revs) > 0 || len(invs) > 0 || len(defs) > 0 {
+		cs := &ai.CapabilitySummary{DeploymentAuthorized: false}
+		if len(revs) > 0 {
+			cs.RegistryRevision = revs[0].RevisionID
+		}
+		for _, inv := range invs {
+			if inv.ComponentKind == "panel" && inv.Available {
+				cs.PanelAvailable = true
+			}
+			if inv.ComponentKind == "core_binary" && inv.Available {
+				cs.KnownCores = append(cs.KnownCores, fmt.Sprintf("%s:%s", inv.CoreFamily, inv.Version))
+			}
+		}
+		for _, d := range defs {
+			switch d.SpecState {
+			case "UNKNOWN":
+				cs.UnknownCount++
+			case "CONFLICTING_EVIDENCE":
+				cs.ConflictingCount++
+			}
+		}
+		in.Capability = cs
+	}
+	runs, _ := store.ListLabRuns("", 5)
+	for _, r := range runs {
+		in.LabValidations = append(in.LabValidations, ai.LabValidationSummary{
+			LabRunID:               r.LabRunID,
+			ProfileID:              r.ProfileID,
+			ProfileRevision:        r.ProfileRevision,
+			Status:                 r.Status,
+			ExecutionKind:          r.ExecutionKind,
+			RealRuntimeValidated:   r.RealRuntimeValidated,
+			SyntheticFixturePassed: r.SyntheticFixturePassed,
+			OperationalEligible:    false,
+			DeploymentAuthorized:   false,
 		})
 	}
 }

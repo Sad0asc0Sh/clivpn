@@ -141,21 +141,22 @@ func TestRunnerExecutesSpeedAndGamingAgainstControlledEndpoint(t *testing.T) {
 	// 4. Combined speed benchmark (download + upload + loaded RTT) -> server-side validation passes.
 	now := time.Now().UTC()
 	sub, err := runner.ExecuteJob(context.Background(), JobSpec{
-		JobID:           "j-speed-1",
-		AgentID:         "ag-1",
-		EndpointID:      "ep-local-tls",
-		JobKind:         benchmark.JobCombinedSpeed,
-		WorkloadID:      "wl-speed-v1",
-		WorkloadVersion: benchmark.DefaultWorkloadVersion,
-		ByteBudget:      8 << 20,
-		NodeID:          "node-eu-1",
-		InboundID:       101,
-		ConfigRevision:  "rev-1",
-		Protocol:        "vless",
-		Transport:       "xhttp",
-		Security:        "reality",
-		Region:          "Tehran",
-		AccessType:      benchmark.AccessMobile,
+		JobID:              "j-speed-1",
+		AgentID:            "ag-1",
+		EndpointID:         "ep-local-tls",
+		JobKind:            benchmark.JobCombinedSpeed,
+		WorkloadID:         "wl-speed-v1",
+		WorkloadVersion:    benchmark.DefaultWorkloadVersion,
+		ByteBudget:         8 << 20,
+		NodeID:             "node-eu-1",
+		InboundID:          101,
+		ConfigRevision:     "rev-1",
+		Protocol:           "vless",
+		Transport:          "xhttp",
+		Security:           "reality",
+		Region:             "Tehran",
+		AccessType:         benchmark.AccessMobile,
+		PathClassification: benchmark.PathOperatorAttested,
 		Params: benchmark.JobParams{
 			DownloadBytes:    256 << 10,
 			UploadBytes:      128 << 10,
@@ -188,6 +189,14 @@ func TestRunnerExecutesSpeedAndGamingAgainstControlledEndpoint(t *testing.T) {
 		t.Fatalf("expected explicit unsupported loss/retrans metrics, got loss=%+v retrans=%+v", sub.PacketLossRate, sub.RetransmissionRate)
 	}
 
+	if sub.WarmupBytes <= 0 || sub.ProbeBytes <= 0 || sub.EstimatedWireBytes <= sub.DLTransferredBytes+sub.ULTransferredBytes {
+		t.Fatalf("expected non-zero warmup/probe/wire byte accounting: warmup=%d probe=%d wire=%d",
+			sub.WarmupBytes, sub.ProbeBytes, sub.EstimatedWireBytes)
+	}
+	if sub.EndpointInstanceID == "" {
+		t.Fatal("expected endpoint instance corroboration header captured in EndpointInstanceID")
+	}
+
 	vr := benchmark.ValidateSubmission(sub, storage.BenchmarkAgent{
 		AgentID:          "ag-1",
 		EnrollmentStatus: "enrolled",
@@ -195,11 +204,18 @@ func TestRunnerExecutesSpeedAndGamingAgainstControlledEndpoint(t *testing.T) {
 		ObservedISP:      benchmark.ISPIrancell,
 		ObservedCountry:  "IR",
 	}, storage.BenchmarkJob{
-		JobID:      "j-speed-1",
-		AgentID:    "ag-1",
-		EndpointID: "ep-local-tls",
-		WorkloadID: "wl-speed-v1",
-		ByteBudget: 8 << 20,
+		JobID:           "j-speed-1",
+		AgentID:         "ag-1",
+		EndpointID:      "ep-local-tls",
+		NodeID:          "node-eu-1",
+		InboundID:       101,
+		ConfigRevision:  "rev-1",
+		Protocol:        "vless",
+		Transport:       "xhttp",
+		Security:        "reality",
+		WorkloadID:      "wl-speed-v1",
+		WorkloadVersion: benchmark.DefaultWorkloadVersion,
+		ByteBudget:      8 << 20,
 	}, benchmark.DefaultValidateOptions(), time.Now().UTC())
 	if !vr.Valid {
 		t.Fatalf("ValidateSubmission rejected agent output: reasons=%v flags=%v", vr.RejectedReasons, vr.Flags)

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"clivpn/internal/benchmark"
-	"clivpn/internal/config"
 	"clivpn/internal/storage"
 )
 
@@ -60,7 +59,7 @@ type endpointBackoff struct {
 // recovery, pause/stop controls, and budget protection.
 type Scheduler struct {
 	store *storage.Store
-	cfg   config.BenchmarkSchedulerConfig
+	cfg   benchmark.SchedulerConfig
 	nowFn func() time.Time
 
 	mu              sync.Mutex
@@ -73,7 +72,7 @@ type Scheduler struct {
 }
 
 // New creates a Scheduler enforcing conservative bounds even on partial configs.
-func New(store *storage.Store, cfg config.BenchmarkSchedulerConfig, now func() time.Time) *Scheduler {
+func New(store *storage.Store, cfg benchmark.SchedulerConfig, now func() time.Time) *Scheduler {
 	if cfg.MaxConcurrentPerAgent <= 0 {
 		cfg.MaxConcurrentPerAgent = 1
 	}
@@ -113,7 +112,7 @@ func New(store *storage.Store, cfg config.BenchmarkSchedulerConfig, now func() t
 func (s *Scheduler) Enabled() bool { return s.cfg.Enabled }
 
 // Config returns the effective bounded scheduler configuration.
-func (s *Scheduler) Config() config.BenchmarkSchedulerConfig { return s.cfg }
+func (s *Scheduler) Config() benchmark.SchedulerConfig { return s.cfg }
 
 // IsPaused reads persistent manual pause state from SQLite settings.
 func (s *Scheduler) IsPaused() (bool, error) {
@@ -179,72 +178,56 @@ func (s *Scheduler) RecordEndpointSuccess(endpointID string) {
 	s.mu.Unlock()
 }
 
-func (s *Scheduler) isEndpointBackedOff(endpointID string, now time.Time) bool {
+// RecordJobOutcome updates scheduler metrics after an atomic storage-level job completion.
+func (s *Scheduler) RecordJobOutcome(endpointID string, failed bool, bytesUsed int64) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	st, ok := s.epBackoff[endpointID]
-	if !ok {
-		return false
-	}
-	if now.After(st.until) {
+	if !failed {
 		delete(s.epBackoff, endpointID)
-		return false
+		s.metrics.JobsCompleted++
+	} else {
+		s.metrics.JobsFailed++
 	}
-	return true
+	s.metrics.TotalBytesAccounted, _ = benchmark.SafeAddInt64(s.metrics.TotalBytesAccounted, bytesUsed)
+	s.mu.Unlock()
 }
 
 func (s *Scheduler) checkBudgets(agentID, nodeID string, addBytes int64, now time.Time) error {
 	since := now.UTC().Add(-24 * time.Hour)
 
-	active, err := s.store.ActiveBenchmarkJobs()
-	if err != nil {
-		return err
-	}
-	var pendAgent, pendNode, pendGlobal int64
-	for _, j := range active {
-		if j.State != "pending" {
-			continue
-		}
-		pendGlobal += j.ByteBudget
-		if agentID != "" && j.AgentID == agentID {
-			pendAgent += j.ByteBudget
-		}
-		if nodeID != "" && j.NodeID == nodeID {
-			pendNode += j.ByteBudget
-		}
-	}
-
-	globalCap := int64(s.cfg.GlobalDailyMB) << 20
+	globalCap, okGlobal := benchmark.SafeMBToBytes(s.cfg.GlobalDailyMB)
 	usedGlobal, err := s.store.BenchmarkBytesUsedSince("", "", since)
 	if err != nil {
 		return err
 	}
-	if usedGlobal+pendGlobal+addBytes > globalCap {
-		return fmt.Errorf("%w: global daily budget %d bytes would be exceeded (used=%d pending=%d add=%d)",
-			ErrBudgetExhausted, globalCap, usedGlobal, pendGlobal, addBytes)
+	totGlobal, okSum := benchmark.SafeAddInt64(usedGlobal, addBytes)
+	if !okSum || (okGlobal && totGlobal > globalCap) {
+		return fmt.Errorf("%w: global daily budget %d bytes would be exceeded (used=%d add=%d)",
+			ErrBudgetExhausted, globalCap, usedGlobal, addBytes)
 	}
 
 	if agentID != "" {
-		agentCap := int64(s.cfg.PerAgentDailyMB) << 20
+		agentCap, okAgent := benchmark.SafeMBToBytes(s.cfg.PerAgentDailyMB)
 		usedAgent, err := s.store.BenchmarkBytesUsedSince(agentID, "", since)
 		if err != nil {
 			return err
 		}
-		if usedAgent+pendAgent+addBytes > agentCap {
-			return fmt.Errorf("%w: agent %s daily budget %d bytes would be exceeded",
-				ErrBudgetExhausted, agentID, agentCap)
+		totAgent, okASum := benchmark.SafeAddInt64(usedAgent, addBytes)
+		if !okASum || (okAgent && totAgent > agentCap) {
+			return fmt.Errorf("%w: agent %s daily budget %d bytes would be exceeded (used=%d add=%d)",
+				ErrBudgetExhausted, agentID, agentCap, usedAgent, addBytes)
 		}
 	}
 
 	if nodeID != "" {
-		nodeCap := int64(s.cfg.PerNodeDailyMB) << 20
+		nodeCap, okNode := benchmark.SafeMBToBytes(s.cfg.PerNodeDailyMB)
 		usedNode, err := s.store.BenchmarkBytesUsedSince("", nodeID, since)
 		if err != nil {
 			return err
 		}
-		if usedNode+pendNode+addBytes > nodeCap {
-			return fmt.Errorf("%w: node %s daily budget %d bytes would be exceeded",
-				ErrBudgetExhausted, nodeID, nodeCap)
+		totNode, okNSum := benchmark.SafeAddInt64(usedNode, addBytes)
+		if !okNSum || (okNode && totNode > nodeCap) {
+			return fmt.Errorf("%w: node %s daily budget %d bytes would be exceeded (used=%d add=%d)",
+				ErrBudgetExhausted, nodeID, nodeCap, usedNode, addBytes)
 		}
 	}
 	return nil
@@ -259,12 +242,16 @@ func (s *Scheduler) Enqueue(ctx context.Context, job storage.BenchmarkJob) (*sto
 	if !s.cfg.Enabled {
 		return nil, ErrSchedulerDisabled
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	paused, err := s.IsPaused()
 	if err != nil {
 		return nil, err
 	}
 	if paused {
-		s.incRejected(&s.metrics.JobsRejectedPaused)
+		s.metrics.JobsRejectedPaused++
 		return nil, ErrSchedulerPaused
 	}
 	if !benchmark.JobKind(job.JobKind).Valid() {
@@ -294,7 +281,7 @@ func (s *Scheduler) Enqueue(ctx context.Context, job storage.BenchmarkJob) (*sto
 
 	now := s.nowFn().UTC()
 	if err := s.checkBudgets(job.AgentID, job.NodeID, job.ByteBudget, now); err != nil {
-		s.incRejected(&s.metrics.JobsRejectedBudget)
+		s.metrics.JobsRejectedBudget++
 		return nil, err
 	}
 
@@ -320,20 +307,18 @@ func (s *Scheduler) Enqueue(ctx context.Context, job storage.BenchmarkJob) (*sto
 	}
 	if err := s.store.CreateBenchmarkJob(job); err != nil {
 		if errors.Is(err, storage.ErrConflict) {
-			s.incRejected(&s.metrics.JobsRejectedDedupe)
+			s.metrics.JobsRejectedDedupe++
 		}
 		return nil, err
 	}
 
-	s.mu.Lock()
 	s.metrics.JobsEnqueued++
-	s.mu.Unlock()
 	return &job, nil
 }
 
 // DispatchNext enforces pause, scheduler enablement, agent status, concurrency
-// caps, endpoint overload backoff, and rolling daily byte budgets before
-// atomically leasing the next pending job for agentID.
+// caps, endpoint overload backoff, and rolling daily byte budgets atomically under
+// the scheduler lock before leasing the next pending job for agentID.
 func (s *Scheduler) DispatchNext(ctx context.Context, agentID string) (*storage.BenchmarkJob, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -341,12 +326,16 @@ func (s *Scheduler) DispatchNext(ctx context.Context, agentID string) (*storage.
 	if !s.cfg.Enabled {
 		return nil, ErrSchedulerDisabled
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	paused, err := s.IsPaused()
 	if err != nil {
 		return nil, err
 	}
 	if paused {
-		s.incRejected(&s.metrics.JobsRejectedPaused)
+		s.metrics.JobsRejectedPaused++
 		return nil, nil
 	}
 
@@ -358,8 +347,9 @@ func (s *Scheduler) DispatchNext(ctx context.Context, agentID string) (*storage.
 	start := s.nowFn()
 	now := start.UTC()
 
-	// Expire timed-out active leases first so stuck jobs do not starve capacity.
-	_, _ = s.Recover(ctx)
+	// Expire timed-out active leases first under lock so concurrent dispatch
+	// decisions observe consistent slot and byte accounting.
+	_, _ = s.recoverLocked(ctx, now)
 
 	active, err := s.store.ActiveBenchmarkJobs()
 	if err != nil {
@@ -388,39 +378,51 @@ func (s *Scheduler) DispatchNext(ctx context.Context, agentID string) (*storage.
 	}
 	if runningGlobal >= s.cfg.MaxConcurrentGlobal || runningAgent >= s.cfg.MaxConcurrentPerAgent ||
 		runningPerEndpoint[oldestPending.EndpointID] >= s.cfg.MaxConcurrentPerEndpoint {
-		s.incRejected(&s.metrics.JobsRejectedConcurrency)
+		s.metrics.JobsRejectedConcurrency++
 		return nil, nil
 	}
-	if s.isEndpointBackedOff(oldestPending.EndpointID, now) {
-		return nil, ErrEndpointBackoff
+	if st, ok := s.epBackoff[oldestPending.EndpointID]; ok {
+		if now.After(st.until) {
+			delete(s.epBackoff, oldestPending.EndpointID)
+		} else {
+			return nil, ErrEndpointBackoff
+		}
 	}
 
-	// Re-check daily byte budget excluding pending queue sum (check against running + used).
+	// Verify daily byte budgets safely. BenchmarkBytesUsedSince already includes
+	// oldestPending.ByteBudget via reserved pending jobs, so compare directly
+	// against cap to avoid double-counting while still rejecting budget overruns.
 	since := now.Add(-24 * time.Hour)
-	usedGlobal, err := s.store.BenchmarkBytesUsedSince("", "", since)
-	if err != nil {
-		return nil, err
-	}
-	if usedGlobal+oldestPending.ByteBudget > (int64(s.cfg.GlobalDailyMB) << 20) {
-		s.incRejected(&s.metrics.JobsRejectedBudget)
-		return nil, nil
-	}
-	usedAgent, err := s.store.BenchmarkBytesUsedSince(agentID, "", since)
-	if err != nil {
-		return nil, err
-	}
-	if usedAgent+oldestPending.ByteBudget > (int64(s.cfg.PerAgentDailyMB) << 20) {
-		s.incRejected(&s.metrics.JobsRejectedBudget)
-		return nil, nil
-	}
-	if oldestPending.NodeID != "" {
-		usedNode, err := s.store.BenchmarkBytesUsedSince("", oldestPending.NodeID, since)
+	if globalCap, okCap := benchmark.SafeMBToBytes(s.cfg.GlobalDailyMB); okCap {
+		usedGlobal, err := s.store.BenchmarkBytesUsedSince("", "", since)
 		if err != nil {
 			return nil, err
 		}
-		if usedNode+oldestPending.ByteBudget > (int64(s.cfg.PerNodeDailyMB) << 20) {
-			s.incRejected(&s.metrics.JobsRejectedBudget)
+		if usedGlobal > globalCap {
+			s.metrics.JobsRejectedBudget++
 			return nil, nil
+		}
+	}
+	if agentCap, okCap := benchmark.SafeMBToBytes(s.cfg.PerAgentDailyMB); okCap {
+		usedAgent, err := s.store.BenchmarkBytesUsedSince(agentID, "", since)
+		if err != nil {
+			return nil, err
+		}
+		if usedAgent > agentCap {
+			s.metrics.JobsRejectedBudget++
+			return nil, nil
+		}
+	}
+	if oldestPending.NodeID != "" {
+		if nodeCap, okCap := benchmark.SafeMBToBytes(s.cfg.PerNodeDailyMB); okCap {
+			usedNode, err := s.store.BenchmarkBytesUsedSince("", oldestPending.NodeID, since)
+			if err != nil {
+				return nil, err
+			}
+			if usedNode > nodeCap {
+				s.metrics.JobsRejectedBudget++
+				return nil, nil
+			}
 		}
 	}
 
@@ -428,19 +430,17 @@ func (s *Scheduler) DispatchNext(ctx context.Context, agentID string) (*storage.
 	if err != nil {
 		return nil, err
 	}
-	expiresAt := now.Add(time.Duration(s.cfg.JobTimeoutSeconds) * time.Second)
+	expiresAt := now.Add(benchmark.SafeDurationMs(int64(s.cfg.JobTimeoutSeconds)*1000, 24*time.Hour))
 	leased, ok, err := s.store.ClaimNextBenchmarkJob(agentID, leaseTok, now, expiresAt)
 	if err != nil || !ok {
 		return nil, err
 	}
 
 	elapsedMs := float64(s.nowFn().Sub(start).Microseconds()) / 1000.0
-	s.mu.Lock()
 	s.metrics.JobsDispatched++
 	s.dispatchLatSum += elapsedMs
 	s.dispatchLatCnt++
 	s.metrics.AvgDispatchLatencyMs = s.dispatchLatSum / float64(s.dispatchLatCnt)
-	s.mu.Unlock()
 	return &leased, nil
 }
 
@@ -451,18 +451,20 @@ func (s *Scheduler) MarkCompleted(jobID string, bytesUsed int64) error {
 		return err
 	}
 	now := s.nowFn().UTC()
-	if err := s.store.UpdateBenchmarkJobState(jobID, job.State, "completed", bytesUsed, job.RetryCount, now, ""); err != nil {
+	totBytes, _ := benchmark.SafeAddInt64(job.BytesUsed, bytesUsed)
+	if err := s.store.UpdateBenchmarkJobState(jobID, job.State, "completed", totBytes, job.RetryCount, now, ""); err != nil {
 		return err
 	}
 	s.RecordEndpointSuccess(job.EndpointID)
 	s.mu.Lock()
 	s.metrics.JobsCompleted++
-	s.metrics.TotalBytesAccounted += bytesUsed
+	s.metrics.TotalBytesAccounted, _ = benchmark.SafeAddInt64(s.metrics.TotalBytesAccounted, bytesUsed)
 	s.mu.Unlock()
 	return nil
 }
 
-// MarkFailed re-queues a job up to MaxRetries or marks it failed permanently.
+// MarkFailed re-queues a job up to MaxRetries or marks it failed permanently,
+// preserving cumulative bytes consumed across attempts.
 func (s *Scheduler) MarkFailed(jobID string, bytesUsed int64, errDetail string, overload bool) error {
 	job, err := s.store.BenchmarkJobByID(jobID)
 	if err != nil {
@@ -484,7 +486,8 @@ func (s *Scheduler) MarkFailed(jobID string, bytesUsed int64, errDetail string, 
 		nextRetry++
 		finished = time.Time{}
 	}
-	if err := s.store.UpdateBenchmarkJobState(jobID, job.State, nextState, bytesUsed, nextRetry, finished, errDetail); err != nil {
+	totBytes, _ := benchmark.SafeAddInt64(job.BytesUsed, bytesUsed)
+	if err := s.store.UpdateBenchmarkJobState(jobID, job.State, nextState, totBytes, nextRetry, finished, errDetail); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -493,14 +496,12 @@ func (s *Scheduler) MarkFailed(jobID string, bytesUsed int64, errDetail string, 
 	} else {
 		s.metrics.JobsFailed++
 	}
-	s.metrics.TotalBytesAccounted += bytesUsed
+	s.metrics.TotalBytesAccounted, _ = benchmark.SafeAddInt64(s.metrics.TotalBytesAccounted, bytesUsed)
 	s.mu.Unlock()
 	return nil
 }
 
-// Recover reconciles expired leased/running jobs after a timeout or panel restart,
-// re-queueing within retry bounds or transitioning permanently to expired.
-func (s *Scheduler) Recover(ctx context.Context) (int, error) {
+func (s *Scheduler) recoverLocked(ctx context.Context, now time.Time) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -508,7 +509,6 @@ func (s *Scheduler) Recover(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	now := s.nowFn().UTC()
 	expiredCount := 0
 	for _, j := range active {
 		if j.State != "leased" && j.State != "running" {
@@ -523,26 +523,36 @@ func (s *Scheduler) Recover(ctx context.Context) (int, error) {
 		}
 		if j.RetryCount < maxRet {
 			if err := s.store.UpdateBenchmarkJobState(j.JobID, j.State, "pending", j.BytesUsed, j.RetryCount+1, time.Time{}, "lease_expired_requeued"); err == nil {
-				s.mu.Lock()
 				s.metrics.JobsRetried++
-				s.mu.Unlock()
 				expiredCount++
 			}
 		} else {
-			if err := s.store.UpdateBenchmarkJobState(j.JobID, j.State, "expired", j.BytesUsed, j.RetryCount, now, "lease_expired_max_retries"); err == nil {
-				s.mu.Lock()
+			charged := j.BytesUsed
+			if charged == 0 && j.ByteBudget > 0 {
+				charged = j.ByteBudget
+			}
+			if err := s.store.UpdateBenchmarkJobState(j.JobID, j.State, "expired", charged, j.RetryCount, now, "lease_expired_max_retries"); err == nil {
 				s.metrics.JobsExpired++
-				s.mu.Unlock()
 				expiredCount++
 			}
 		}
 	}
-	s.mu.Lock()
 	s.metrics.RecoverRuns++
 	s.metrics.RecoverExpiredCount += int64(expiredCount)
 	s.metrics.LastRecoverAt = now
-	s.mu.Unlock()
 	return expiredCount, nil
+}
+
+// Recover reconciles expired leased/running jobs after a timeout or panel restart,
+// re-queueing within retry bounds or transitioning permanently to expired while
+// charging conservative budget consumption when no result was reported.
+func (s *Scheduler) Recover(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recoverLocked(ctx, s.nowFn().UTC())
 }
 
 // Run executes periodic lease recovery and shuts down cleanly when ctx ends.
@@ -594,12 +604,6 @@ func (s *Scheduler) Metrics() OverheadMetrics {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.metrics
-}
-
-func (s *Scheduler) incRejected(field *int64) {
-	s.mu.Lock()
-	*field++
-	s.mu.Unlock()
 }
 
 func randomHexID(prefix string) (string, error) {

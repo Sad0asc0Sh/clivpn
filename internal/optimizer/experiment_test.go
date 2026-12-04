@@ -73,4 +73,14 @@ func TestEvaluateExperimentPermitsDeclaredDistinctRevisions(t *testing.T) {
 	if !okProto.ReviewEligible || okProto.DeploymentApproved {
 		t.Fatalf("expected ReviewEligible=true when AllowProtocolDiff is declared, got %+v", okProto)
 	}
+
+	// Lab validation source emits explicit caveat and stays non-deployable.
+	bLab := b
+	cLab := c
+	bLab.Source = "lab_validation"
+	cLab.Source = "lab_validation"
+	labOut := EvaluateExperiment(contract, bLab, cLab, DefaultPolicy(), refNow)
+	if labOut.DeploymentApproved || !containsString(labOut.Caveats, "laboratory_evidence_not_iranian_isp_field_evidence") {
+		t.Fatalf("expected lab caveat and DeploymentApproved=false, got %+v", labOut)
+	}
 }

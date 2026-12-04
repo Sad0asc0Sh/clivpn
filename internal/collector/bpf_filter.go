@@ -157,15 +157,15 @@ func buildFilter(ports []uint16) ([]bpf.Instruction, error) {
 // bpfAssembler builds a program with symbolic jumps and dead-slot trampoline
 // insertion, resolving all offsets against final indices.
 type bpfAssembler struct {
-	ins      []bpf.Instruction
-	labels   map[string]int
-	jumps    []jumpRef // symbolic jumps to resolve
-	dead     []int     // indices of dead slots (candidate trampoline points)
-	tramps   []int     // indices of trampoline instructions (in order)
+	ins    []bpf.Instruction
+	labels map[string]int
+	jumps  []jumpRef // symbolic jumps to resolve
+	dead   []int     // indices of dead slots (candidate trampoline points)
+	tramps []int     // indices of trampoline instructions (in order)
 }
 
 type jumpRef struct {
-	idx    int    // instruction index of the JumpIf
+	idx    int // instruction index of the JumpIf
 	cond   bpf.JumpTest
 	val    uint32
 	tLabel string // true target ("" = fall through)
