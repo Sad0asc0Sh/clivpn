@@ -90,6 +90,52 @@ type RemediationConfig struct {
 	PortCandidates []uint16 `yaml:"port_candidates"`
 	MCPGetTool     string   `yaml:"mcp_get_tool"`
 	MCPUpdateTool  string   `yaml:"mcp_update_tool"`
+
+	// SnapshotKeyPath is the local snapshot-protection key file. When empty it
+	// defaults to "snapshot.key" next to the SQLite database.
+	SnapshotKeyPath string `yaml:"snapshot_key_path,omitempty"`
+	// LockLeaseSeconds is the per-inbound operation lease duration.
+	LockLeaseSeconds int `yaml:"lock_lease_seconds"`
+	// LockAcquireTimeoutSeconds bounds how long a writer waits for the lease.
+	LockAcquireTimeoutSeconds int `yaml:"lock_acquire_timeout_seconds"`
+	// PrepareTTLSeconds bounds the operator confirmation window between
+	// preparation and execution.
+	PrepareTTLSeconds int `yaml:"prepare_ttl_seconds"`
+}
+
+// OptimizerPolicyConfig mirrors the offline AIO evaluation policy.
+type OptimizerPolicyConfig struct {
+	MinSamples             int     `yaml:"min_samples"`
+	MinSuccessRate         float64 `yaml:"min_success_rate"`
+	MaxSuccessRegression   float64 `yaml:"max_success_regression"`
+	MinMeanGoodputGain     float64 `yaml:"min_mean_goodput_gain"`
+	MaxDirectionRegression float64 `yaml:"max_direction_regression"`
+	MaxP95RTTRegression    float64 `yaml:"max_p95_rtt_regression"`
+	MaxMeasurementAgeHours int     `yaml:"max_measurement_age_hours"`
+	MaxPairingSkewHours    int     `yaml:"max_pairing_skew_hours"`
+}
+
+// OptimizerRankingConfig is the separately configurable weighted ranking model.
+type OptimizerRankingConfig struct {
+	Download       float64 `yaml:"download"`
+	Upload         float64 `yaml:"upload"`
+	Stability      float64 `yaml:"stability"`
+	Latency        float64 `yaml:"latency"`
+	Retransmission float64 `yaml:"retransmission"`
+	Jitter         float64 `yaml:"jitter"`
+}
+
+// OptimizerConfig configures the offline AIO evaluation engine.
+//
+// Milestone 1 ships the evaluation engine in read-only shadow mode only:
+// `enabled` and `auto_apply` must remain false, and no code path can apply an
+// evaluation result to a production inbound.
+type OptimizerConfig struct {
+	Enabled   bool                   `yaml:"enabled"`
+	Mode      string                 `yaml:"mode"`       // shadow only in v1.4.0
+	AutoApply bool                   `yaml:"auto_apply"` // MUST stay false
+	Policy    OptimizerPolicyConfig  `yaml:"policy"`
+	Ranking   OptimizerRankingConfig `yaml:"ranking"`
 }
 
 // UpdateConfig controls the GitHub-release self-updater.
@@ -113,6 +159,7 @@ type Config struct {
 	Analyzer    AnalyzerConfig    `yaml:"analyzer"`
 	AI          AIConfig          `yaml:"ai"`
 	Remediation RemediationConfig `yaml:"remediation"`
+	Optimizer   OptimizerConfig   `yaml:"optimizer"`
 	Update      UpdateConfig      `yaml:"update"`
 }
 
@@ -169,11 +216,38 @@ func Default() *Config {
 		TelegramBot: TelegramBotConfig{Enabled: true, Language: "fa"},
 		AI:          AIConfig{Language: "fa", Model: "gpt-4o-mini"},
 		Remediation: RemediationConfig{
-			AutoApply:      false,
-			RealityTargets: []string{"www.speedtest.net:443", "www.cloudflare.com:443", "dl.google.com:443"},
-			PortCandidates: []uint16{443, 8443, 2053, 2083, 2087, 2096},
-			MCPGetTool:     "get_inbound",
-			MCPUpdateTool:  "update_inbound",
+			AutoApply:                 false,
+			RealityTargets:            []string{"www.speedtest.net:443", "www.cloudflare.com:443", "dl.google.com:443"},
+			PortCandidates:            []uint16{443, 8443, 2053, 2083, 2087, 2096},
+			MCPGetTool:                "get_inbound",
+			MCPUpdateTool:             "update_inbound",
+			SnapshotKeyPath:           filepath.Join(filepath.Dir(DefaultDBPath), "snapshot.key"),
+			LockLeaseSeconds:          300,
+			LockAcquireTimeoutSeconds: 10,
+			PrepareTTLSeconds:         900,
+		},
+		Optimizer: OptimizerConfig{
+			Enabled:   false,
+			Mode:      "shadow",
+			AutoApply: false,
+			Policy: OptimizerPolicyConfig{
+				MinSamples:             30,
+				MinSuccessRate:         0.98,
+				MaxSuccessRegression:   0.01,
+				MinMeanGoodputGain:     0.10,
+				MaxDirectionRegression: 0.05,
+				MaxP95RTTRegression:    0.15,
+				MaxMeasurementAgeHours: 24,
+				MaxPairingSkewHours:    6,
+			},
+			Ranking: OptimizerRankingConfig{
+				Download:       0.35,
+				Upload:         0.35,
+				Stability:      0.15,
+				Latency:        0.05,
+				Retransmission: 0.05,
+				Jitter:         0.05,
+			},
 		},
 		Update: UpdateConfig{Repo: "sad0asc0sh/clivpn", AutoCheck: true},
 	}
@@ -238,6 +312,24 @@ func Load(path string) (*Config, error) {
 	if cfg.Remediation.MCPUpdateTool == "" {
 		cfg.Remediation.MCPUpdateTool = "update_inbound"
 	}
+	if cfg.Remediation.LockLeaseSeconds <= 0 {
+		cfg.Remediation.LockLeaseSeconds = 300
+	}
+	if cfg.Remediation.LockAcquireTimeoutSeconds <= 0 {
+		cfg.Remediation.LockAcquireTimeoutSeconds = 10
+	}
+	if cfg.Remediation.PrepareTTLSeconds <= 0 {
+		cfg.Remediation.PrepareTTLSeconds = 900
+	}
+	if strings.TrimSpace(cfg.Remediation.SnapshotKeyPath) == "" {
+		cfg.Remediation.SnapshotKeyPath = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "snapshot.key")
+	}
+	// The AIO evaluation engine is read-only in v1.4.0. These values are
+	// normalized for forward compatibility but can never enable mutation.
+	if cfg.Optimizer.Mode == "" {
+		cfg.Optimizer.Mode = "shadow"
+	}
+	cfg.Optimizer.AutoApply = false
 	cfg.Panel.Listen = normalizeListenAddr(cfg.Panel.Listen)
 	cfg.SubProxy.ListenAddr = normalizeListenAddr(cfg.SubProxy.ListenAddr)
 	if len(cfg.Collector.TargetCountries) > 0 {

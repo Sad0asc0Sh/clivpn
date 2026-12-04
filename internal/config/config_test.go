@@ -180,6 +180,90 @@ func TestCollectorCountryFilterConfig(t *testing.T) {
 	}
 }
 
+func TestAutonomousMutationCannotBeEnabledByConfiguration(t *testing.T) {
+	// The defaults must keep autonomous optimization disabled.
+	def := Default()
+	if def.Optimizer.AutoApply || def.Optimizer.Enabled || def.Optimizer.Mode != "shadow" {
+		t.Fatalf("default optimizer config must stay read-only: %+v", def.Optimizer)
+	}
+	if def.Remediation.AutoApply {
+		t.Fatal("remediation must not auto-apply by default")
+	}
+
+	// A configuration file must not be able to turn autonomous optimization on.
+	path := filepath.Join(t.TempDir(), "unsafe.yaml")
+	yaml := "mode: panel\noptimizer:\n  enabled: true\n  mode: production\n  auto_apply: true\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Optimizer.AutoApply {
+		t.Fatal("optimizer auto_apply must never be enabled by configuration in v1.4.0")
+	}
+	if cfg.Optimizer.Mode != "production" {
+		// Mode is normalized only when empty; an explicit value is preserved for
+		// forward compatibility but can never authorize a mutation.
+		t.Logf("optimizer mode = %q", cfg.Optimizer.Mode)
+	}
+	if cfg.Optimizer.Enabled {
+		t.Log("optimizer.enabled is accepted for forward compatibility; it grants no mutation authority")
+	}
+}
+
+func TestRemediationSafetyDefaults(t *testing.T) {
+	cfg := Default()
+	if cfg.Remediation.MCPGetTool != "get_inbound" || cfg.Remediation.MCPUpdateTool != "update_inbound" {
+		t.Fatalf("MCP tool defaults wrong: %+v", cfg.Remediation)
+	}
+	if cfg.Remediation.LockLeaseSeconds != 300 {
+		t.Fatalf("lock lease = %d, want 300", cfg.Remediation.LockLeaseSeconds)
+	}
+	if cfg.Remediation.LockAcquireTimeoutSeconds != 10 {
+		t.Fatalf("lock acquire timeout = %d, want 10", cfg.Remediation.LockAcquireTimeoutSeconds)
+	}
+	if cfg.Remediation.PrepareTTLSeconds != 900 {
+		t.Fatalf("prepare TTL = %d, want 900", cfg.Remediation.PrepareTTLSeconds)
+	}
+	if strings.TrimSpace(cfg.Remediation.SnapshotKeyPath) == "" {
+		t.Fatal("a snapshot protection key path must be configured by default")
+	}
+}
+
+func TestLoadDerivesSnapshotKeyPathFromDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	yaml := "mode: panel\nstorage:\n  db_path: /var/lib/clivpn/insight.db\n"
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Remediation.SnapshotKeyPath != "/var/lib/clivpn/snapshot.key" {
+		t.Fatalf("snapshot key path = %q", cfg.Remediation.SnapshotKeyPath)
+	}
+}
+
+func TestOptimizerPolicyAndRankingDefaults(t *testing.T) {
+	p := Default().Optimizer.Policy
+	if p.MinSamples != 30 || p.MinSuccessRate != 0.98 || p.MaxSuccessRegression != 0.01 ||
+		p.MinMeanGoodputGain != 0.10 || p.MaxDirectionRegression != 0.05 || p.MaxP95RTTRegression != 0.15 {
+		t.Fatalf("policy defaults wrong: %+v", p)
+	}
+	r := Default().Optimizer.Ranking
+	total := r.Download + r.Upload + r.Stability + r.Latency + r.Retransmission + r.Jitter
+	if total < 0.999 || total > 1.001 {
+		t.Fatalf("ranking weights must sum to 1, got %v", total)
+	}
+	if r.Download != 0.35 || r.Upload != 0.35 || r.Stability != 0.15 ||
+		r.Latency != 0.05 || r.Retransmission != 0.05 || r.Jitter != 0.05 {
+		t.Fatalf("ranking defaults wrong: %+v", r)
+	}
+}
+
 func TestNodeLabelsConfigAndHelpers(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "labels.yaml")
 	yaml := "mode: panel\nnode_labels:\n  master: \"🇩🇪 آلمان\"\n  \"1\": \"🇺🇸 آمریکا\"\n"

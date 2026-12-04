@@ -18,21 +18,21 @@ import (
 // Bucket is the storage-side 1-minute bucket received from a collector
 // (local or remote). Route fields contain geo attributes only.
 type Bucket struct {
-	NodeID         string    `json:"node_id"`
-	InboundID      int       `json:"inbound_id"`
-	Port           uint16    `json:"port"`
-	Protocol       string    `json:"protocol"`
-	Transport      string    `json:"transport"`
-	Security       string    `json:"security,omitempty"`
-	ASN            uint      `json:"asn"`
-	ISP            string    `json:"isp"`
-	Province       string    `json:"province"`
-	WindowStart    time.Time `json:"window_start"`
-	Attempts       int       `json:"total_attempts"`
-	OK             int       `json:"handshake_ok"`
-	Fail           int       `json:"handshake_fail"`
-	EarlyDrops     int       `json:"early_drops"`
-	Samples        []float64 `json:"rtt_samples"`
+	NodeID           string    `json:"node_id"`
+	InboundID        int       `json:"inbound_id"`
+	Port             uint16    `json:"port"`
+	Protocol         string    `json:"protocol"`
+	Transport        string    `json:"transport"`
+	Security         string    `json:"security,omitempty"`
+	ASN              uint      `json:"asn"`
+	ISP              string    `json:"isp"`
+	Province         string    `json:"province"`
+	WindowStart      time.Time `json:"window_start"`
+	Attempts         int       `json:"total_attempts"`
+	OK               int       `json:"handshake_ok"`
+	Fail             int       `json:"handshake_fail"`
+	EarlyDrops       int       `json:"early_drops"`
+	Samples          []float64 `json:"rtt_samples"`
 	DataPkts         int       `json:"data_pkts,omitempty"`
 	RetransPkts      int       `json:"retrans_pkts,omitempty"`
 	ActiveFlows      int       `json:"active_flows,omitempty"`
@@ -130,6 +130,18 @@ CREATE TABLE IF NOT EXISTS remediation_log (
 	node_id TEXT, inbound_id INTEGER, action TEXT,
 	before_json TEXT, after_json TEXT, status TEXT, applied_by TEXT
 );
+CREATE TABLE IF NOT EXISTS inbound_locks (
+	node_id TEXT NOT NULL, inbound_id INTEGER NOT NULL,
+	owner_id TEXT NOT NULL, operation_id TEXT NOT NULL, lease_token TEXT NOT NULL,
+	acquired_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL,
+	PRIMARY KEY (node_id, inbound_id)
+);
+CREATE TABLE IF NOT EXISTS remediation_transitions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	operation_id TEXT NOT NULL, from_state TEXT, to_state TEXT NOT NULL,
+	at INTEGER NOT NULL, reason TEXT, detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_transitions_operation ON remediation_transitions (operation_id, id);
 `
 
 const maxSamples = 1024
@@ -179,9 +191,68 @@ func migrate(db *sql.DB) error {
 	}); err != nil {
 		return err
 	}
-	return ensureColumns(db, "nodes", []colDef{
+	if err := ensureColumns(db, "nodes", []colDef{
 		{name: "scanner_packets_filtered", ddl: "INTEGER NOT NULL DEFAULT 0"},
-	})
+	}); err != nil {
+		return err
+	}
+	return migrateRemediation(db)
+}
+
+// migrateRemediation adds the Milestone 1 remediation safety columns.
+//
+// Every column is nullable (or defaulted) so existing rows and existing
+// databases are preserved unchanged. Legacy rows therefore keep a NULL
+// snapshot_schema_version and are never treated as restorable full snapshots.
+func migrateRemediation(db *sql.DB) error {
+	if err := ensureColumns(db, "remediation_log", []colDef{
+		{name: "updated_at", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "actor", ddl: "TEXT"},
+		{name: "operation_id", ddl: "TEXT"},
+		{name: "before_sha256", ddl: "TEXT"},
+		{name: "after_sha256", ddl: "TEXT"},
+		{name: "before_revision", ddl: "TEXT"},
+		{name: "observed_revision", ddl: "TEXT"},
+		{name: "restored_revision", ddl: "TEXT"},
+		{name: "snapshot_schema_version", ddl: "INTEGER"},
+		{name: "snapshot_key_id", ddl: "TEXT"},
+		{name: "verified_at", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "rollback_verified_at", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "expires_at", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "error_code", ddl: "TEXT"},
+		{name: "error_detail", ddl: "TEXT"},
+		{name: "attempt_count", ddl: "INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		return err
+	}
+	// A unique index (rather than a UNIQUE column) keeps repeated migration
+	// runs idempotent and still allows many legacy rows with a NULL id.
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_remediation_operation_id
+		ON remediation_log (operation_id) WHERE operation_id IS NOT NULL`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_remediation_inbound
+		ON remediation_log (node_id, inbound_id, status)`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS inbound_locks (
+		node_id TEXT NOT NULL, inbound_id INTEGER NOT NULL,
+		owner_id TEXT NOT NULL, operation_id TEXT NOT NULL, lease_token TEXT NOT NULL,
+		acquired_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL,
+		PRIMARY KEY (node_id, inbound_id)
+	)`); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS remediation_transitions (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		operation_id TEXT NOT NULL, from_state TEXT, to_state TEXT NOT NULL,
+		at INTEGER NOT NULL, reason TEXT, detail TEXT
+	)`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_transitions_operation
+		ON remediation_transitions (operation_id, id)`)
+	return err
 }
 
 func ensureColumns(db *sql.DB, table string, cols []colDef) error {
@@ -962,16 +1033,26 @@ func (s *Store) UpdateRemediation(id int64, afterJSON, status, appliedBy string)
 }
 
 // RemediationByID loads one log entry for rollback.
+//
+// The scan tolerates NULL columns so rows written by the transactional engine
+// (which leaves applied_by unset) remain readable through this legacy accessor.
 func (s *Store) RemediationByID(id int64) (RemediationEntry, error) {
 	var e RemediationEntry
 	var ts int64
+	var nodeID, action, before, after, status, appliedBy sql.NullString
 	err := s.db.QueryRow(`SELECT id,created_at,node_id,inbound_id,action,before_json,after_json,status,applied_by
 		FROM remediation_log WHERE id=?`, id).
-		Scan(&e.ID, &ts, &e.NodeID, &e.InboundID, &e.Action, &e.BeforeJSON, &e.AfterJSON, &e.Status, &e.AppliedBy)
+		Scan(&e.ID, &ts, &nodeID, &e.InboundID, &action, &before, &after, &status, &appliedBy)
 	if err != nil {
 		return RemediationEntry{}, err
 	}
 	e.CreatedAt = time.Unix(ts, 0)
+	e.NodeID = nodeID.String
+	e.Action = action.String
+	e.BeforeJSON = before.String
+	e.AfterJSON = after.String
+	e.Status = status.String
+	e.AppliedBy = appliedBy.String
 	return e, nil
 }
 
@@ -990,10 +1071,17 @@ func (s *Store) RemediationHistory(limit int) ([]RemediationEntry, error) {
 	for rows.Next() {
 		var e RemediationEntry
 		var ts int64
-		if err := rows.Scan(&e.ID, &ts, &e.NodeID, &e.InboundID, &e.Action, &e.BeforeJSON, &e.AfterJSON, &e.Status, &e.AppliedBy); err != nil {
+		var nodeID, action, before, after, status, appliedBy sql.NullString
+		if err := rows.Scan(&e.ID, &ts, &nodeID, &e.InboundID, &action, &before, &after, &status, &appliedBy); err != nil {
 			return nil, err
 		}
 		e.CreatedAt = time.Unix(ts, 0)
+		e.NodeID = nodeID.String
+		e.Action = action.String
+		e.BeforeJSON = before.String
+		e.AfterJSON = after.String
+		e.Status = status.String
+		e.AppliedBy = appliedBy.String
 		out = append(out, e)
 	}
 	return out, rows.Err()

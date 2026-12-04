@@ -1,0 +1,432 @@
+package storage
+
+import (
+	"database/sql"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// v130Schema is the remediation_log shape shipped before Milestone 1: no
+// operation identity, no integrity fields and no transition ledger.
+const v130Schema = `
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE isp_rankings (
+	asn INTEGER, province TEXT, node_id TEXT, inbound_id INTEGER,
+	score REAL, success_rate REAL, p50_rtt REAL, early_drop_rate REAL,
+	updated_at INTEGER, expires_at INTEGER,
+	PRIMARY KEY (asn, province, node_id, inbound_id)
+);
+CREATE TABLE probe_events (
+	ts INTEGER, node_id TEXT, inbound_id INTEGER, kind TEXT, score INTEGER
+);
+CREATE TABLE alerts_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT,
+	node_id TEXT, inbound_id INTEGER, asn INTEGER, province TEXT,
+	message TEXT, alternatives TEXT
+);
+CREATE TABLE remediation_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER,
+	node_id TEXT, inbound_id INTEGER, action TEXT,
+	before_json TEXT, after_json TEXT, status TEXT, applied_by TEXT
+);
+`
+
+// seedV130Database writes a pre-Milestone-1 database with historical data.
+func seedV130Database(t *testing.T, path string) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(v130Schema); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	if _, err := raw.Exec(`INSERT INTO settings (key,value) VALUES ('language','fa'),('retention_days','30')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO isp_rankings VALUES (197207,'Tehran','master',1,88.5,0.97,42.0,0.01,?,?)`,
+		now.Unix(), now.Add(6*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO probe_events VALUES (?,'master',1,'replay',60)`, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO alerts_log (ts,kind,node_id,inbound_id,asn,province,message,alternatives)
+		VALUES (?,'ROUTE_DISRUPTED','master',1,197207,'Tehran','disrupted','')`, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	// Two historical remediation rows with partial plaintext snapshots.
+	if _, err := raw.Exec(`INSERT INTO remediation_log (created_at,node_id,inbound_id,action,before_json,after_json,status,applied_by)
+		VALUES (?,'master',1,'ROTATE_PORT','{"id":1,"port":443}','{"id":1,"port":8443}','applied','operator-1')`,
+		now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO remediation_log (created_at,node_id,inbound_id,action,before_json,after_json,status,applied_by)
+		VALUES (?,'master',2,'DISABLE_DEGRADED_INBOUND','{"id":2,"enable":true}','{"id":2,"enable":false}','rolled_back','operator-2')`,
+		now.Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFreshDatabaseHasTheRemediationSafetySchema(t *testing.T) {
+	s := openTest(t)
+
+	columns, err := tableColumns(t, s, "remediation_log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"operation_id", "before_sha256", "after_sha256", "before_revision",
+		"observed_revision", "restored_revision", "snapshot_schema_version",
+		"snapshot_key_id", "verified_at", "rollback_verified_at", "updated_at",
+		"error_code", "error_detail", "attempt_count",
+	} {
+		if !columns[want] {
+			t.Errorf("remediation_log is missing the %q column", want)
+		}
+	}
+	for _, table := range []string{"inbound_locks", "remediation_transitions"} {
+		cols, err := tableColumns(t, s, table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cols) == 0 {
+			t.Errorf("table %q was not created", table)
+		}
+	}
+	for _, index := range []string{
+		"idx_remediation_operation_id", "idx_remediation_inbound", "idx_transitions_operation",
+	} {
+		if !indexExists(t, s, index) {
+			t.Errorf("index %q was not created", index)
+		}
+	}
+}
+
+func TestV130UpgradePreservesHistoricalData(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v130.db")
+	seedV130Database(t, dbPath)
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("upgrade from the previous schema failed: %v", err)
+	}
+	defer s.Close()
+
+	// Historical remediation history survives.
+	history, err := s.RemediationHistory(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 2 {
+		t.Fatalf("remediation history = %d rows, want 2", len(history))
+	}
+	if history[0].AppliedBy != "operator-2" || history[0].Status != "rolled_back" {
+		t.Fatalf("newest historical row = %+v", history[0])
+	}
+	if history[1].Action != "ROTATE_PORT" || history[1].AppliedBy != "operator-1" {
+		t.Fatalf("oldest historical row = %+v", history[1])
+	}
+
+	// Existing settings survive.
+	if v, err := s.Setting("language"); err != nil || v != "fa" {
+		t.Fatalf("language setting = %q, err=%v", v, err)
+	}
+	if v, err := s.Setting("retention_days"); err != nil || v != "30" {
+		t.Fatalf("retention_days setting = %q, err=%v", v, err)
+	}
+
+	// Existing rankings survive.
+	rankings, err := s.Rankings(197207, "Tehran", time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rankings) != 1 || rankings[0].Score != 88.5 {
+		t.Fatalf("rankings = %+v", rankings)
+	}
+
+	// Existing telemetry and alerts survive.
+	probes, err := s.ProbeSummaries(time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(probes) != 1 || probes[0].Score != 60 || probes[0].Replays != 1 {
+		t.Fatalf("probe summaries = %+v", probes)
+	}
+	alerts, err := s.Alerts(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(alerts) != 1 || alerts[0].Kind != "ROUTE_DISRUPTED" {
+		t.Fatalf("alerts = %+v", alerts)
+	}
+}
+
+func TestLegacyRemediationRowsAreNeverRollbackEligible(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v130.db")
+	seedV130Database(t, dbPath)
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	ops, err := s.Operations(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 2 {
+		t.Fatalf("operations = %d, want 2", len(ops))
+	}
+	for _, op := range ops {
+		if op.RollbackEligible() {
+			t.Fatalf("legacy row %d must never become eligible for automatic rollback", op.ID)
+		}
+		// No integrity hash may be manufactured for an incomplete snapshot.
+		if op.BeforeSHA256 != "" || op.BeforeRevision != "" {
+			t.Fatalf("legacy row %d gained integrity fields: %+v", op.ID, op)
+		}
+		if op.SnapshotSchemaVersion != 0 {
+			t.Fatalf("legacy row %d snapshot_schema_version = %d, want 0", op.ID, op.SnapshotSchemaVersion)
+		}
+		if op.OperationID != "" {
+			t.Fatalf("legacy row %d gained an operation id %q", op.ID, op.OperationID)
+		}
+	}
+}
+
+func TestRepeatedMigrationIsIdempotent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v130.db")
+	seedV130Database(t, dbPath)
+
+	for i := 0; i < 4; i++ {
+		s, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open #%d failed: %v", i+1, err)
+		}
+		history, err := s.RemediationHistory(10)
+		if err != nil {
+			t.Fatalf("Open #%d history: %v", i+1, err)
+		}
+		if len(history) != 2 {
+			t.Fatalf("Open #%d lost history: %+v", i+1, history)
+		}
+		s.Close()
+	}
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	columns, err := tableColumns(t, s, "remediation_log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A repeated ALTER TABLE would fail, so a clean reopen proves the columns
+	// were added exactly once.
+	if !columns["operation_id"] || !columns["attempt_count"] {
+		t.Fatalf("columns after repeated migration = %+v", columns)
+	}
+}
+
+func TestMigrationAllowsManyLegacyRowsWithoutOperationIDs(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v130.db")
+	seedV130Database(t, dbPath)
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// The unique index is partial, so legacy rows with a NULL operation_id may
+	// coexist in any number. They are written directly, exactly as a pre-1.4.0
+	// release would have written them.
+	for i := 0; i < 5; i++ {
+		if _, err := s.db.Exec(`INSERT INTO remediation_log
+			(created_at,node_id,inbound_id,action,before_json,after_json,status,applied_by)
+			VALUES (?,'master',3,'ROTATE_PORT','{"id":3}','{"id":3,"port":8443}','applied','operator')`,
+			time.Now().Unix()); err != nil {
+			t.Fatalf("legacy-shaped insert %d: %v", i, err)
+		}
+	}
+	ops, err := s.Operations(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 7 {
+		t.Fatalf("operations = %d, want 7", len(ops))
+	}
+	for _, op := range ops {
+		if op.RollbackEligible() {
+			t.Fatalf("legacy row %d must never become eligible for automatic rollback", op.ID)
+		}
+	}
+}
+
+func TestUniqueOperationIDIsEnforced(t *testing.T) {
+	s := openTest(t)
+	now := time.Now()
+	op := Operation{
+		OperationID: "op-duplicate", CreatedAt: now, UpdatedAt: now,
+		NodeID: "master", InboundID: 1, Action: "ROTATE_PORT", State: StatePrepared,
+	}
+	if _, err := s.InsertOperation(op); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.InsertOperation(op); err == nil {
+		t.Fatal("a duplicate operation id must be rejected")
+	}
+}
+
+func TestMigrationFailureIsReportedAndRecoverable(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "broken.db")
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A pre-existing database whose operation_id column already contains
+	// duplicates cannot satisfy the unique index, so the migration must fail
+	// loudly instead of silently dropping or rewriting rows.
+	if _, err := raw.Exec(v130Schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`ALTER TABLE remediation_log ADD COLUMN operation_id TEXT`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	for i := 0; i < 2; i++ {
+		if _, err := raw.Exec(`INSERT INTO remediation_log (created_at,node_id,inbound_id,action,before_json,after_json,status,applied_by,operation_id)
+			VALUES (?,'master',1,'ROTATE_PORT','{}','{}','applied','op','op-duplicate')`, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw.Close()
+
+	if _, err := Open(dbPath); err == nil {
+		t.Fatal("a migration that cannot create its unique index must be reported")
+	} else if !strings.Contains(err.Error(), "migrate") {
+		t.Fatalf("error = %v, want a migration failure", err)
+	}
+
+	// The pre-existing rows must be untouched, and the migration must succeed
+	// once the conflict is resolved by an operator.
+	raw, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`UPDATE remediation_log SET operation_id='op-unique' WHERE id=2`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("migration must succeed after the conflict is resolved: %v", err)
+	}
+	defer s.Close()
+	history, err := s.RemediationHistory(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 2 {
+		t.Fatalf("history = %d rows, want the 2 preserved rows", len(history))
+	}
+}
+
+func TestReopenAfterMigrationPreservesSafetyRecords(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "reopen.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	id, err := s.InsertOperation(Operation{
+		OperationID: "op-reopen", CreatedAt: now, UpdatedAt: now,
+		NodeID: "master", InboundID: 1, Action: "ROTATE_PORT", State: StatePrepared,
+		BeforeJSON: `{"v":1}`, BeforeSHA256: "abc", BeforeRevision: "rev",
+		SnapshotSchemaVersion: SnapshotSchemaVersion, SnapshotKeyID: "key-1",
+		AttemptCount: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendTransition(Transition{
+		OperationID: "op-reopen", From: "", To: StatePrepared, At: now, Reason: "", Detail: "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	held, err := s.AcquireLock(Lock{
+		NodeID: "master", InboundID: 1, OwnerID: "owner", OperationID: "op-reopen",
+		LeaseToken: "token", AcquiredAt: now, ExpiresAt: now.Add(5 * time.Minute), HeartbeatAt: now,
+	}, now)
+	if err != nil || !held {
+		t.Fatalf("lock acquire: held=%v err=%v", held, err)
+	}
+	s.Close()
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen after migration: %v", err)
+	}
+	defer reopened.Close()
+
+	op, err := reopened.OperationByID("op-reopen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op.ID != id || op.AttemptCount != 2 || op.SnapshotKeyID != "key-1" {
+		t.Fatalf("operation did not survive the reopen: %+v", op)
+	}
+	if !op.RollbackEligible() {
+		t.Fatal("a complete snapshot record must remain rollback-eligible after a reopen")
+	}
+	transitions, err := reopened.Transitions("op-reopen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(transitions) != 1 || transitions[0].To != StatePrepared {
+		t.Fatalf("transition ledger did not survive the reopen: %+v", transitions)
+	}
+	lock, ok, err := reopened.LockByInbound("master", 1)
+	if err != nil || !ok {
+		t.Fatalf("lease did not survive the reopen: ok=%v err=%v", ok, err)
+	}
+	if lock.LeaseToken != "token" || lock.OperationID != "op-reopen" {
+		t.Fatalf("lease = %+v", lock)
+	}
+}
+
+func tableColumns(t *testing.T, s *Store, table string) (map[string]bool, error) {
+	t.Helper()
+	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		out[name] = true
+	}
+	return out, rows.Err()
+}
+
+func indexExists(t *testing.T, s *Store, name string) bool {
+	t.Helper()
+	var found string
+	err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name=?`, name).Scan(&found)
+	return err == nil && found == name
+}
