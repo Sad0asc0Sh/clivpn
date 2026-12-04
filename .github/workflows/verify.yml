@@ -32,12 +32,12 @@ jobs:
           go mod tidy
           git diff --exit-code -- go.mod go.sum
 
-      # The Milestone 1 & 2 packages are gofmt-clean and stay that way. The rest
+      # The Milestone 1, 2, and 3 packages are gofmt-clean and stay that way. The rest
       # of the repository predates this gate and is intentionally not reformatted
       # here, so this check is scoped to the files these milestones own.
-      - name: Formatting (Milestone 1 & 2 packages)
+      - name: Formatting (Milestone 1, 2 & 3 packages)
         run: |
-          unformatted=$(gofmt -l internal/optimizer internal/remediate internal/storage/benchmark.go internal/storage/benchmark_test.go internal/storage/migration_test.go internal/storage/remediation.go internal/benchmark internal/experiment cmd/clivpn/aio.go cmd/clivpn/benchmark.go cmd/clivpn/aio_test.go cmd/clivpn-bench-agent internal/tgbot/benchmark_views.go internal/tgbot/benchmark_test.go)
+          unformatted=$(gofmt -l internal/optimizer internal/remediate internal/storage/benchmark.go internal/storage/benchmark_test.go internal/storage/migration_test.go internal/storage/remediation.go internal/storage/milestone3.go internal/storage/milestone3_test.go internal/benchmark internal/experiment internal/capability internal/profile internal/lab cmd/clivpn/aio.go cmd/clivpn/benchmark.go cmd/clivpn/milestone3.go cmd/clivpn/aio_test.go cmd/clivpn-bench-agent internal/tgbot/benchmark_views.go internal/tgbot/benchmark_test.go internal/tgbot/milestone3_views.go internal/tgbot/milestone3_test.go)
           if [ -n "$unformatted" ]; then
             echo "gofmt reported unformatted files:"
             echo "$unformatted"
@@ -88,18 +88,22 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
 
-      - name: Autonomous mutation stays disabled
+      - name: Autonomous mutation and lab boundaries stay disabled
         run: |
           # A configuration file must never be able to authorize autonomous
-          # inbound optimization in v1.5.0.
-          if grep -rn 'cfg.Optimizer.AutoApply = false' internal/config/config.go >/dev/null; then
-            echo "optimizer auto_apply is forced off at load time"
-          else
-            echo "internal/config/config.go no longer forces optimizer.auto_apply off" >&2
+          # inbound optimization or production lab access in v1.6.0.
+          for invariant in 'cfg.Optimizer.AutoApply = false' 'cfg.Capability.DiscoveryMode = "read_only"' 'cfg.Lab.AllowProductionAccess = false' 'cfg.Lab.Mode = "isolated"'; do
+            if ! grep -rnF "$invariant" internal/config/config.go >/dev/null; then
+              echo "internal/config/config.go missing forced safety invariant: $invariant" >&2
+              exit 1
+            fi
+          done
+          if go list -deps ./internal/benchmark/... ./internal/experiment/... ./internal/capability/... ./internal/profile/... ./internal/lab/... ./cmd/clivpn-bench-agent | grep -E '^clivpn/internal/(remediate|mcp|xui|subproxy|tuner)$'; then
+            echo "isolated M2/M3 packages must not transitively import mutation packages" >&2
             exit 1
           fi
-          if go list -f '{{.ImportPath}} {{join .Imports " "}} {{join .TestImports " "}}' ./internal/benchmark/... ./internal/experiment/... ./cmd/clivpn-bench-agent | grep -E 'clivpn/internal/(remediate|mcp|xui|subproxy|tuner)'; then
-            echo "benchmark/experiment packages must not import mutation packages" >&2
+          if go list -f '{{.ImportPath}} {{join .Imports " "}} {{join .TestImports " "}}' ./internal/benchmark/... ./internal/experiment/... ./internal/capability/... ./internal/profile/... ./internal/lab/... ./cmd/clivpn-bench-agent | grep -E 'clivpn/internal/(remediate|mcp|xui|subproxy|tuner)'; then
+            echo "isolated M2/M3 packages or tests must not directly import mutation packages" >&2
             exit 1
           fi
-          echo "benchmark isolation verified"
+          echo "milestone 3 architectural isolation and config invariants verified"
