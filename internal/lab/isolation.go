@@ -399,6 +399,9 @@ func (d *DockerIsolationBackend) RunProbe(ctx context.Context, handle RunningCor
 		if res.Error != "" {
 			errTxt = res.Error + "; " + errTxt
 		}
+		if srvLogs := d.fetchLogs(handle.ContainerID); srvLogs != "" {
+			errTxt = errTxt + "; server_logs=" + srvLogs
+		}
 		return res, fmt.Errorf("container lab-probe failed: %v (%s)", runErr, errTxt)
 	}
 	if !res.Ready || !res.ClientReady || !res.TunnelVerified {

@@ -396,7 +396,16 @@ func buildXrayPair(
 			"streamSettings": srvStream,
 		}},
 		"outbounds": []any{
-			map[string]any{"protocol": "freedom", "tag": "direct-loopback"},
+			map[string]any{
+				"protocol": "freedom",
+				"tag":      "direct-loopback",
+				"settings": map[string]any{
+					"finalRules": []any{
+						map[string]any{"action": "allow", "ip": []string{"127.0.0.1/32", "::1/128"}},
+						map[string]any{"action": "block", "network": "tcp,udp"},
+					},
+				},
+			},
 			map[string]any{"protocol": "blackhole", "tag": "blocked"},
 		},
 		"routing": map[string]any{

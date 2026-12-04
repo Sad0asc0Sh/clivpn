@@ -32,12 +32,12 @@ jobs:
           go mod tidy
           git diff --exit-code -- go.mod go.sum
 
-      # The Milestone 1, 2, and 3 packages are gofmt-clean and stay that way. The rest
+      # The Milestone 1-4 packages are gofmt-clean and stay that way. The rest
       # of the repository predates this gate and is intentionally not reformatted
       # here, so this check is scoped to the files these milestones own.
-      - name: Formatting (Milestone 1, 2 & 3 packages)
+      - name: Formatting (Milestone 1-4 packages)
         run: |
-          unformatted=$(gofmt -l internal/optimizer internal/remediate internal/storage/benchmark.go internal/storage/benchmark_test.go internal/storage/migration_test.go internal/storage/remediation.go internal/storage/milestone3.go internal/storage/milestone3_test.go internal/benchmark internal/experiment internal/capability internal/profile internal/lab cmd/clivpn/aio.go cmd/clivpn/benchmark.go cmd/clivpn/milestone3.go cmd/clivpn/aio_test.go cmd/clivpn-bench-agent internal/tgbot/benchmark_views.go internal/tgbot/benchmark_test.go internal/tgbot/milestone3_views.go internal/tgbot/milestone3_test.go)
+          unformatted=$(gofmt -l internal/optimizer internal/remediate internal/storage/benchmark.go internal/storage/benchmark_test.go internal/storage/migration_test.go internal/storage/remediation.go internal/storage/milestone3.go internal/storage/milestone3_test.go internal/storage/milestone4.go internal/storage/milestone4_test.go internal/benchmark internal/experiment internal/capability internal/profile internal/lab cmd/clivpn/aio.go cmd/clivpn/benchmark.go cmd/clivpn/milestone3.go cmd/clivpn/milestone4.go cmd/clivpn/aio_test.go cmd/clivpn-bench-agent internal/tgbot/benchmark_views.go internal/tgbot/benchmark_test.go internal/tgbot/milestone3_views.go internal/tgbot/milestone3_test.go internal/tgbot/milestone4_views.go internal/tgbot/milestone4_test.go internal/ai)
           if [ -n "$unformatted" ]; then
             echo "gofmt reported unformatted files:"
             echo "$unformatted"
@@ -91,7 +91,7 @@ jobs:
       - name: Autonomous mutation and lab boundaries stay disabled
         run: |
           # A configuration file must never be able to authorize autonomous
-          # inbound optimization or production lab access in v1.6.0.
+          # inbound optimization or production lab access in v1.7.0.
           for invariant in 'cfg.Optimizer.AutoApply = false' 'cfg.Capability.DiscoveryMode = "read_only"' 'cfg.Lab.AllowProductionAccess = false' 'cfg.Lab.Mode = "isolated"'; do
             if ! grep -rnF "$invariant" internal/config/config.go >/dev/null; then
               echo "internal/config/config.go missing forced safety invariant: $invariant" >&2
@@ -106,4 +106,4 @@ jobs:
             echo "isolated M2/M3 packages or tests must not directly import mutation packages" >&2
             exit 1
           fi
-          echo "milestone 3 architectural isolation and config invariants verified"
+          echo "milestone 1-4 architectural isolation and config invariants verified"
