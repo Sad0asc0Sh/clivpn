@@ -455,7 +455,7 @@ func TestFreshDatabaseHasMilestone2BenchmarkSchema(t *testing.T) {
 func TestV140UpgradeToV150PreservesSafetyAndTelemetry(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "v140.db")
 	// Start from v1.3.0 seeded DB, migrate via current Open (or simulate v1.4.0 state
-	// by dropping the Milestone 2 tables first), then reopen repeatedly.
+	// by dropping the Milestone 2 & 3 tables first), then reopen repeatedly.
 	seedV130Database(t, dbPath)
 	s, err := Open(dbPath)
 	if err != nil {
@@ -470,8 +470,12 @@ func TestV140UpgradeToV150PreservesSafetyAndTelemetry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate an existing v1.4.0 database that did not yet have Milestone 2 tables.
+	// Simulate an existing v1.4.0 database that did not yet have Milestone 2 or Milestone 3 tables.
 	for _, tbl := range []string{
+		"laboratory_validation_results", "laboratory_runs",
+		"laboratory_profile_revisions", "laboratory_profiles",
+		"capability_registry_revisions", "capability_observations",
+		"capability_definitions", "core_inventory",
 		"benchmark_seen_nonces", "experiment_evaluations", "experiment_definitions",
 		"benchmark_aggregates", "benchmark_attempts", "benchmark_results",
 		"benchmark_jobs", "benchmark_endpoints", "benchmark_agents",
@@ -485,7 +489,7 @@ func TestV140UpgradeToV150PreservesSafetyAndTelemetry(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		reopened, err := Open(dbPath)
 		if err != nil {
-			t.Fatalf("v1.4.0 -> v1.5.0 open #%d failed: %v", i+1, err)
+			t.Fatalf("v1.4.0 -> v1.6.0 open #%d failed: %v", i+1, err)
 		}
 		op, err := reopened.OperationByID("op-v140")
 		if err != nil || op.State != StateApplied {
@@ -498,7 +502,97 @@ func TestV140UpgradeToV150PreservesSafetyAndTelemetry(t *testing.T) {
 		if err != nil || len(cols) == 0 {
 			t.Fatalf("benchmark_results missing on open #%d: err=%v", i+1, err)
 		}
+		expCols, err := tableColumns(t, reopened, "experiment_definitions")
+		if err != nil || !expCols["allow_lab_evidence"] {
+			t.Fatalf("experiment_definitions.allow_lab_evidence missing on open #%d", i+1)
+		}
+		for _, m3tbl := range []string{
+			"core_inventory", "capability_definitions", "capability_observations",
+			"capability_registry_revisions", "laboratory_profiles", "laboratory_profile_revisions",
+			"laboratory_runs", "laboratory_validation_results",
+		} {
+			m3cols, err := tableColumns(t, reopened, m3tbl)
+			if err != nil || len(m3cols) == 0 {
+				t.Fatalf("milestone3 table %s missing on open #%d", m3tbl, i+1)
+			}
+		}
 		reopened.Close()
+	}
+}
+
+func TestV150UpgradeToV160PreservesBenchmarkResultsWithUnverifiedDefault(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v150.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	if err := s.UpsertBenchmarkEndpoint(BenchmarkEndpoint{
+		EndpointID: "ep-legacy", BaseURL: "https://ep.example.test", Purpose: "both",
+		Enabled: true, MaxConcurrency: 2, MaxDownloadMB: 16, MaxUploadMB: 16, DailyBudgetMB: 256,
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertBenchmarkAgent(BenchmarkAgent{
+		AgentID: "ag-legacy", Name: "legacy", TokenHash: "hash-legacy", EnrollmentStatus: "enrolled",
+		ExpectedISP: "TCI", ExpectedASN: 58224, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateBenchmarkJob(BenchmarkJob{
+		JobID: "job-legacy", AgentID: "ag-legacy", EndpointID: "ep-legacy",
+		NodeID: "master", InboundID: 1, ConfigRevision: "rev-1", Protocol: "vless",
+		Transport: "tcp", Security: "reality", JobKind: "download",
+		WorkloadID: "wl-1", WorkloadVersion: "bench-workload/v1",
+		ParamsJSON: "{}", State: "completed", CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.InsertBenchmarkResult(BenchmarkResultRecord{
+		ResultID: "res-legacy-v150", JobID: "job-legacy", AgentID: "ag-legacy", EndpointID: "ep-legacy",
+		SchemaVersion: 1, EvidenceSource: "active_benchmark",
+		NodeID: "master", InboundID: 1, ConfigRevision: "rev-1", Protocol: "vless",
+		Transport: "tcp", Security: "reality", WorkloadID: "wl-1", WorkloadVersion: "bench-workload/v1",
+		ISPFamily: "TCI", ASN: 58224, AccessType: "fixed_broadband",
+		MeasuredAt: now, WindowStart: now, WindowEnd: now.Add(time.Minute), ReceivedAt: now,
+		Parallelism: 1, Attempts: 10, Successes: 10, Completed: 10,
+		ValidationStatus: "valid", PayloadSHA256: "sha-legacy",
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Drop Milestone 3 tables to simulate a v1.5.0 schema upgrade
+	for _, tbl := range []string{
+		"laboratory_validation_results", "laboratory_runs",
+		"laboratory_profile_revisions", "laboratory_profiles",
+		"capability_registry_revisions", "capability_observations",
+		"capability_definitions", "core_inventory",
+	} {
+		if _, err := s.db.Exec("DROP TABLE IF EXISTS " + tbl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Ensure legacy row retains empty/unverified path classification prior to migration upgrade.
+	if _, err := s.db.Exec(`UPDATE benchmark_results SET path_classification='path_unverified' WHERE result_id='res-legacy-v150'`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("v1.5.0 -> v1.6.0 reopen failed: %v", err)
+	}
+	defer reopened.Close()
+
+	rows, err := reopened.QueryBenchmarkResults(BenchmarkResultFilter{IncludeInvalidated: true, Limit: 10})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("legacy v1.5.0 benchmark result missing: %+v err=%v", rows, err)
+	}
+	if rows[0].PathClassification != "path_unverified" {
+		t.Fatalf("expected legacy path_unverified preserved, got %q", rows[0].PathClassification)
+	}
+	if runs, err := reopened.ListLabRuns("", 10); err != nil || len(runs) != 0 {
+		t.Fatalf("expected clean empty laboratory_runs after upgrade, got %+v err=%v", runs, err)
 	}
 }
 

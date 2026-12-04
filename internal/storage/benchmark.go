@@ -278,6 +278,7 @@ type ExperimentDefinitionRecord struct {
 	ContextJSON       string    `json:"context_json"`
 	PolicyVersion     string    `json:"policy_version"`
 	AllowProtocolDiff bool      `json:"allow_protocol_diff"`
+	AllowLabEvidence  bool      `json:"allow_lab_evidence,omitempty"`
 	Status            string    `json:"status"`
 	CreatedBy         string    `json:"created_by"`
 	CreatedAt         time.Time `json:"created_at"`
@@ -1536,38 +1537,39 @@ func (s *Store) QueryBenchmarkAggregates(f BenchmarkAggregateFilter, now time.Ti
 func (s *Store) InsertExperimentDefinition(d ExperimentDefinitionRecord) error {
 	_, err := s.db.Exec(`INSERT INTO experiment_definitions
 		(experiment_id,name,baseline_arm,candidate_arm,baseline_revision,candidate_revision,
-		 workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,status,created_by,created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,allow_lab_evidence,status,created_by,created_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		d.ExperimentID, d.Name, d.BaselineArm, d.CandidateArm, d.BaselineRevision, d.CandidateRevision,
 		d.WorkloadID, d.WorkloadVersion, d.EndpointID, d.ContextJSON, d.PolicyVersion, boolInt(d.AllowProtocolDiff),
-		d.Status, d.CreatedBy, unixOrZero(d.CreatedAt))
+		boolInt(d.AllowLabEvidence), d.Status, d.CreatedBy, unixOrZero(d.CreatedAt))
 	return err
 }
 
 func scanExperimentDef(scan func(dest ...any) error) (ExperimentDefinitionRecord, error) {
 	var d ExperimentDefinitionRecord
-	var allow int
+	var allow, allowLab int
 	var created int64
 	if err := scan(&d.ExperimentID, &d.Name, &d.BaselineArm, &d.CandidateArm, &d.BaselineRevision,
 		&d.CandidateRevision, &d.WorkloadID, &d.WorkloadVersion, &d.EndpointID, &d.ContextJSON,
-		&d.PolicyVersion, &allow, &d.Status, &d.CreatedBy, &created); err != nil {
+		&d.PolicyVersion, &allow, &allowLab, &d.Status, &d.CreatedBy, &created); err != nil {
 		return ExperimentDefinitionRecord{}, err
 	}
 	d.AllowProtocolDiff = allow == 1
+	d.AllowLabEvidence = allowLab == 1
 	d.CreatedAt = timeFromUnix(created)
 	return d, nil
 }
 
 func (s *Store) ExperimentDefinitionByID(experimentID string) (ExperimentDefinitionRecord, error) {
 	row := s.db.QueryRow(`SELECT experiment_id,name,baseline_arm,candidate_arm,baseline_revision,candidate_revision,
-		workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,status,created_by,created_at
+		workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,allow_lab_evidence,status,created_by,created_at
 		FROM experiment_definitions WHERE experiment_id=?`, experimentID)
 	return scanExperimentDef(row.Scan)
 }
 
 func (s *Store) ListExperimentDefinitions() ([]ExperimentDefinitionRecord, error) {
 	rows, err := s.db.Query(`SELECT experiment_id,name,baseline_arm,candidate_arm,baseline_revision,candidate_revision,
-		workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,status,created_by,created_at
+		workload_id,workload_version,endpoint_id,context_json,policy_version,allow_protocol_diff,allow_lab_evidence,status,created_by,created_at
 		FROM experiment_definitions ORDER BY created_at DESC, experiment_id`)
 	if err != nil {
 		return nil, err
