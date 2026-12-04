@@ -100,13 +100,29 @@ func CapabilityIDFor(core CoreFamily, proto ProtocolFamily, trans TransportFamil
 	return fmt.Sprintf("%s/%s/%s", NormalizeCore(string(core)), NormalizeProtocol(string(proto)), NormalizeTransport(string(trans)))
 }
 
+// IsCoreVersionSupported reports whether core+version meets the minimum
+// supported baseline for Xray-core (>= 1.8.0, including 26.x) or sing-box (>= 1.8.0, including 1.14.x).
+func IsCoreVersionSupported(core CoreFamily, version string) bool {
+	c := NormalizeCore(string(core))
+	if c == CoreUnknown {
+		return false
+	}
+	maj, _, _, ok := ParseSemver(version)
+	if !ok || maj <= 0 {
+		return false
+	}
+	cmp, okCmp := CompareSemver(version, "1.8.0")
+	return okCmp && cmp >= 0
+}
+
 // Registry stores version-aware protocol capability definitions alongside
-// concrete local binary, panel, and laboratory observations.
+// concrete local binary, panel, verified runtime artifact, and laboratory observations.
 type Registry struct {
 	mu           sync.RWMutex
 	definitions  map[string]CapabilityDefinition
 	inventories  map[string]CoreInventory
 	observations map[string][]CapabilityObservation
+	artifacts    map[string]RuntimeArtifact
 }
 
 // NewRegistry returns an empty capability registry.
@@ -115,6 +131,7 @@ func NewRegistry() *Registry {
 		definitions:  make(map[string]CapabilityDefinition),
 		inventories:  make(map[string]CoreInventory),
 		observations: make(map[string][]CapabilityObservation),
+		artifacts:    make(map[string]RuntimeArtifact),
 	}
 }
 
@@ -162,6 +179,119 @@ func (r *Registry) RecordObservation(obs CapabilityObservation) error {
 	r.observations[obs.CapabilityID] = append(r.observations[obs.CapabilityID], obs)
 	r.mu.Unlock()
 	return nil
+}
+
+// RegisterRuntimeArtifact stores a verified or tracked runtime binary record
+// keyed deterministically by artifact_id.
+func (r *Registry) RegisterRuntimeArtifact(art RuntimeArtifact) error {
+	art.Core = NormalizeCore(string(art.Core))
+	if art.Core == CoreUnknown {
+		return fmt.Errorf("unsupported artifact core %q", art.Core)
+	}
+	if strings.TrimSpace(art.Version) == "" {
+		return fmt.Errorf("artifact version is required")
+	}
+	shaHex, ok := validHexSHA256(art.SHA256)
+	if !ok {
+		return fmt.Errorf("artifact valid 64-char sha256 is required")
+	}
+	art.SHA256 = shaHex
+	if strings.TrimSpace(art.ExpectedSHA256) != "" {
+		art.ExpectedSHA256 = strings.ToLower(strings.TrimSpace(art.ExpectedSHA256))
+	}
+	if strings.TrimSpace(art.ArtifactID) == "" {
+		art.ArtifactID = "art_" + shaHex[:16]
+	}
+	r.mu.Lock()
+	if r.artifacts == nil {
+		r.artifacts = make(map[string]RuntimeArtifact)
+	}
+	r.artifacts[art.ArtifactID] = art
+	r.mu.Unlock()
+	return nil
+}
+
+// ListRuntimeArtifacts returns all tracked runtime artifacts sorted deterministically.
+func (r *Registry) ListRuntimeArtifacts() []RuntimeArtifact {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]RuntimeArtifact, 0, len(r.artifacts))
+	for _, a := range r.artifacts {
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Core != out[j].Core {
+			return out[i].Core < out[j].Core
+		}
+		if out[i].Version != out[j].Version {
+			return out[i].Version < out[j].Version
+		}
+		return out[i].ArtifactID < out[j].ArtifactID
+	})
+	return out
+}
+
+// RevokeRuntimeArtifact marks an artifact revoked and immediately invalidates
+// prior local/lab capability observations associated with its SHA-256 digest.
+func (r *Registry) RevokeRuntimeArtifact(artifactID, reason string, now time.Time) bool {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	r.mu.Lock()
+	art, ok := r.artifacts[strings.TrimSpace(artifactID)]
+	if !ok {
+		r.mu.Unlock()
+		return false
+	}
+	art.Revoked = true
+	art.RevokedReason = strings.TrimSpace(reason)
+	if art.RevokedReason == "" {
+		art.RevokedReason = "revoked_by_operator"
+	}
+	art.RevokedAt = now.UTC()
+	r.artifacts[art.ArtifactID] = art
+	r.mu.Unlock()
+
+	r.InvalidateObservationsForCore(art.Core, art.Version, art.SHA256, art.RevokedReason, now)
+	return true
+}
+
+// InvalidateObservationsForCore expires prior SUPPORTED observations matching
+// (core, optional version, optional binarySHA256) so stale or revoked binaries
+// never continue conferring SUPPORTED capability state.
+func (r *Registry) InvalidateObservationsForCore(core CoreFamily, version, binarySHA256, reason string, now time.Time) int {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	c := NormalizeCore(string(core))
+	v := strings.TrimSpace(version)
+	h := strings.ToLower(strings.TrimSpace(binarySHA256))
+	count := 0
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for capID, list := range r.observations {
+		for i := range list {
+			if list[i].CoreFamily != c {
+				continue
+			}
+			if v != "" && list[i].CoreVersion != "" && list[i].CoreVersion != v {
+				continue
+			}
+			if h != "" && list[i].BinarySHA256 != "" && !strings.EqualFold(list[i].BinarySHA256, h) {
+				continue
+			}
+			if list[i].ExpiresAt.IsZero() || list[i].ExpiresAt.After(now) {
+				list[i].ExpiresAt = now.Add(-time.Second)
+				if strings.TrimSpace(reason) != "" {
+					list[i].Detail = strings.TrimSpace(list[i].Detail + " [invalidated: " + reason + "]")
+				}
+				count++
+			}
+		}
+		r.observations[capID] = list
+	}
+	return count
 }
 
 // ListDefinitions returns all registered capability definitions sorted by ID.
@@ -220,6 +350,23 @@ func (r *Registry) Evaluate(q EvaluationQuery, now time.Time) EvaluationResult {
 	invs := make([]CoreInventory, 0, len(r.inventories))
 	for _, inv := range r.inventories {
 		invs = append(invs, inv)
+	}
+	revokedMatch := false
+	revokedReason := ""
+	hasActiveVerifiedArt := false
+	for _, art := range r.artifacts {
+		if art.Core != coreFam {
+			continue
+		}
+		if strings.TrimSpace(q.CoreVersion) != "" && art.Version != strings.TrimPrefix(strings.TrimSpace(q.CoreVersion), "v") {
+			continue
+		}
+		if art.Revoked {
+			revokedMatch = true
+			revokedReason = art.RevokedReason
+		} else if art.UsableInLab() {
+			hasActiveVerifiedArt = true
+		}
 	}
 	r.mu.RUnlock()
 
@@ -381,6 +528,16 @@ func (r *Registry) Evaluate(q EvaluationQuery, now time.Time) EvaluationResult {
 		return res
 	}
 
+	if revokedMatch && !hasActiveVerifiedArt {
+		res.EffectiveState = StateUnsupported
+		res.LocalCoreSupported = StateUnsupported
+		reason := "runtime_artifact_revoked"
+		if revokedReason != "" {
+			reason += ":" + revokedReason
+		}
+		res.ReasonCodes = append(res.ReasonCodes, reason)
+		return res
+	}
 	if sawExpiredOnly && res.MatchingObservations == 0 && !sawBinaryVerified {
 		res.EffectiveState = StateUnknown
 		res.LocalCoreSupported = StateUnknown
@@ -660,6 +817,42 @@ func DefaultRegistry(now time.Time) *Registry {
 			CoreFamily: CoreSingBox, MinCoreVersion: "1.8.0", Protocol: ProtoVLESS, Transport: TransWebSocket,
 			SpecState: StateSupported, RequiredFields: []FieldSchema{portField, secField, uuidField},
 			OptionalFields: []FieldSchema{sniField, wsPathField}, ClientMinVersion: "1.8.0",
+			ReloadImpact: "core_reload", LabValidationRequired: true,
+			EvidenceSource: SourceUpstreamSchema, VerificationMethod: "documented_core_schema", Confidence: "spec_requires_lab",
+			DiscoveredAt: now, ExpiresAt: exp,
+		},
+		{
+			CoreFamily: CoreSingBox, MinCoreVersion: "1.8.0", Protocol: ProtoVLESS, Transport: TransgRPC,
+			SpecState: StateSupported, RequiredFields: []FieldSchema{portField, secField, uuidField, grpcSvcField},
+			OptionalFields: []FieldSchema{sniField}, ClientMinVersion: "1.8.0",
+			ReloadImpact: "core_reload", LabValidationRequired: true,
+			EvidenceSource: SourceUpstreamSchema, VerificationMethod: "documented_core_schema", Confidence: "spec_requires_lab",
+			DiscoveredAt: now, ExpiresAt: exp,
+		},
+		{
+			CoreFamily: CoreSingBox, MinCoreVersion: "1.8.0", Protocol: ProtoTrojan, Transport: TransTCP,
+			SpecState: StateSupported, RequiredFields: []FieldSchema{portField, secField, uuidField},
+			OptionalFields: []FieldSchema{sniField}, ClientMinVersion: "1.8.0", SecuritySensitive: true,
+			ReloadImpact: "core_reload", LabValidationRequired: true,
+			EvidenceSource: SourceUpstreamSchema, VerificationMethod: "documented_core_schema", Confidence: "spec_requires_lab",
+			DiscoveredAt: now, ExpiresAt: exp,
+		},
+		{
+			CoreFamily: CoreSingBox, MinCoreVersion: "1.8.0", Protocol: ProtoTrojan, Transport: TransWebSocket,
+			SpecState: StateSupported, RequiredFields: []FieldSchema{portField, secField, uuidField},
+			OptionalFields: []FieldSchema{sniField, wsPathField}, ClientMinVersion: "1.8.0", SecuritySensitive: true,
+			ReloadImpact: "core_reload", LabValidationRequired: true,
+			EvidenceSource: SourceUpstreamSchema, VerificationMethod: "documented_core_schema", Confidence: "spec_requires_lab",
+			DiscoveredAt: now, ExpiresAt: exp,
+		},
+		{
+			CoreFamily: CoreSingBox, MinCoreVersion: "1.8.0", Protocol: ProtoShadowsocks, Transport: TransTCP,
+			SpecState: StateSupported,
+			RequiredFields: []FieldSchema{
+				portField, uuidField,
+				{Name: "cipher", Type: FieldEnum, Required: true, AllowedValues: []string{"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"}, SecuritySensitive: true},
+			},
+			ClientMinVersion: "1.8.0", SecuritySensitive: true,
 			ReloadImpact: "core_reload", LabValidationRequired: true,
 			EvidenceSource: SourceUpstreamSchema, VerificationMethod: "documented_core_schema", Confidence: "spec_requires_lab",
 			DiscoveredAt: now, ExpiresAt: exp,
