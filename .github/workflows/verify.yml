@@ -1,0 +1,92 @@
+name: verify
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+
+      - name: Toolchain
+        run: go version
+
+      - name: go.mod is tidy
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+
+      # The Milestone 1 packages are gofmt-clean and stay that way. The rest of
+      # the repository predates this gate and is intentionally not reformatted
+      # here, so this check is scoped to the packages this milestone owns.
+      - name: Formatting (Milestone 1 packages)
+        run: |
+          unformatted=$(gofmt -l internal/optimizer internal/remediate internal/storage cmd/clivpn/aio.go)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt reported unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+          echo "gofmt clean"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 ./...
+
+      - name: Test (race, CGO)
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race -count=1 ./...
+
+      - name: Linux static vet
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: go vet ./...
+
+      - name: Linux static build
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: go build ./...
+
+      - name: Coverage
+        run: |
+          go test -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -n 1
+
+      - name: Vulnerability scan
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: Autonomous mutation stays disabled
+        run: |
+          # A configuration file must never be able to authorize autonomous
+          # inbound optimization in v1.4.0.
+          if grep -rn 'cfg.Optimizer.AutoApply = false' internal/config/config.go >/dev/null; then
+            echo "optimizer auto_apply is forced off at load time"
+          else
+            echo "internal/config/config.go no longer forces optimizer.auto_apply off" >&2
+            exit 1
+          fi
