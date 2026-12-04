@@ -168,7 +168,8 @@ func TestEndToEndAgentEndpointEvidenceFlow(t *testing.T) {
 		if _, err := sched.Enqueue(ctx, storage.BenchmarkJob{
 			AgentID: sa.id, EndpointID: "ep-e2e-1", NodeID: "node-de", InboundID: 77,
 			ConfigRevision: "rev-e2e-1", Protocol: "vless", Transport: "tcp", Security: "reality",
-			JobKind: string(benchmark.JobCombinedSpeed), WorkloadID: "wl-e2e-speed",
+			ExpectedPathClass: string(benchmark.PathOperatorAttested),
+			JobKind:           string(benchmark.JobCombinedSpeed), WorkloadID: "wl-e2e-speed",
 			WorkloadVersion: benchmark.DefaultWorkloadVersion, ParamsJSON: string(paramsBytes),
 			ByteBudget: 1 << 20, CreatedBy: "e2e-test",
 		}); err != nil {

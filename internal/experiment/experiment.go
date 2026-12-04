@@ -184,6 +184,18 @@ func CheckPairComparability(def Definition, pair PairedObservation) []string {
 	if b.CoreVersion != c.CoreVersion || (def.Context.CoreVersion != "" && b.CoreVersion != def.Context.CoreVersion) {
 		issues = append(issues, "core_version_mismatch")
 	}
+	if (b.CoreBinarySHA256 != "" || c.CoreBinarySHA256 != "") && b.CoreBinarySHA256 != c.CoreBinarySHA256 {
+		issues = append(issues, fmt.Sprintf("core_artifact_sha256_mismatch:%s!=%s", shortHash(b.CoreBinarySHA256), shortHash(c.CoreBinarySHA256)))
+	}
+	if b.ConnectionContext != "" && c.ConnectionContext != "" && b.ConnectionContext != c.ConnectionContext {
+		issues = append(issues, fmt.Sprintf("isolation_context_mismatch:%s!=%s", b.ConnectionContext, c.ConnectionContext))
+	}
+	if def.AllowLabEvidence {
+		if (b.ConnectionContext == "isolated_laboratory_loopback" && c.ConnectionContext == "container_network_none_loopback_tunnel") ||
+			(c.ConnectionContext == "isolated_laboratory_loopback" && b.ConnectionContext == "container_network_none_loopback_tunnel") {
+			issues = append(issues, "cannot_mix_synthetic_loopback_with_real_container_isolation")
+		}
+	}
 	if b.ClientVersion != c.ClientVersion || (def.Context.ClientVersion != "" && b.ClientVersion != def.Context.ClientVersion) {
 		issues = append(issues, "client_version_mismatch")
 	}
@@ -351,6 +363,7 @@ func Evaluate(
 	}
 
 	var dlDeltas, ulDeltas, p95Deltas, srDeltas []float64
+	failedPairs := 0
 	for _, pair := range pairs {
 		if summary.PairID == "" && pair.PairID != "" {
 			summary.PairID = pair.PairID
@@ -360,6 +373,11 @@ func Evaluate(
 			for _, s := range iss {
 				summary.ComparabilityIssues = append(summary.ComparabilityIssues, fmt.Sprintf("%s:%s", pair.PairID, s))
 			}
+		}
+		bFailed := pair.Baseline.Successes == 0 || strings.TrimSpace(pair.Baseline.CancelReason) != ""
+		cFailed := pair.Candidate.Successes == 0 || strings.TrimSpace(pair.Candidate.CancelReason) != ""
+		if bFailed || cFailed {
+			failedPairs++
 		}
 		if pair.Baseline.DLGoodputMbps.Usable() && pair.Candidate.DLGoodputMbps.Usable() {
 			dlDeltas = append(dlDeltas, pair.Candidate.DLGoodputMbps.Value-pair.Baseline.DLGoodputMbps.Value)
@@ -373,6 +391,9 @@ func Evaluate(
 		if pair.Baseline.SuccessRate.Usable() && pair.Candidate.SuccessRate.Usable() {
 			srDeltas = append(srDeltas, pair.Candidate.SuccessRate.Value-pair.Baseline.SuccessRate.Value)
 		}
+	}
+	if failedPairs > 0 {
+		summary.Caveats = append(summary.Caveats, fmt.Sprintf("failed_pairs_preserved:%d/%d (never dropped before evaluation)", failedPairs, len(pairs)))
 	}
 
 	summary.DownloadDelta = ComputePairedStat(dlDeltas)
@@ -406,4 +427,12 @@ func Evaluate(
 	summary.OptimizerResult = res
 	summary.DeploymentApproved = false
 	return summary
+}
+
+func shortHash(h string) string {
+	h = strings.TrimSpace(h)
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
 }

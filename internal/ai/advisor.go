@@ -103,15 +103,20 @@ type CapabilitySummary struct {
 // LabValidationSummary summarizes an isolated laboratory run. Laboratory runs
 // never constitute operational Iranian ISP field evidence or deployment approval.
 type LabValidationSummary struct {
-	LabRunID               string `json:"lab_run_id"`
-	ProfileID              string `json:"profile_id"`
-	ProfileRevision        int    `json:"profile_revision"`
-	Status                 string `json:"status"`
-	ExecutionKind          string `json:"execution_kind"`
-	RealRuntimeValidated   bool   `json:"real_runtime_validated"`
-	SyntheticFixturePassed bool   `json:"synthetic_fixture_passed"`
-	OperationalEligible    bool   `json:"operational_eligible"`  // always false
-	DeploymentAuthorized   bool   `json:"deployment_authorized"` // always false
+	LabRunID               string  `json:"lab_run_id"`
+	ProfileID              string  `json:"profile_id"`
+	ProfileRevision        int     `json:"profile_revision"`
+	Status                 string  `json:"status"`
+	ExecutionKind          string  `json:"execution_kind"`
+	IsolationBackend       string  `json:"isolation_backend,omitempty"`
+	MTUVerdict             string  `json:"mtu_verdict,omitempty"`
+	DLGoodputMbps          float64 `json:"dl_goodput_mbps,omitempty"`
+	ULGoodputMbps          float64 `json:"ul_goodput_mbps,omitempty"`
+	RTTP50Ms               float64 `json:"rtt_p50_ms,omitempty"`
+	RealRuntimeValidated   bool    `json:"real_runtime_validated"`
+	SyntheticFixturePassed bool    `json:"synthetic_fixture_passed"`
+	OperationalEligible    bool    `json:"operational_eligible"`  // always false
+	DeploymentAuthorized   bool    `json:"deployment_authorized"` // always false
 }
 
 // Input is the full anonymized snapshot handed to the model.
@@ -191,6 +196,8 @@ func Sanitize(in Input) Input {
 			lv.ProfileID = redact(lv.ProfileID)
 			lv.Status = redact(lv.Status)
 			lv.ExecutionKind = redact(lv.ExecutionKind)
+			lv.IsolationBackend = redact(lv.IsolationBackend)
+			lv.MTUVerdict = redact(lv.MTUVerdict)
 			lv.OperationalEligible = false
 			lv.DeploymentAuthorized = false
 			out.LabValidations[i] = lv
@@ -263,13 +270,13 @@ func systemPrompt(lang string) string {
 			"produce a concise actionable analysis: identify which exact Direct protocol+transport+security stack performs best per ISP for both Download and Upload, " +
 			"pinpoint routes suffering mid-stream DPI packet loss (retrans_pct/up_retrans_pct >= 8%) or burst-then-throttle capping (throttle_pct/up_throttle_pct >= 30% or low goodput_kbps/up_goodput_kbps) even if handshake success is 100%, " +
 			"highlight inbounds with probing risk (probe_score >= 40), highlight missing ISP coverage (INSUFFICIENT_EVIDENCE) and capability UNKNOWN/CONFLICTING states, and suggest concrete review candidates " +
-			"(port rotation, REALITY target/SNI swap, transport switch e.g. tcp -> xhttp/ws). Treat lab_validations strictly as local isolated checks—NEVER as Iranian ISP field evidence. Your role is strictly advisory: deterministic policy gates remain authoritative; never authorize deployment, never output auto-apply commands, and never invent raw IPs, measurements, or credentials. Be brief."
+			"(port rotation, REALITY target/SNI swap, transport switch e.g. tcp -> xhttp/ws). Treat lab_validations (both real containerized real_runtime_validated and synthetic fixtures) strictly as local isolated checks—NEVER as Iranian ISP field evidence. Your role is strictly advisory: deterministic policy gates remain authoritative; never authorize deployment, never output auto-apply commands, and never invent raw IPs, measurements, or credentials. Be brief."
 	}
 	return "شما مشاور ضد-DPI شبکه برای پنل 3x-ui و ISPهای ایران هستید. " +
 		"با دریافت متریک‌های تجمیعی و ناشناس مسیرها (ISP/استان، پروتکل/ترنسپورت/امنیت [reality/tls/none]، درصد موفقیت هندشیک، RTT p50/p95، افت زودهنگام، retrans_pct، throttle_pct، goodput_kbps، متریک‌های آپلود up_retrans_pct/up_throttle_pct/up_goodput_kbps و امتیاز probing) و خلاصه شواهد اندازه‌گیری (benchmark_evidence، isp_coverage، capability و lab_validations)، " +
 		"یک تحلیل کوتاه و مشورتی ارائه دهید: مشخص کنید کدام ترکیب پروتکل+ترنسپورت+امنیت Direct برای هر ISP بهترین سرعت واقعی دانلود و آپلود را دارد، " +
 		"کدام مسیرها با وجود موفقیت ۱۰۰٪ هندشیک دچار افت بسته بین مسیر (retrans_pct/up_retrans_pct >= 8%) یا تروتل دانلود/آپلود (throttle_pct/up_throttle_pct >= 30%) شده‌اند، " +
-		"کدام اینباندها ریسک probing دارند (امتیاز >= 40)، کمبود پوشش اپراتورها (INSUFFICIENT_EVIDENCE) و وضعیت‌های UNKNOWN قابلیت‌ها را صریح بیان کنید. نتایج lab_validations را هرگز به عنوان شواهد واقعی ISPهای ایران تلقی نکنید. نقش شما فقط مشورتی است؛ موتور قطعی سیاست مرجع نهایی است؛ هرگز مجوز اعمال خودکار ندهید و IP خام، اندازه\u200cگیری یا اعتبارنامه جعل نکنید. مختصر باشید."
+		"کدام اینباندها ریسک probing دارند (امتیاز >= 40)، کمبود پوشش اپراتورها (INSUFFICIENT_EVIDENCE) و وضعیت‌های UNKNOWN قابلیت‌ها را صریح بیان کنید. نتایج lab_validations (حتی real_runtime_validated در کانتینر ایزوله) را هرگز به عنوان شواهد واقعی ISPهای ایران تلقی نکنید. نقش شما فقط مشورتی است؛ موتور قطعی سیاست مرجع نهایی است؛ هرگز مجوز اعمال خودکار ندهید و IP خام، اندازه\u200cگیری یا اعتبارنامه جعل نکنید. مختصر باشید."
 }
 
 // Analyze sends the anonymized snapshot and returns the model's analysis text.

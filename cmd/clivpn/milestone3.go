@@ -145,9 +145,11 @@ func runAIOCapability(out io.Writer, args []string) error {
 	coreVerFlag := fs.String("core-version", "", "core version for evaluation")
 	clientVerFlag := fs.String("client-version", "", "client version for evaluation")
 	ipv6Flag := fs.Bool("ipv6", false, "estimate IPv6 outer overhead for MTU display")
+	profFlag := fs.String("profile", "", "optional profile id for MTU assessment")
+	revFlag := fs.Int("rev", 1, "profile revision for MTU assessment")
 	if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{
 		"config": true, "core": true, "protocol": true, "transport": true,
-		"core-version": true, "client-version": true,
+		"core-version": true, "client-version": true, "profile": true, "rev": true,
 	})); err != nil {
 		return err
 	}
@@ -317,6 +319,27 @@ func runAIOCapability(out io.Writer, args []string) error {
 		return nil
 
 	case "mtu":
+		if strings.TrimSpace(*profFlag) != "" {
+			rec, err := st.GetLabProfileRevision(*profFlag, *revFlag)
+			if err != nil {
+				return err
+			}
+			rev, err := recordToProfileRevision(rec)
+			if err != nil {
+				return err
+			}
+			cfgMTU := 0
+			if rev.Spec.WireGuardMTU != nil {
+				cfgMTU = *rev.Spec.WireGuardMTU
+			}
+			ass := capability.AssessMTUCompatibility(rev.CoreFamily, rev.Protocol, rev.Transport, cfgMTU, *ipv6Flag, nil)
+			if *asJSON {
+				return writeJSONOut(out, ass)
+			}
+			fmt.Fprintf(out, "Profile %s@r%d MTU Assessment: verdict=%s ceiling=%d configured=%d reasons=%v\n",
+				rev.ProfileID, rev.Revision, ass.Verdict, ass.RecommendedCeiling, ass.ConfiguredMTU, ass.Reasons)
+			return nil
+		}
 		ctrls := capability.DefaultMTUControls()
 		overheads := []capability.OverheadEstimate{
 			capability.EstimateEncapsulationOverhead(*ipv6Flag, capability.ProtoVLESS, capability.TransTCP),
@@ -538,10 +561,14 @@ func runAIOProfile(out io.Writer, args []string) error {
 		return nil
 
 	case "validate":
-		if strings.TrimSpace(*idFlag) == "" {
-			return fmt.Errorf("--id is required")
+		targetID := strings.TrimSpace(*idFlag)
+		if targetID == "" && fs.NArg() > 0 {
+			targetID = strings.TrimSpace(fs.Arg(0))
 		}
-		rec, err := st.GetLabProfileRevision(*idFlag, *revFlag)
+		if targetID == "" {
+			return fmt.Errorf("--id or positional profile_id is required")
+		}
+		rec, err := st.GetLabProfileRevision(targetID, *revFlag)
 		if err != nil {
 			return err
 		}
@@ -586,6 +613,9 @@ func runAIOLab(out io.Writer, args []string) error {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		sub = args[0]
 		rest = args[1:]
+	}
+	if sub == "runtimes" || sub == "doctor" || sub == "inspect" || sub == "pause" || sub == "resume" || sub == "recover" || sub == "research" {
+		return runAIOLabM4(out, sub, rest)
 	}
 	fs := flag.NewFlagSet("aio lab "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -685,6 +715,7 @@ func runAIOLab(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		runner.WithIsolationBackend(labBackendFromConfig(cfg))
 		var binSpec capability.BinarySpec
 		switch rev.CoreFamily {
 		case capability.CoreXray:
@@ -749,6 +780,7 @@ func runAIOLab(out io.Writer, args []string) error {
 			PayloadJSON:            string(resJSON),
 			Stages:                 stages,
 		})
+		persistLabM4Details(st, runRes, now)
 		if runErr == nil && (runRes.RealRuntimeValidated || runRes.SyntheticFixturePassed) {
 			_ = st.UpdateLabProfileRevisionStatus(rev.ProfileID, rev.Revision, string(profile.StatusLabValidated), now)
 		}
@@ -763,7 +795,7 @@ func runAIOLab(out io.Writer, args []string) error {
 		return runErr
 
 	default:
-		return fmt.Errorf("unknown lab subcommand %q (want status|run|history)", sub)
+		return fmt.Errorf("unknown lab subcommand %q (want status|run|history|runtimes|doctor|inspect|pause|resume|recover|research)", sub)
 	}
 }
 

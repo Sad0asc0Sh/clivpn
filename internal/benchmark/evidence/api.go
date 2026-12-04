@@ -325,6 +325,12 @@ func (h *PanelHandler) handleSubmitResult(w http.ResponseWriter, r *http.Request
 		vOpts.MaxClockSkew = maxSkew
 	}
 	vOpts.AuthoritativeSource = benchmark.SourceActiveBenchmark
+	if strings.TrimSpace(job.EndpointID) != "" {
+		if ep, epErr := h.Store.BenchmarkEndpointByID(job.EndpointID); epErr == nil {
+			vOpts.AuthoritativeEndpointInstanceID = strings.TrimSpace(ep.AuthoritativeInstanceID)
+		}
+	}
+	vOpts.CorroborationSecret = strings.TrimSpace(h.Config.CorroborationSecret)
 	rep := benchmark.ValidateSubmission(sub, ag, job, vOpts, now)
 	if !rep.Valid {
 		writeJSONStatus(w, http.StatusUnprocessableEntity, map[string]any{

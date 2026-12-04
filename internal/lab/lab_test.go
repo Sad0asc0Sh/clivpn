@@ -185,6 +185,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
+	runner.WithIsolationBackend(NewSyntheticTestBackend())
 
 	res, rerr := runner.Run(context.Background(), RunRequest{
 		LabRunID:        "run-timeout",
@@ -260,6 +261,7 @@ exit 0
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
+	runner.WithIsolationBackend(NewSyntheticTestBackend())
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -321,6 +323,7 @@ if [ "$1" = "run" ] && [ "$2" = "-test" ]; then
 fi
 if [ "$1" = "run" ] && [ "$2" = "-c" ]; then
   echo "mock isolated startup ok"
+  sleep 2
   exit 0
 fi
 exit 1
@@ -352,6 +355,7 @@ exit 1
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
+	runner.WithIsolationBackend(NewSyntheticTestBackend())
 
 	rev := validLabRevision(t, now)
 	res, rerr := runner.Run(context.Background(), RunRequest{
@@ -373,8 +377,9 @@ exit 1
 	if rerr != nil {
 		t.Fatalf("Runner.Run failed: %v", rerr)
 	}
-	if !res.RealRuntimeValidated || !res.SyntheticFixturePassed || !res.CleanupVerified {
-		t.Fatalf("unexpected run flags: real=%v fixture=%v cleanup=%v", res.RealRuntimeValidated, res.SyntheticFixturePassed, res.CleanupVerified)
+	if res.RealRuntimeValidated || !res.SyntheticFixturePassed || !res.CleanupVerified {
+		t.Fatalf("synthetic mock backend must NEVER set RealRuntimeValidated=true; got real=%v fixture=%v cleanup=%v",
+			res.RealRuntimeValidated, res.SyntheticFixturePassed, res.CleanupVerified)
 	}
 	if res.OperationalEligible || res.DeploymentApproved {
 		t.Fatalf("lab result must never be operationally eligible or approved: %+v", res)

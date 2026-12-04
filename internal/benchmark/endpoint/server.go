@@ -1,6 +1,7 @@
 package endpoint
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -19,22 +20,28 @@ import (
 
 // HeaderEndpointInstance is emitted by controlled benchmark endpoints to allow
 // independent corroboration of destination service instance identity.
-const HeaderEndpointInstance = "X-CLIVPN-Endpoint-Instance"
+const (
+	HeaderEndpointInstance   = "X-CLIVPN-Endpoint-Instance"
+	HeaderJobID              = "X-CLIVPN-Job-ID"
+	HeaderLeaseToken         = "X-CLIVPN-Lease-Token"
+	HeaderCorroborationProof = "X-CLIVPN-Corroboration-Proof"
+)
 
 // Config bounds a controlled benchmark endpoint's auth, concurrency, transfer
 // sizes, request rate, and daily byte budget.
 type Config struct {
-	EndpointID       string
-	InstanceID       string
-	Listen           string
-	TokenHashes      []string
-	MaxConcurrency   int
-	MaxDownloadBytes int64
-	MaxUploadBytes   int64
-	DailyBudgetBytes int64
-	RateLimitPerMin  int
-	RequestTimeout   time.Duration
-	Now              func() time.Time
+	EndpointID          string
+	InstanceID          string
+	CorroborationSecret string
+	Listen              string
+	TokenHashes         []string
+	MaxConcurrency      int
+	MaxDownloadBytes    int64
+	MaxUploadBytes      int64
+	DailyBudgetBytes    int64
+	RateLimitPerMin     int
+	RequestTimeout      time.Duration
+	Now                 func() time.Time
 }
 
 // DefaultConfig returns conservative default bounds for a controlled endpoint.
@@ -347,7 +354,26 @@ func (s *Server) wrapProtected(acquireSlot bool, next http.HandlerFunc) http.Han
 				return
 			}
 		}
+		s.emitCorroborationHeaders(w, r)
 		next(w, r)
+	}
+}
+
+func (s *Server) computeCorroborationProof(jobID, leaseToken string) string {
+	secret := strings.TrimSpace(s.cfg.CorroborationSecret)
+	jobID = strings.TrimSpace(jobID)
+	leaseToken = strings.TrimSpace(leaseToken)
+	if secret == "" || jobID == "" || leaseToken == "" || strings.TrimSpace(s.instanceID) == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(jobID + "\n" + leaseToken + "\n" + s.instanceID))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) emitCorroborationHeaders(w http.ResponseWriter, r *http.Request) {
+	if proof := s.computeCorroborationProof(r.Header.Get(HeaderJobID), r.Header.Get(HeaderLeaseToken)); proof != "" {
+		w.Header().Set(HeaderCorroborationProof, proof)
 	}
 }
 
@@ -358,8 +384,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	s.healthReqs.Add(1)
 	w.Header().Set(HeaderEndpointInstance, s.instanceID)
+	proof := s.computeCorroborationProof(r.Header.Get(HeaderJobID), r.Header.Get(HeaderLeaseToken))
+	if proof != "" {
+		w.Header().Set(HeaderCorroborationProof, proof)
+	}
 	_, _, rem := s.dailyRemaining(s.nowFn())
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"ok":                           true,
 		"endpoint_id":                  s.cfg.EndpointID,
 		"endpoint_instance_id":         s.instanceID,
@@ -368,7 +398,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"daily_budget_remaining_bytes": rem,
 		"active_concurrency":           s.activeConc.Load(),
 		"max_concurrency":              s.cfg.MaxConcurrency,
-	})
+	}
+	if proof != "" {
+		payload["corroboration_proof"] = proof
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleRTT(w http.ResponseWriter, r *http.Request) {

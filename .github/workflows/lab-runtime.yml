@@ -1,0 +1,71 @@
+name: lab-runtime
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  real-runtime-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+
+      - name: Pull alpine:3.21 isolation base image
+        run: docker pull alpine:3.21
+
+      - name: Download & verify pinned Xray-core v26.11.9 and sing-box v1.14.7
+        run: |
+          mkdir -p /tmp/clivpn-lab-art/xray /tmp/clivpn-lab-art/singbox
+          curl -fsSL -o /tmp/clivpn-lab-art/Xray-linux-64.zip https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+          echo "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82  /tmp/clivpn-lab-art/Xray-linux-64.zip" | sha256sum -c -
+          unzip -q -o /tmp/clivpn-lab-art/Xray-linux-64.zip -d /tmp/clivpn-lab-art/xray
+          chmod 0755 /tmp/clivpn-lab-art/xray/xray
+
+          curl -fsSL -o /tmp/clivpn-lab-art/sing-box.tar.gz https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-linux-amd64-musl.tar.gz
+          echo "eeefe94753321ecf679d5f12e5e7c287889304be50a7185b975a55a6e900fc39  /tmp/clivpn-lab-art/sing-box.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/clivpn-lab-art/sing-box.tar.gz -C /tmp/clivpn-lab-art/singbox --strip-components=1
+          chmod 0755 /tmp/clivpn-lab-art/singbox/sing-box
+
+          XRAY_SHA=$(sha256sum /tmp/clivpn-lab-art/xray/xray | awk '{print $1}')
+          SB_SHA=$(sha256sum /tmp/clivpn-lab-art/singbox/sing-box | awk '{print $1}')
+          echo "CLIVPN_LAB_XRAY_BIN=/tmp/clivpn-lab-art/xray/xray" >> "$GITHUB_ENV"
+          echo "CLIVPN_LAB_XRAY_SHA256=$XRAY_SHA" >> "$GITHUB_ENV"
+          echo "CLIVPN_LAB_SINGBOX_BIN=/tmp/clivpn-lab-art/singbox/sing-box" >> "$GITHUB_ENV"
+          echo "CLIVPN_LAB_SINGBOX_SHA256=$SB_SHA" >> "$GITHUB_ENV"
+
+      - name: Build static Linux lab-probe binary
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          go build -trimpath -ldflags="-s -w" -o /tmp/clivpn-lab-art/clivpn-probe ./cmd/clivpn
+          chmod 0755 /tmp/clivpn-lab-art/clivpn-probe
+          echo "CLIVPN_LAB_PROBE_BIN=/tmp/clivpn-lab-art/clivpn-probe" >> "$GITHUB_ENV"
+
+      - name: Run enforced Docker container real-runtime acceptance suite
+        run: go test -v -count=1 -tags=labruntime ./internal/lab
+
+      - name: Verify zero orphan lab containers
+        if: always()
+        run: |
+          leftovers=$(docker ps -aq --filter label=clivpn.lab.run)
+          if [ -n "$leftovers" ]; then
+            echo "Leaked lab containers: $leftovers" >&2
+            exit 1
+          fi
+          echo "zero orphan containers"

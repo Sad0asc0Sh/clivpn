@@ -52,6 +52,36 @@ func TestPayloadContainsNoIPsOrSecrets(t *testing.T) {
 	}
 }
 
+func TestSanitizeLabValidationSummaryForcesNonOperationalAndRedacts(t *testing.T) {
+	in := sampleInput()
+	in.LabValidations = []LabValidationSummary{{
+		LabRunID:             "run-192.0.2.9",
+		ProfileID:            "prof-1",
+		ProfileRevision:      2,
+		Status:               "PASSED",
+		ExecutionKind:        "real_core_runtime",
+		IsolationBackend:     "docker",
+		MTUVerdict:           "MTU_COMPATIBLE",
+		DLGoodputMbps:        250,
+		ULGoodputMbps:        180,
+		RTTP50Ms:             2.1,
+		RealRuntimeValidated: true,
+		OperationalEligible:  true, // must be forced false
+		DeploymentAuthorized: true, // must be forced false
+	}}
+	out := Sanitize(in)
+	if len(out.LabValidations) != 1 {
+		t.Fatalf("expected 1 sanitized lab summary")
+	}
+	lv := out.LabValidations[0]
+	if lv.OperationalEligible || lv.DeploymentAuthorized {
+		t.Fatalf("Sanitize must force OperationalEligible=false and DeploymentAuthorized=false: %+v", lv)
+	}
+	if strings.Contains(lv.LabRunID, "192.0.2.9") {
+		t.Fatalf("expected IP redacted from LabRunID: %s", lv.LabRunID)
+	}
+}
+
 func TestAnalyzeAgainstMockOpenAI(t *testing.T) {
 	var gotBody map[string]any
 	var gotAuth string

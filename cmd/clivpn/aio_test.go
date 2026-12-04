@@ -199,7 +199,7 @@ func TestMilestone3CLICapabilityProfileAndLabWorkflow(t *testing.T) {
 		"profile", "create", "--config", cfgPath,
 		"--id", "prof-cli-1", "--rev", "1", "--label", "CLI Lab VLESS",
 		"--core", "xray", "--protocol", "VLESS", "--transport", "XHTTP",
-		"--port", "18443", "--xhttp-path", "/lab-xhttp", "--credential-ref", "lab-secret://lab/cli/1", "--json",
+		"--port", "18443", "--security", "tls", "--xhttp-path", "/lab-xhttp", "--credential-ref", "lab-secret://lab/cli/1", "--json",
 	}); err != nil {
 		t.Fatalf("profile create: %v", err)
 	}
@@ -244,5 +244,89 @@ func TestMilestone3CLICapabilityProfileAndLabWorkflow(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"lab_allow_production_access": false`) {
 		t.Fatalf("expected Milestone 3 status fields: %s", out.String())
+	}
+}
+
+func TestMilestone4CLILabDoctorRuntimesInspectPositionalAndReadiness(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "clivpn-m4.db")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgText := fmt.Sprintf("mode: panel\nstorage:\n  db_path: %q\nlab:\n  enabled: true\n  backend: unavailable\n  work_dir: %q\n", dbPath, t.TempDir())
+	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	// 1. Create profile & validate via positional ID.
+	if err := runAIO(&out, []string{
+		"profile", "create", "--config", cfgPath,
+		"--id", "prof-m4-1", "--rev", "1", "--label", "M4 Positional",
+		"--core", "xray", "--protocol", "VLESS", "--transport", "WebSocket",
+		"--port", "18443", "--security", "tls", "--ws-path", "/ws", "--server-name", "localhost",
+		"--credential-ref", "lab-secret://lab/m4/1", "--json",
+	}); err != nil {
+		t.Fatalf("profile create: %v", err)
+	}
+	out.Reset()
+	if err := runAIO(&out, []string{"profile", "validate", "prof-m4-1", "--config", cfgPath, "--rev", "1", "--json"}); err != nil {
+		t.Fatalf("positional profile validate: %v", err)
+	}
+	if !strings.Contains(out.String(), `"profile_id": "prof-m4-1"`) {
+		t.Fatalf("positional validate output wrong: %s", out.String())
+	}
+
+	// 2. capability mtu --profile
+	out.Reset()
+	if err := runAIO(&out, []string{"capability", "mtu", "--config", cfgPath, "--profile", "prof-m4-1", "--rev", "1", "--json"}); err != nil {
+		t.Fatalf("capability mtu --profile: %v", err)
+	}
+	if !strings.Contains(out.String(), `"verdict": "MTU_UNKNOWN"`) {
+		t.Fatalf("expected unprobed MTU_UNKNOWN verdict: %s", out.String())
+	}
+
+	// 3. lab runtimes / doctor / research enqueue & recover / pause & resume / coverage --readiness
+	out.Reset()
+	if err := runAIO(&out, []string{"lab", "runtimes", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("lab runtimes: %v", err)
+	}
+	if !strings.Contains(out.String(), `"approved_upstream_catalog"`) || !strings.Contains(out.String(), "26.11.9") {
+		t.Fatalf("unexpected lab runtimes output: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{"lab", "doctor", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("lab doctor: %v", err)
+	}
+	if !strings.Contains(out.String(), `"allow_production_access": false`) {
+		t.Fatalf("unexpected lab doctor output: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{"lab", "research", "enqueue", "--config", cfgPath, "--profile", "prof-m4-1", "--rev", "1", "--json"}); err != nil {
+		t.Fatalf("lab research enqueue: %v", err)
+	}
+	if !strings.Contains(out.String(), `"status": "queued"`) {
+		t.Fatalf("unexpected enqueue output: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{"lab", "pause", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("lab pause: %v", err)
+	}
+	out.Reset()
+	if err := runAIO(&out, []string{"lab", "resume", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("lab resume: %v", err)
+	}
+	out.Reset()
+	if err := runAIO(&out, []string{"lab", "recover", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("lab recover: %v", err)
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{"coverage", "--readiness", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("coverage --readiness: %v", err)
+	}
+	if !strings.Contains(out.String(), `"production_auto_apply": false`) || !strings.Contains(out.String(), `"any_isp_field_verified": false`) {
+		t.Fatalf("unexpected readiness report: %s", out.String())
 	}
 }

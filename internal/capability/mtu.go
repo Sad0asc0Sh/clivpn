@@ -251,3 +251,137 @@ func EstimateEncapsulationOverhead(ipv6 bool, proto ProtocolFamily, trans Transp
 		Disclaimer:         "diagnostic header estimate assuming 1500B Ethernet link; not an observed ISP path MTU or production setting",
 	}
 }
+
+// MTUVerdict summarizes whether an observed or configured MTU setting is
+// verified compatible, warns of fragmentation risk, incompatible, or unknown.
+type MTUVerdict string
+
+const (
+	MTUCompatible   MTUVerdict = "MTU_COMPATIBLE"
+	MTUWarning      MTUVerdict = "MTU_WARNING"
+	MTUIncompatible MTUVerdict = "MTU_INCOMPATIBLE"
+	MTUUnknown      MTUVerdict = "MTU_UNKNOWN"
+)
+
+// MTUProbeObservation records a controlled local laboratory payload/MTU probe.
+type MTUProbeObservation struct {
+	CoreFamily        CoreFamily      `json:"core_family"`
+	Protocol          ProtocolFamily  `json:"protocol"`
+	Transport         TransportFamily `json:"transport"`
+	ConfiguredMTU     int             `json:"configured_mtu,omitempty"`
+	ProbePayloadBytes int             `json:"probe_payload_bytes"`
+	LoopSucceeded     bool            `json:"loop_succeeded"`
+	FragmentationSeen bool            `json:"fragmentation_seen,omitempty"`
+	IPv6              bool            `json:"ipv6,omitempty"`
+	AssumedLinkMTU    int             `json:"assumed_link_mtu,omitempty"`
+	LabRunID          string          `json:"lab_run_id,omitempty"`
+	Detail            string          `json:"detail,omitempty"`
+}
+
+// MTUAssessment evaluates tunnel/encapsulation MTU compatibility without
+// touching host interfaces or promoting lab estimates to live ISP path MTU.
+type MTUAssessment struct {
+	Verdict            MTUVerdict       `json:"verdict"`
+	CoreFamily         CoreFamily       `json:"core_family"`
+	Protocol           ProtocolFamily   `json:"protocol"`
+	Transport          TransportFamily  `json:"transport"`
+	Control            MTUControl       `json:"control"`
+	Overhead           OverheadEstimate `json:"overhead"`
+	ConfiguredMTU      int              `json:"configured_mtu,omitempty"`
+	RecommendedCeiling int              `json:"recommended_ceiling"`
+	ProbeVerified      bool             `json:"probe_verified"`
+	Reasons            []string         `json:"reasons,omitempty"`
+	Warnings           []string         `json:"warnings,omitempty"`
+	ProductionSafeNote string           `json:"production_safe_note"`
+}
+
+// AssessMTUCompatibility evaluates configured MTU validity, header overhead,
+// and observed lab MTU probe results without inventing ISP path assumptions.
+func AssessMTUCompatibility(
+	core CoreFamily,
+	proto ProtocolFamily,
+	trans TransportFamily,
+	configuredMTU int,
+	ipv6 bool,
+	observed *MTUProbeObservation,
+) MTUAssessment {
+	c := NormalizeCore(string(core))
+	p := NormalizeProtocol(string(proto))
+	t := NormalizeTransport(string(trans))
+	ctrl := LookupMTUControl(c, p, t)
+	ov := EstimateEncapsulationOverhead(ipv6, p, t)
+
+	out := MTUAssessment{
+		Verdict:            MTUUnknown,
+		CoreFamily:         c,
+		Protocol:           p,
+		Transport:          t,
+		Control:            ctrl,
+		Overhead:           ov,
+		ConfiguredMTU:      configuredMTU,
+		RecommendedCeiling: ov.MaxPayloadEstimate,
+		ProductionSafeNote: "laboratory/schema MTU assessment only; live Iranian ISP path MTU remains unknown without field measurements and host NIC MTU is never altered",
+	}
+
+	if configuredMTU < 0 {
+		out.Verdict = MTUIncompatible
+		out.Reasons = append(out.Reasons, "negative_mtu_invalid")
+		return out
+	}
+
+	if configuredMTU > 0 {
+		if !ctrl.ExistsInImplementation || ctrl.Category == MTUCategoryUnsupported {
+			out.Verdict = MTUIncompatible
+			out.Reasons = append(out.Reasons, fmt.Sprintf("%s/%s does not support a configurable inbound MTU field", p, t))
+			return out
+		}
+		if ctrl.MinBytes > 0 && configuredMTU < ctrl.MinBytes {
+			out.Verdict = MTUIncompatible
+			out.Reasons = append(out.Reasons, fmt.Sprintf("configured_mtu_%d_below_min_%d", configuredMTU, ctrl.MinBytes))
+			return out
+		}
+		if ctrl.MaxBytes > 0 && configuredMTU > ctrl.MaxBytes {
+			out.Verdict = MTUIncompatible
+			out.Reasons = append(out.Reasons, fmt.Sprintf("configured_mtu_%d_above_max_%d", configuredMTU, ctrl.MaxBytes))
+			return out
+		}
+		if ov.MaxPayloadEstimate > 0 && configuredMTU > ov.MaxPayloadEstimate {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("configured_mtu_%d_exceeds_unfragmented_1500B_estimate_%d", configuredMTU, ov.MaxPayloadEstimate))
+			if observed == nil {
+				out.Verdict = MTUWarning
+				out.Reasons = append(out.Reasons, "fragmentation_risk_above_1500B_encapsulation_ceiling")
+				return out
+			}
+		}
+	}
+
+	if observed == nil {
+		out.Verdict = MTUUnknown
+		out.Reasons = append(out.Reasons, "requires_controlled_lab_or_path_probe_observation")
+		return out
+	}
+
+	if !observed.LoopSucceeded || observed.FragmentationSeen {
+		out.Verdict = MTUIncompatible
+		out.ProbeVerified = true
+		if observed.FragmentationSeen {
+			out.Reasons = append(out.Reasons, "fragmentation_observed_in_probe")
+		} else {
+			out.Reasons = append(out.Reasons, "mtu_probe_transfer_failed")
+		}
+		return out
+	}
+
+	out.ProbeVerified = true
+	if len(out.Warnings) > 0 || (observed.ProbePayloadBytes > ov.MaxPayloadEstimate && ov.MaxPayloadEstimate > 0) {
+		out.Verdict = MTUWarning
+		if observed.ProbePayloadBytes > ov.MaxPayloadEstimate && ov.MaxPayloadEstimate > 0 {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("probe_payload_%d_exceeds_1500B_ceiling_%d", observed.ProbePayloadBytes, ov.MaxPayloadEstimate))
+		}
+		out.Reasons = append(out.Reasons, "probe_passed_with_encapsulation_ceiling_warning")
+		return out
+	}
+
+	out.Verdict = MTUCompatible
+	return out
+}

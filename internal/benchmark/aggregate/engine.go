@@ -23,13 +23,14 @@ import (
 
 // Operational quality classification labels.
 const (
-	QualityVerifiedOperational     = "VERIFIED_OPERATIONAL"
-	QualityLimitedSingleAgent      = "LIMITED_SINGLE_AGENT"
-	QualityStale                   = "STALE"
-	QualityInsufficientEvidence    = "INSUFFICIENT_EVIDENCE"
-	QualityNonOperationalSource    = "NON_OPERATIONAL_SOURCE"
-	QualityForeignOrDatacenterOnly = "FOREIGN_OR_DATACENTER_ONLY"
-	QualityUnverifiedPath          = "UNVERIFIED_PATH"
+	QualityVerifiedOperational      = "VERIFIED_OPERATIONAL"
+	QualityLimitedSingleAgent       = "LIMITED_SINGLE_AGENT"
+	QualityStale                    = "STALE"
+	QualityInsufficientEvidence     = "INSUFFICIENT_EVIDENCE"
+	QualityNonOperationalSource     = "NON_OPERATIONAL_SOURCE"
+	QualityForeignOrDatacenterOnly  = "FOREIGN_OR_DATACENTER_ONLY"
+	QualityUnverifiedPath           = "UNVERIFIED_PATH"
+	QualityCorrelatedNonIndependent = "CORRELATED_NON_INDEPENDENT"
 )
 
 // ExcludedSample records an observation filtered before statistical aggregation
@@ -152,7 +153,25 @@ type Aggregate struct {
 	ComputedAt               time.Time                `json:"computed_at"`
 	ExpiresAt                time.Time                `json:"expires_at"`
 	Fresh                    bool                     `json:"fresh"`
+	Independence             IndependenceAssessment   `json:"independence"`
 	Caveats                  []string                 `json:"caveats,omitempty"`
+}
+
+// IndependenceAssessment captures statistical independence diagnostics for a
+// cohort aggregate so correlated bursts, single-operator dominance, shared
+// NAT/host environments, or strongly autocorrelated runs cannot impersonate IID
+// statistical confidence.
+type IndependenceAssessment struct {
+	Independent               bool     `json:"independent"`
+	DistinctAgents            int      `json:"distinct_agents"`
+	DistinctWindows           int      `json:"distinct_windows"`
+	DistinctNetworkIdentities int      `json:"distinct_network_identities"`
+	DominantAgentShare        float64  `json:"dominant_agent_share"`
+	MaxBurstWindowShare       float64  `json:"max_burst_window_share"`
+	Lag1Autocorrelation       float64  `json:"lag1_autocorrelation"`
+	EffectiveSampleSize       int      `json:"effective_sample_size"`
+	SharedEnvironmentDetected bool     `json:"shared_environment_detected"`
+	Reasons                   []string `json:"reasons,omitempty"`
 }
 
 // Options configures cohort aggregation, window bucketing, freshness, and
@@ -165,6 +184,9 @@ type Options struct {
 	MinAttempts           int
 	MinIndependentAgents  int
 	MinIndependentWindows int
+	MaxDominantAgentShare float64
+	MaxBurstWindowShare   float64
+	MaxAbsAutocorrelation float64
 	RegisteredAgentCount  int
 }
 
@@ -178,6 +200,9 @@ func DefaultOptions() Options {
 		MinAttempts:           30,
 		MinIndependentAgents:  2,
 		MinIndependentWindows: 3,
+		MaxDominantAgentShare: 0.75,
+		MaxBurstWindowShare:   0.75,
+		MaxAbsAutocorrelation: 0.50,
 	}
 }
 
@@ -323,6 +348,13 @@ func Compute(results []storage.BenchmarkResultRecord, opts Options, now time.Tim
 // rows BEFORE cohort aggregation, returning both cohort aggregates and an audit
 // report of excluded observations with explicit reason codes.
 func ComputeDetailed(results []storage.BenchmarkResultRecord, opts Options, now time.Time) ComputeReport {
+	opts = normalizeOptions(opts)
+	rep := computeDetailedInner(results, opts, now)
+	attachIndependence(rep.Aggregates, results, opts, now)
+	return rep
+}
+
+func normalizeOptions(opts Options) Options {
 	def := DefaultOptions()
 	if opts.MaxAge <= 0 {
 		opts.MaxAge = def.MaxAge
@@ -345,6 +377,20 @@ func ComputeDetailed(results []storage.BenchmarkResultRecord, opts Options, now 
 	if opts.MinIndependentWindows <= 0 {
 		opts.MinIndependentWindows = def.MinIndependentWindows
 	}
+	if opts.MaxDominantAgentShare <= 0 || opts.MaxDominantAgentShare > 1 {
+		opts.MaxDominantAgentShare = def.MaxDominantAgentShare
+	}
+	if opts.MaxBurstWindowShare <= 0 || opts.MaxBurstWindowShare > 1 {
+		opts.MaxBurstWindowShare = def.MaxBurstWindowShare
+	}
+	if opts.MaxAbsAutocorrelation <= 0 || opts.MaxAbsAutocorrelation > 1 {
+		opts.MaxAbsAutocorrelation = def.MaxAbsAutocorrelation
+	}
+	return opts
+}
+
+func computeDetailedInner(results []storage.BenchmarkResultRecord, opts Options, now time.Time) ComputeReport {
+	opts = normalizeOptions(opts)
 
 	report := ComputeReport{
 		ExcludedByReason: make(map[string]int),
@@ -629,11 +675,20 @@ func ComputeDetailed(results []storage.BenchmarkResultRecord, opts Options, now 
 				coverage = benchmark.CoverageInsufficient
 			}
 			caveats = append(caveats, fmt.Sprintf("below screening minimum (%d/%d completed workloads, %d/%d attempts; failed_workloads=%d)", completedWL, opts.MinCompletedWorkloads, totAtt, opts.MinAttempts, failedWL))
-		case len(agents) < opts.MinIndependentAgents || len(windows) < opts.MinIndependentWindows:
-			quality = QualityLimitedSingleAgent
-			coverage = benchmark.CoverageSingleAgentLimited
+		case len(agents) < opts.MinIndependentAgents || len(windows) < opts.MinIndependentWindows || !assessIndependence(rows, opts).Independent:
+			indCheck := assessIndependence(rows, opts)
 			eligible = false
-			caveats = append(caveats, fmt.Sprintf("limited independence: %d agent(s) across %d observation window(s); min 30 attempts alone is not nationwide proof", len(agents), len(windows)))
+			if len(agents) < opts.MinIndependentAgents || len(windows) < opts.MinIndependentWindows {
+				quality = QualityLimitedSingleAgent
+				coverage = benchmark.CoverageSingleAgentLimited
+				caveats = append(caveats, fmt.Sprintf("limited independence: %d agent(s) across %d observation window(s); min 30 attempts alone is not nationwide proof", len(agents), len(windows)))
+			} else {
+				quality = QualityCorrelatedNonIndependent
+				coverage = benchmark.CoverageInsufficient
+				for _, reason := range indCheck.Reasons {
+					caveats = append(caveats, "independence guard: "+reason)
+				}
+			}
 		default:
 			quality = QualityVerifiedOperational
 			coverage = benchmark.CoverageVerified
@@ -653,7 +708,7 @@ func ComputeDetailed(results []storage.BenchmarkResultRecord, opts Options, now 
 			caveats = append(caveats, ta)
 		}
 
-		ciIndependent := len(agents) >= 2 || len(windows) >= 3
+		ciIndependent := assessIndependence(rows, opts).Independent
 		agg := Aggregate{
 			Key:                      b.key,
 			AggregateKey:             ak,
@@ -827,4 +882,227 @@ func mapKeysSorted(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func attachIndependence(aggs []Aggregate, results []storage.BenchmarkResultRecord, opts Options, now time.Time) {
+	if len(aggs) == 0 {
+		return
+	}
+	byKey := map[string][]storage.BenchmarkResultRecord{}
+	for _, r := range results {
+		if r.Invalidated || r.ValidationStatus == benchmark.ValidationRejected ||
+			r.ValidationStatus == benchmark.ValidationFlagged || len(r.ValidationFlags) > 0 ||
+			r.MeasuredAt.IsZero() || r.MeasuredAt.After(now.Add(opts.MaxFutureSkew)) || now.Sub(r.MeasuredAt) > opts.MaxAge {
+			continue
+		}
+		isp := r.ISPFamily
+		if strings.TrimSpace(isp) == "" {
+			isp = "unknown"
+		}
+		pathClass := benchmark.PathClassification(strings.TrimSpace(r.PathClassification))
+		if pathClass == "" {
+			pathClass = benchmark.PathUnverified
+		}
+		acc := strings.TrimSpace(r.AccessType)
+		if acc == "" {
+			acc = string(benchmark.AccessUnknown)
+		}
+		pk := PartitionKey{
+			EvidenceSource:     benchmark.EvidenceSource(r.EvidenceSource),
+			PathClassification: pathClass,
+			ISPFamily:          isp,
+			ASN:                r.ASN,
+			Region:             geoip.CleanProvince(r.Region),
+			AccessType:         acc,
+			NodeID:             r.NodeID,
+			InboundID:          r.InboundID,
+			ConfigRevision:     r.ConfigRevision,
+			Protocol:           r.Protocol,
+			Transport:          r.Transport,
+			Security:           r.Security,
+			CoreVersion:        r.CoreVersion,
+			ClientVersion:      r.ClientVersion,
+			WorkloadID:         r.WorkloadID,
+			WorkloadVersion:    r.WorkloadVersion,
+			EndpointID:         r.EndpointID,
+			ExperimentID:       r.ExperimentID,
+			ExperimentArm:      r.ExperimentArm,
+		}
+		byKey[pk.Key()] = append(byKey[pk.Key()], r)
+	}
+	for i := range aggs {
+		rows := byKey[aggs[i].AggregateKey]
+		aggs[i].Independence = assessIndependence(rows, opts)
+	}
+}
+
+func assessIndependence(rows []storage.BenchmarkResultRecord, opts Options) IndependenceAssessment {
+	opts = normalizeOptions(opts)
+	out := IndependenceAssessment{}
+	if len(rows) == 0 {
+		out.Reasons = []string{"no_observations"}
+		return out
+	}
+	sortedRows := append([]storage.BenchmarkResultRecord(nil), rows...)
+	sort.Slice(sortedRows, func(i, j int) bool {
+		ti := sortedRows[i].WindowStart
+		if ti.IsZero() {
+			ti = sortedRows[i].MeasuredAt
+		}
+		tj := sortedRows[j].WindowStart
+		if tj.IsZero() {
+			tj = sortedRows[j].MeasuredAt
+		}
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		return sortedRows[i].ResultID < sortedRows[j].ResultID
+	})
+
+	agentCounts := map[string]int{}
+	winCounts := map[int64]int{}
+	netIDs := map[string]bool{}
+	nonEmptyNetCount := 0
+	var dlSeries, ulSeries, rttSeries []float64
+
+	for _, r := range sortedRows {
+		if strings.TrimSpace(r.AgentID) != "" {
+			agentCounts[r.AgentID]++
+		}
+		winTS := r.WindowStart
+		if winTS.IsZero() {
+			winTS = r.MeasuredAt
+		}
+		if !winTS.IsZero() {
+			winCounts[winTS.Unix()/int64(opts.WindowBucket.Seconds())]++
+		}
+		if nid := strings.TrimSpace(r.AgentNetworkIdentity); nid != "" {
+			netIDs[nid] = true
+			nonEmptyNetCount++
+		}
+		if r.DLGoodputState == string(optimizer.MetricMeasured) {
+			dlSeries = append(dlSeries, r.DLGoodputMbps)
+		}
+		if r.ULGoodputState == string(optimizer.MetricMeasured) {
+			ulSeries = append(ulSeries, r.ULGoodputMbps)
+		}
+		if r.RTTP95State == string(optimizer.MetricMeasured) {
+			rttSeries = append(rttSeries, r.RTTP95Ms)
+		}
+	}
+
+	out.DistinctAgents = len(agentCounts)
+	out.DistinctWindows = len(winCounts)
+	out.DistinctNetworkIdentities = len(netIDs)
+
+	maxAgent := 0
+	for _, c := range agentCounts {
+		if c > maxAgent {
+			maxAgent = c
+		}
+	}
+	out.DominantAgentShare = float64(maxAgent) / float64(len(sortedRows))
+
+	maxWin := 0
+	for _, c := range winCounts {
+		if c > maxWin {
+			maxWin = c
+		}
+	}
+	out.MaxBurstWindowShare = float64(maxWin) / float64(len(sortedRows))
+
+	maxAbsR1 := 0.0
+	signedR1 := 0.0
+	for _, s := range [][]float64{dlSeries, ulSeries, rttSeries} {
+		if len(s) < 4 {
+			continue
+		}
+		r := lag1Autocorrelation(s)
+		if math.Abs(r) > maxAbsR1 {
+			maxAbsR1 = math.Abs(r)
+			signedR1 = r
+		}
+	}
+	out.Lag1Autocorrelation = math.Round(signedR1*1000) / 1000
+	if signedR1 > 0 {
+		out.EffectiveSampleSize = effectiveSampleSize(len(sortedRows), signedR1)
+	} else {
+		out.EffectiveSampleSize = len(sortedRows)
+	}
+
+	if out.DistinctAgents < opts.MinIndependentAgents {
+		out.Reasons = append(out.Reasons, fmt.Sprintf("distinct_agents_%d_below_%d", out.DistinctAgents, opts.MinIndependentAgents))
+	}
+	if out.DistinctWindows < opts.MinIndependentWindows {
+		out.Reasons = append(out.Reasons, fmt.Sprintf("distinct_windows_%d_below_%d", out.DistinctWindows, opts.MinIndependentWindows))
+	}
+	if out.DominantAgentShare > opts.MaxDominantAgentShare {
+		out.Reasons = append(out.Reasons, fmt.Sprintf("dominant_agent_share_%.2f_exceeds_%.2f", out.DominantAgentShare, opts.MaxDominantAgentShare))
+	}
+	if nonEmptyNetCount > 0 && out.DistinctNetworkIdentities < 2 && out.DistinctAgents >= 2 {
+		out.SharedEnvironmentDetected = true
+		out.Reasons = append(out.Reasons, "shared_network_environment_detected")
+	}
+	if out.DistinctWindows >= 2 && out.MaxBurstWindowShare > opts.MaxBurstWindowShare {
+		out.Reasons = append(out.Reasons, fmt.Sprintf("burst_window_share_%.2f_exceeds_%.2f", out.MaxBurstWindowShare, opts.MaxBurstWindowShare))
+	}
+	if maxAbsR1 > opts.MaxAbsAutocorrelation {
+		out.Reasons = append(out.Reasons, fmt.Sprintf("lag1_autocorrelation_%.2f_exceeds_%.2f", maxAbsR1, opts.MaxAbsAutocorrelation))
+	}
+	if len(sortedRows) >= 5 && out.EffectiveSampleSize < 5 {
+		out.Reasons = append(out.Reasons, fmt.Sprintf("effective_sample_size_%d_below_5", out.EffectiveSampleSize))
+	}
+	out.Independent = len(out.Reasons) == 0
+	return out
+}
+
+func lag1Autocorrelation(vals []float64) float64 {
+	n := len(vals)
+	if n < 4 {
+		return 0
+	}
+	var sum float64
+	for _, v := range vals {
+		sum += v
+	}
+	mean := sum / float64(n)
+	var num, den float64
+	for i := 0; i < n; i++ {
+		d := vals[i] - mean
+		den += d * d
+		if i > 0 {
+			num += d * (vals[i-1] - mean)
+		}
+	}
+	if den <= 1e-12 {
+		return 0
+	}
+	r := num / den
+	if r > 1 {
+		return 1
+	}
+	if r < -1 {
+		return -1
+	}
+	return r
+}
+
+func effectiveSampleSize(n int, positiveCorr float64) int {
+	if n <= 0 {
+		return 0
+	}
+	if positiveCorr <= 0 {
+		return n
+	}
+	if positiveCorr >= 0.99 {
+		return 1
+	}
+	eff := int(math.Round(float64(n) * (1.0 - positiveCorr) / (1.0 + positiveCorr)))
+	if eff < 1 {
+		return 1
+	}
+	if eff > n {
+		return n
+	}
+	return eff
 }

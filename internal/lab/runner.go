@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -35,19 +34,20 @@ var (
 	ErrRuntimeStartFailed = errors.New("isolated core runtime startup/health check failed")
 )
 
-// Runner executes bounded, isolated seven-stage laboratory validation runs.
+// Runner executes bounded, isolated laboratory validation runs.
 type Runner struct {
 	mu          sync.Mutex
 	policy      SandboxPolicy
 	limits      Limits
 	registry    *capability.Registry
+	backend     IsolationBackend
 	sem         chan struct{}
 	removeAllFn func(string) error
 	nowFn       func() time.Time
 }
 
-// NewRunner creates an isolated lab runner with enforced sandbox invariants and
-// concurrency bounds.
+// NewRunner creates an isolated lab runner with enforced sandbox invariants,
+// fail-closed default isolation backend, and concurrency bounds.
 func NewRunner(policy SandboxPolicy, limits Limits, reg *capability.Registry) (*Runner, error) {
 	if err := EnforceInvariant(&policy); err != nil {
 		return nil, err
@@ -75,15 +75,30 @@ func NewRunner(policy SandboxPolicy, limits Limits, reg *capability.Registry) (*
 		policy:      policy,
 		limits:      limits,
 		registry:    reg,
+		backend:     NewUnavailableIsolationBackend("container isolation backend not configured"),
 		sem:         make(chan struct{}, limits.MaxConcurrentRuns),
 		removeAllFn: os.RemoveAll,
 		nowFn:       time.Now,
 	}, nil
 }
 
-// Run executes an isolated 7-stage laboratory validation for req and ensures
-// cleanup verification runs even upon timeout, cancellation, or error.
+// WithIsolationBackend attaches an explicit IsolationBackend (e.g. DockerIsolationBackend
+// or SyntheticTestBackend in unit tests) and returns r cleanly.
+func (r *Runner) WithIsolationBackend(b IsolationBackend) *Runner {
+	if b != nil {
+		r.mu.Lock()
+		r.backend = b
+		r.mu.Unlock()
+	}
+	return r
+}
+
+// Run executes the isolated 12-stage laboratory validation pipeline for req.
 func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
+	return r.runPipeline(ctx, req)
+}
+
+func (r *Runner) legacyRun(ctx context.Context, req RunRequest) (RunResult, error) {
 	nowFn := r.nowFn
 	if req.Now.IsZero() {
 		req.Now = nowFn().UTC()
@@ -635,20 +650,7 @@ func (r *Runner) runClosedCoreStart(ctx context.Context, core capability.CoreFam
 }
 
 func (r *Runner) execBoundedCoreCmd(ctx context.Context, binaryPath string, args []string, workDir string, errSentinel error) (string, error) {
-	cmd := exec.CommandContext(ctx, binaryPath, args...)
-	cmd.Dir = workDir
-	cmd.Env = []string{}
-	cmd.WaitDelay = 100 * time.Millisecond
-	outBuf := &limitedLogBuffer{maxBytes: int(r.limits.MaxArtifactBytes), maxLines: r.limits.MaxLogLines}
-	cmd.Stdout = outBuf
-	cmd.Stderr = outBuf
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return outBuf.String(), fmt.Errorf("%w: context expired/canceled: %v", errSentinel, ctx.Err())
-		}
-		return outBuf.String(), fmt.Errorf("%w: %v (%s)", errSentinel, err, strings.TrimSpace(outBuf.String()))
-	}
-	return strings.TrimSpace(outBuf.String()), nil
+	return "", fmt.Errorf("%w: unsafe host execution removed", errSentinel)
 }
 
 func (r *Runner) executeLoopbackFixture(ctx context.Context, req RunRequest, res RunResult) (*benchmark.ResultSubmission, string, error) {
@@ -916,6 +918,14 @@ func computeLatencyStats(samples []float64) (p50, p95, p99, jitter float64) {
 }
 
 func renderIsolatedCoreConfig(rev profile.ProfileRevision) ([]byte, error) {
+	b, err := RenderCoreConfigs(rev, RenderOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return b.ServerConfigJSON, nil
+}
+
+func legacyRenderUnused(rev profile.ProfileRevision) ([]byte, error) {
 	// Zero-value synthetic placeholder UUID strictly for local isolated core config
 	// syntax validation; production credentials never enter lab files.
 	const syntheticPlaceholderID = "00000000-0000-0000-0000-000000000000"

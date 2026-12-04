@@ -19,16 +19,18 @@ func milestone3SubmenuKeyboard(language string) *InlineKeyboardMarkup {
 			{button("🧩 Core & Panel Inventory", "m3:inventory"), button("📚 Capability Registry", "m3:caps")},
 			{button("🗺️ Protocol Support Matrix", "m3:matrix"), button("📏 MTU & Overhead Guide", "m3:mtu")},
 			{button("🧬 Lab Profiles & Revisions", "m3:profiles"), button("🔬 Isolated Lab Validation", "m3:lab")},
-			{button("🧭 Measurement Provenance", "m3:provenance"), button("🇮🇷 Real-ISP Readiness", "m3:readiness")},
-			{button("🧪 Benchmark Menu", "bench:menu"), button("🏠 Main Menu", "menu")},
+			{button("🛡️ Real Container Lab (M4)", "m4:menu"), button("🧭 Measurement Provenance", "m3:provenance")},
+			{button("🇮🇷 Real-ISP Readiness", "m3:readiness"), button("🧪 Benchmark Menu", "bench:menu")},
+			{button("🏠 Main Menu", "menu")},
 		}}
 	}
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 		{button("🧩 موجودی هسته و پنل", "m3:inventory"), button("📚 رجیستری قابلیت‌ها", "m3:caps")},
 		{button("🗺️ ماتریس پشتیبانی پروتکل", "m3:matrix"), button("📏 معنای MTU و سربار", "m3:mtu")},
 		{button("🧬 پروفایل‌های آزمایشگاه", "m3:profiles"), button("🔬 وضعیت آزمایشگاه ایزوله", "m3:lab")},
-		{button("🧭 اصالت و مسیر اندازه‌گیری", "m3:provenance"), button("🇮🇷 آمادگی پوشش واقعی ISP", "m3:readiness")},
-		{button("🧪 منوی اندازه‌گیری", "bench:menu"), button("🏠 منوی اصلی", "menu")},
+		{button("🛡️ آزمایشگاه واقعی کانتینری (M4)", "m4:menu"), button("🧭 اصالت و مسیر اندازه‌گیری", "m3:provenance")},
+		{button("🇮🇷 آمادگی پوشش واقعی ISP", "m3:readiness"), button("🧪 منوی اندازه‌گیری", "bench:menu")},
+		{button("🏠 منوی اصلی", "menu")},
 	}}
 }
 
