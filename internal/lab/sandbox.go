@@ -25,6 +25,11 @@ var (
 	ErrUnauthorizedDestination = errors.New("unauthorized non-loopback laboratory destination rejected")
 	// ErrCleanupFailed is returned when isolated workspace removal fails or leaves remnants.
 	ErrCleanupFailed = errors.New("laboratory temporary artifact cleanup failed verification")
+	// ErrIsolationUnavailable is returned when an enforced OS/container isolation
+	// backend is required/unavailable and unsandboxed host execution is refused.
+	ErrIsolationUnavailable = errors.New("ISOLATION_UNAVAILABLE: enforced laboratory isolation backend unavailable")
+	// ErrPrematureProcessExit indicates a supervised process exited before readiness.
+	ErrPrematureProcessExit = errors.New("process exited prematurely before listener readiness")
 )
 
 var extraForbiddenRoots = []string{
@@ -266,6 +271,67 @@ func CleanupIsolatedDir(dir string, removeFn func(string) error) error {
 	}
 	if _, err := os.Stat(clean); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%w: directory %q still exists after removal", ErrCleanupFailed, clean)
+	}
+	return nil
+}
+
+// ValidatePathSafeStrict performs strict path validation plus EvalSymlinks
+// confinement inside root (if provided) and rejects null bytes or escapes.
+func ValidatePathSafeStrict(root, candidate string, prodRoots []string) (string, error) {
+	if strings.ContainsRune(candidate, '\x00') {
+		return "", fmt.Errorf("%w: null byte in path", ErrUnsafeSandboxPath)
+	}
+	if err := ValidatePathSafe(candidate, prodRoots); err != nil {
+		return "", err
+	}
+	absCand, err := filepath.Abs(filepath.Clean(strings.TrimSpace(candidate)))
+	if err != nil {
+		return "", fmt.Errorf("%w: abs path error: %v", ErrUnsafeSandboxPath, err)
+	}
+	evalCand := absCand
+	if resolved, err := filepath.EvalSymlinks(absCand); err == nil {
+		evalCand = resolved
+		if err := ValidatePathSafe(evalCand, prodRoots); err != nil {
+			return "", fmt.Errorf("%w: resolved symlink %q forbidden: %v", ErrUnsafeSandboxPath, evalCand, err)
+		}
+	} else if parentResolved, perr := filepath.EvalSymlinks(filepath.Dir(absCand)); perr == nil {
+		evalCand = filepath.Join(parentResolved, filepath.Base(absCand))
+		if err := ValidatePathSafe(evalCand, prodRoots); err != nil {
+			return "", fmt.Errorf("%w: parent symlink %q forbidden: %v", ErrUnsafeSandboxPath, evalCand, err)
+		}
+	}
+	if strings.TrimSpace(root) != "" {
+		absRoot, errR := filepath.Abs(filepath.Clean(strings.TrimSpace(root)))
+		if errR != nil {
+			return "", fmt.Errorf("%w: root abs error: %v", ErrUnsafeSandboxPath, errR)
+		}
+		evalRoot := absRoot
+		if rr, rerr := filepath.EvalSymlinks(absRoot); rerr == nil {
+			evalRoot = rr
+		}
+		rel, rerr := filepath.Rel(evalRoot, evalCand)
+		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("%w: path %q escapes root %q", ErrUnsafeSandboxPath, evalCand, evalRoot)
+		}
+	}
+	return evalCand, nil
+}
+
+// SetContainerReadable adjusts runDir permissions cleanly so unprivileged UID
+// 65534:65534 read-only container mounts can read rendered non-production configs.
+func SetContainerReadable(runDir string, files ...string) error {
+	if err := ValidatePathSafe(runDir, nil); err != nil {
+		return err
+	}
+	if err := os.Chmod(runDir, 0o755); err != nil {
+		return err
+	}
+	for _, f := range files {
+		if strings.TrimSpace(f) != "" {
+			if err := os.Chmod(f, 0o644); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
