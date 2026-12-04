@@ -158,6 +158,182 @@ func PreviewPurposeGroups(code string, observations []PurposeObservation, p Purp
 	}
 	sort.SliceStable(speed, func(i, j int) bool { return less(speed[i], speed[j]) })
 	sort.SliceStable(gaming, func(i, j int) bool { return less(gaming[i], gaming[j]) })
+	return finalizePurposeGroups(code, speed, gaming)
+}
+
+// PurposeEvidence extends offline Speed/Gaming previewing to typed active
+// benchmark evidence with explicit Metric presence states, freshness, source
+// isolation, and endpoint identity.
+type PurposeEvidence struct {
+	ID                 string
+	Title              string
+	ISPCode            string
+	EndpointID         string
+	EvidenceSource     string
+	Verified           bool
+	Fresh              bool
+	Attempts           int
+	IndependentAgents  int
+	IndependentWindows int
+	SuccessRate        Metric
+	DownloadMbps       Metric
+	UploadMbps         Metric
+	P50RTT             Metric
+	P95RTT             Metric
+	JitterMillis       Metric
+	LossRate           Metric
+}
+
+// PurposeEvidencePolicy configures shadow-mode Speed/Gaming previewing over
+// active benchmark evidence.
+type PurposeEvidencePolicy struct {
+	MinAttempts          int
+	MinSuccessRate       float64
+	MaxGamingLoss        float64
+	RequireLossForGaming bool
+	TargetEndpointID     string
+}
+
+// DefaultPurposeEvidencePolicy returns the conservative shadow preview policy.
+func DefaultPurposeEvidencePolicy() PurposeEvidencePolicy {
+	return PurposeEvidencePolicy{
+		MinAttempts:          30,
+		MinSuccessRate:       0.98,
+		MaxGamingLoss:        0.01,
+		RequireLossForGaming: false,
+	}
+}
+
+// PreviewPurposeEvidence separates Speed and Gaming objectives from verified
+// active benchmark evidence without modifying live subscriptions or inbound
+// titles. Healthy distant Speed servers are never penalized for higher
+// geographic RTT, and Gaming never compares unrelated destinations.
+func PreviewPurposeEvidence(code string, items []PurposeEvidence, p PurposeEvidencePolicy) PurposeGroups {
+	validPolicy := p.MinAttempts > 0 && fraction(p.MinSuccessRate) && fraction(p.MaxGamingLoss)
+	targetEP := strings.TrimSpace(p.TargetEndpointID)
+
+	// Detect unrelated gaming endpoints when TargetEndpointID is unspecified so
+	// measurements against different destinations are never ranked together.
+	gamingEndpoints := map[string]bool{}
+	for _, it := range items {
+		if PurposeFromTitle(it.Title) == Gaming && it.EvidenceSource == "active_benchmark" && it.Verified && it.Fresh && it.ISPCode == code {
+			ep := strings.TrimSpace(it.EndpointID)
+			if ep != "" {
+				gamingEndpoints[ep] = true
+			}
+		}
+	}
+	mixedGamingEndpoints := targetEP == "" && len(gamingEndpoints) > 1
+
+	var speed, gaming []purposeRank
+	for _, it := range items {
+		purpose := PurposeFromTitle(it.Title)
+		e := PurposeEntry{ID: it.ID, Title: it.Title, DisplayTitle: it.Title, Purpose: purpose}
+		switch {
+		case !validISPCode(code) || !validPolicy:
+			e.Reason = "unknown_scope_or_policy"
+		case it.EvidenceSource != "active_benchmark":
+			e.Reason = "non_active_evidence_source"
+		case !it.Verified || !it.Fresh || it.ISPCode != code || strings.TrimSpace(it.ID) == "":
+			e.Reason = "unverified_or_stale_scope"
+		case it.Attempts < p.MinAttempts:
+			e.Reason = "insufficient_samples"
+		case !it.SuccessRate.Usable() || !fraction(it.SuccessRate.Value) || it.SuccessRate.Value < p.MinSuccessRate:
+			e.Reason = "reliability"
+		case purpose == Speed:
+			if it.DownloadMbps.Usable() && positiveFinite(it.DownloadMbps.Value) &&
+				it.UploadMbps.Usable() && positiveFinite(it.UploadMbps.Value) {
+				// Log geometric mean prioritizes balanced sustained goodput and does
+				// not penalize healthy distant servers for geographic RTT.
+				e.Score = math.Log(it.DownloadMbps.Value)/2 + math.Log(it.UploadMbps.Value)/2
+				e.Eligible, e.Reason = true, "measured_goodput"
+			} else {
+				e.Reason = "missing_goodput"
+			}
+		default:
+			ep := strings.TrimSpace(it.EndpointID)
+			lossOK := true
+			lossReason := "measured_gaming_quality"
+			if it.LossRate.State == MetricInvalid {
+				lossOK = false
+			} else if it.LossRate.Usable() {
+				if !fraction(it.LossRate.Value) || it.LossRate.Value > p.MaxGamingLoss {
+					lossOK = false
+				}
+			} else if p.RequireLossForGaming {
+				lossOK = false
+			} else {
+				lossReason = "measured_gaming_quality_loss_unsupported"
+			}
+
+			switch {
+			case ep == "":
+				e.Reason = "missing_endpoint_id"
+			case targetEP != "" && ep != targetEP:
+				e.Reason = "incomparable_endpoint"
+			case mixedGamingEndpoints:
+				e.Reason = "incomparable_endpoint"
+			case !it.P50RTT.Usable() || !positiveFinite(it.P50RTT.Value) ||
+				!it.P95RTT.Usable() || it.P95RTT.Value+1e-9 < it.P50RTT.Value ||
+				!it.JitterMillis.Usable() || !nonNegativeFinite(it.JitterMillis.Value) ||
+				!lossOK:
+				e.Reason = "invalid_gaming_evidence"
+			default:
+				e.Score = -it.P95RTT.Value
+				e.Eligible, e.Reason = true, lossReason
+			}
+		}
+
+		obs := PurposeObservation{
+			ID:           it.ID,
+			Title:        it.Title,
+			ISPCode:      it.ISPCode,
+			Verified:     it.Verified && it.Fresh && it.EvidenceSource == "active_benchmark",
+			Attempts:     it.Attempts,
+			SuccessRate:  it.SuccessRate.Value,
+			DownloadMbps: it.DownloadMbps.Value,
+			UploadMbps:   it.UploadMbps.Value,
+			P50RTT:       it.P50RTT.Value,
+			P95RTT:       it.P95RTT.Value,
+			JitterMillis: it.JitterMillis.Value,
+			LossRate:     it.LossRate.Value,
+		}
+		if !it.LossRate.Usable() {
+			obs.LossRate = math.Inf(1) // never coerce unsupported loss into 0 for tie-breaking
+		}
+		r := purposeRank{e, obs}
+		if purpose == Gaming {
+			gaming = append(gaming, r)
+		} else {
+			speed = append(speed, r)
+		}
+	}
+	less := func(a, b purposeRank) bool {
+		if a.entry.Eligible != b.entry.Eligible {
+			return a.entry.Eligible
+		}
+		if !a.entry.Eligible {
+			return false
+		}
+		if a.entry.Score != b.entry.Score {
+			return a.entry.Score > b.entry.Score
+		}
+		if a.entry.Purpose == Gaming {
+			if a.obs.P50RTT != b.obs.P50RTT {
+				return a.obs.P50RTT < b.obs.P50RTT
+			}
+			if a.obs.JitterMillis != b.obs.JitterMillis {
+				return a.obs.JitterMillis < b.obs.JitterMillis
+			}
+		}
+		return false
+	}
+	sort.SliceStable(speed, func(i, j int) bool { return less(speed[i], speed[j]) })
+	sort.SliceStable(gaming, func(i, j int) bool { return less(gaming[i], gaming[j]) })
+	return finalizePurposeGroups(code, speed, gaming)
+}
+
+func finalizePurposeGroups(code string, speed, gaming []purposeRank) PurposeGroups {
 	var out PurposeGroups
 	for _, r := range speed {
 		out.Speed = append(out.Speed, r.entry)

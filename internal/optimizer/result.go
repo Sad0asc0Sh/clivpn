@@ -98,9 +98,12 @@ func decisionID(baseline, candidate Measurement, p Policy) string {
 // now is injected so staleness and pairing checks are deterministic.
 func Evaluate(baseline, candidate Measurement, p Policy, now time.Time) Result {
 	gates := evaluateGates(baseline, candidate, p, now)
+	return buildResult(decisionID(baseline, candidate, p), baseline, candidate, p, now, gates, standingCaveats(p))
+}
 
+func buildResult(id string, baseline, candidate Measurement, p Policy, now time.Time, gates gateOutcome, caveats []string) Result {
 	res := Result{
-		DecisionID:         decisionID(baseline, candidate, p),
+		DecisionID:         id,
 		ReviewEligible:     len(gates.failedGates) == 0,
 		DeploymentApproved: false,
 		FailedGates:        gates.failedGates,
@@ -112,7 +115,7 @@ func Evaluate(baseline, candidate Measurement, p Policy, now time.Time) Result {
 		CandidateSamples:   gates.candidateSample,
 		PolicyVersion:      PolicyVersion,
 		EvaluatedAt:        now,
-		Caveats:            standingCaveats(p),
+		Caveats:            caveats,
 	}
 	if gates.gains.valid {
 		res.DownloadImprovement = gates.gains.download

@@ -174,10 +174,14 @@ var gateRequiredFields = map[string]bool{
 // evaluateGates applies every hard eligibility gate. Gates never consult the
 // ranking model, and no gate outcome can authorize production deployment.
 func evaluateGates(baseline, candidate Measurement, p Policy, now time.Time) gateOutcome {
+	return evaluateGatesWithComparability(baseline, candidate, p, now, compareContexts(baseline, candidate, p))
+}
+
+func evaluateGatesWithComparability(baseline, candidate Measurement, p Policy, now time.Time, comp Comparability) gateOutcome {
 	out := gateOutcome{
 		baselineSample:  baseline.Attempts,
 		candidateSample: candidate.Attempts,
-		comparability:   compareContexts(baseline, candidate, p),
+		comparability:   comp,
 	}
 
 	if err := p.Valid(); err != nil {
