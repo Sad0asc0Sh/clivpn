@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"clivpn/internal/benchmark"
-	"clivpn/internal/config"
 	"clivpn/internal/storage"
 )
 
@@ -18,7 +17,7 @@ func TestRegression_SchedulerFailedBytesPendingReservationsOverflowAndDispatchCo
 
 	t.Run("failed_job_bytes_and_pending_reservations_counted_in_usage", func(t *testing.T) {
 		st := openSchedTestStore(t, now)
-		s := New(st, config.BenchmarkSchedulerConfig{
+		s := New(st, benchmark.SchedulerConfig{
 			Enabled:                  true,
 			MaxConcurrentPerAgent:    2,
 			MaxConcurrentPerEndpoint: 4,
@@ -64,7 +63,7 @@ func TestRegression_SchedulerFailedBytesPendingReservationsOverflowAndDispatchCo
 
 	t.Run("huge_daily_mb_does_not_overflow_int64", func(t *testing.T) {
 		st := openSchedTestStore(t, now)
-		s := New(st, config.BenchmarkSchedulerConfig{
+		s := New(st, benchmark.SchedulerConfig{
 			Enabled:                  true,
 			MaxConcurrentPerAgent:    1,
 			MaxConcurrentPerEndpoint: 1,
@@ -85,7 +84,7 @@ func TestRegression_SchedulerFailedBytesPendingReservationsOverflowAndDispatchCo
 
 	t.Run("concurrent_dispatch_respects_max_concurrent_global", func(t *testing.T) {
 		st := openSchedTestStore(t, now)
-		s := New(st, config.BenchmarkSchedulerConfig{
+		s := New(st, benchmark.SchedulerConfig{
 			Enabled:                  true,
 			MaxConcurrentPerAgent:    2,
 			MaxConcurrentPerEndpoint: 4,

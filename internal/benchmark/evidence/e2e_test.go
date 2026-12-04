@@ -17,7 +17,6 @@ import (
 	"clivpn/internal/benchmark/aggregate"
 	"clivpn/internal/benchmark/endpoint"
 	"clivpn/internal/benchmark/scheduler"
-	"clivpn/internal/config"
 	"clivpn/internal/geoip"
 	"clivpn/internal/optimizer"
 	"clivpn/internal/storage"
@@ -67,7 +66,7 @@ func TestEndToEndAgentEndpointEvidenceFlow(t *testing.T) {
 	}))
 	defer epHTTP.Close()
 
-	schedCfg := config.BenchmarkSchedulerConfig{
+	schedCfg := benchmark.SchedulerConfig{
 		Enabled:                  true,
 		MaxConcurrentPerAgent:    1,
 		MaxConcurrentPerEndpoint: 4,
@@ -79,7 +78,7 @@ func TestEndToEndAgentEndpointEvidenceFlow(t *testing.T) {
 		MaxRetries:               1,
 	}
 	sched := scheduler.New(st, schedCfg, nil)
-	bCfg := config.BenchmarkConfig{
+	bCfg := benchmark.Config{
 		Enabled:              true,
 		RetentionDays:        30,
 		MaxClockSkewSeconds:  120,

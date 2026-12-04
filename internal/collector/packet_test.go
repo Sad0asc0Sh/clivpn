@@ -70,9 +70,9 @@ func buildUDPFrame(src, dst string, sport, dport uint16, payload []byte) []byte 
 // clientHello builds a minimal TLS ClientHello record with a given random.
 func clientHello(random []byte) []byte {
 	body := make([]byte, 0, 64)
-	body = append(body, 0x03, 0x03) // version
-	body = append(body, random...)  // 32-byte random
-	body = append(body, 0x00)       // session_id len = 0
+	body = append(body, 0x03, 0x03)             // version
+	body = append(body, random...)              // 32-byte random
+	body = append(body, 0x00)                   // session_id len = 0
 	body = append(body, 0x00, 0x02, 0x13, 0x01) // cipher suites
 	body = append(body, 0x01, 0x00)             // compression
 	body = append(body, 0x00, 0x00)             // extensions len = 0

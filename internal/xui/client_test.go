@@ -317,8 +317,8 @@ func TestStreamSettingsStringForm(t *testing.T) {
 
 func TestParseStreamSettingsBothForms(t *testing.T) {
 	cases := []struct {
-		name           string
-		raw            string
+		name              string
+		raw               string
 		network, security string
 	}{
 		{"object", `{"network":"ws","security":"tls"}`, "ws", "tls"},

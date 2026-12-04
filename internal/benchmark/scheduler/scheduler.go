@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"clivpn/internal/benchmark"
-	"clivpn/internal/config"
 	"clivpn/internal/storage"
 )
 
@@ -60,7 +59,7 @@ type endpointBackoff struct {
 // recovery, pause/stop controls, and budget protection.
 type Scheduler struct {
 	store *storage.Store
-	cfg   config.BenchmarkSchedulerConfig
+	cfg   benchmark.SchedulerConfig
 	nowFn func() time.Time
 
 	mu              sync.Mutex
@@ -73,7 +72,7 @@ type Scheduler struct {
 }
 
 // New creates a Scheduler enforcing conservative bounds even on partial configs.
-func New(store *storage.Store, cfg config.BenchmarkSchedulerConfig, now func() time.Time) *Scheduler {
+func New(store *storage.Store, cfg benchmark.SchedulerConfig, now func() time.Time) *Scheduler {
 	if cfg.MaxConcurrentPerAgent <= 0 {
 		cfg.MaxConcurrentPerAgent = 1
 	}
@@ -113,7 +112,7 @@ func New(store *storage.Store, cfg config.BenchmarkSchedulerConfig, now func() t
 func (s *Scheduler) Enabled() bool { return s.cfg.Enabled }
 
 // Config returns the effective bounded scheduler configuration.
-func (s *Scheduler) Config() config.BenchmarkSchedulerConfig { return s.cfg }
+func (s *Scheduler) Config() benchmark.SchedulerConfig { return s.cfg }
 
 // IsPaused reads persistent manual pause state from SQLite settings.
 func (s *Scheduler) IsPaused() (bool, error) {

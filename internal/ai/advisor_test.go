@@ -156,3 +156,47 @@ func TestSanitizeBenchmarkEvidenceAndPrivacy(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeMilestone3CapabilityAndLabSummaries(t *testing.T) {
+	in := Input{
+		GeneratedAt: time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC),
+		Capability: &CapabilitySummary{
+			RegistryRevision:     "rev-cap Bearer secret-abc-123",
+			KnownCores:           []string{"xray-core 10.0.0.1"},
+			PanelAvailable:       true,
+			UnknownCount:         2,
+			ConflictingCount:     1,
+			DeploymentAuthorized: true,
+		},
+		LabValidations: []LabValidationSummary{
+			{
+				LabRunID:               "labrun-550e8400-e29b-41d4-a716-446655440000",
+				ProfileID:              "prof-lab 203.0.113.9",
+				ProfileRevision:        1,
+				Status:                 "SYNTHETIC_FIXTURE_PASSED",
+				ExecutionKind:          "synthetic_local_fixture",
+				RealRuntimeValidated:   false,
+				SyntheticFixturePassed: true,
+				OperationalEligible:    true,
+				DeploymentAuthorized:   true,
+			},
+		},
+	}
+	san := Sanitize(in)
+	if san.Capability == nil || san.Capability.DeploymentAuthorized {
+		t.Fatalf("expected capability DeploymentAuthorized=false: %+v", san.Capability)
+	}
+	if san.LabValidations[0].OperationalEligible || san.LabValidations[0].DeploymentAuthorized {
+		t.Fatalf("expected lab validation non-operational and non-authorized: %+v", san.LabValidations[0])
+	}
+	raw, err := BuildPayload(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	for _, secret := range []string{"secret-abc-123", "10.0.0.1", "550e8400-e29b-41d4-a716-446655440000", "203.0.113.9"} {
+		if strings.Contains(s, secret) {
+			t.Errorf("Milestone 3 AI payload leaked %q: %s", secret, s)
+		}
+	}
+}

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -156,5 +158,91 @@ func TestAIOBenchmarkAgentEndpointAndExperimentCLIWorkflow(t *testing.T) {
 	out.Reset()
 	if err := runAIO(&out, []string{"agent", "revoke", regResp.Agent.AgentID, "--config", cfgPath, "--reason", "done"}); err != nil {
 		t.Fatalf("agent revoke: %v", err)
+	}
+}
+
+func TestMilestone3CLICapabilityProfileAndLabWorkflow(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "clivpn.db")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	labWorkDir := t.TempDir()
+
+	// Start with default disabled capability & lab to verify fail-closed CLI behavior.
+	cfgText := fmt.Sprintf("mode: panel\nstorage:\n  db_path: %q\n", dbPath)
+	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runAIO(&out, []string{"capability", "discover", "--config", cfgPath}); err == nil {
+		t.Fatal("capability discover must fail closed when disabled by default")
+	}
+	out.Reset()
+	if err := runAIO(&out, []string{"capability", "mtu", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("capability mtu: %v", err)
+	}
+	if !strings.Contains(out.String(), `"universal_inbound_mtu_exists": false`) {
+		t.Fatalf("expected explicit MTU boundary JSON, got %s", out.String())
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{"profile", "examples", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("profile examples: %v", err)
+	}
+	if !strings.Contains(out.String(), `"production_deployable": false`) {
+		t.Fatalf("expected non-deployable profile examples: %s", out.String())
+	}
+
+	// Create immutable lab profile and validate schema
+	out.Reset()
+	if err := runAIO(&out, []string{
+		"profile", "create", "--config", cfgPath,
+		"--id", "prof-cli-1", "--rev", "1", "--label", "CLI Lab VLESS",
+		"--core", "xray", "--protocol", "VLESS", "--transport", "XHTTP",
+		"--port", "18443", "--xhttp-path", "/lab-xhttp", "--credential-ref", "lab-secret://lab/cli/1", "--json",
+	}); err != nil {
+		t.Fatalf("profile create: %v", err)
+	}
+	out.Reset()
+	if err := runAIO(&out, []string{"profile", "validate", "--config", cfgPath, "--id", "prof-cli-1", "--rev", "1", "--json"}); err != nil {
+		t.Fatalf("profile validate: %v", err)
+	}
+	if !strings.Contains(out.String(), `"runtime_verified": false`) {
+		t.Fatalf("schema validate must preserve runtime_verified:false: %s", out.String())
+	}
+
+	// Lab run must fail closed while disabled by default
+	out.Reset()
+	if err := runAIO(&out, []string{"lab", "run", "--config", cfgPath, "--profile", "prof-cli-1", "--rev", "1"}); err == nil {
+		t.Fatal("lab run must fail closed while lab.enabled is false")
+	}
+
+	// Enable capability & lab explicitly with isolated work_dir (no core binaries present -> honest UNAVAILABLE)
+	cfgEnabled := fmt.Sprintf("mode: panel\nstorage:\n  db_path: %q\ncapability:\n  enabled: true\nlab:\n  enabled: true\n  work_dir: %q\n", dbPath, labWorkDir)
+	if err := os.WriteFile(cfgPath, []byte(cfgEnabled), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := runAIO(&out, []string{"capability", "discover", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("capability discover enabled: %v", err)
+	}
+	if !strings.Contains(out.String(), `"discovery_mode": "read_only"`) {
+		t.Fatalf("expected read_only discovery mode: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{"lab", "run", "--config", cfgPath, "--profile", "prof-cli-1", "--rev", "1", "--run-id", "cli-run-1", "--json"}); err != nil {
+		t.Fatalf("lab run with unavailable binary should complete cleanly as UNAVAILABLE, got err=%v out=%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), `"status": "UNAVAILABLE"`) || !strings.Contains(out.String(), `"deployment_approved": false`) {
+		t.Fatalf("unexpected lab run JSON output: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runAIO(&out, []string{"status", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("aio status: %v", err)
+	}
+	if !strings.Contains(out.String(), `"lab_allow_production_access": false`) {
+		t.Fatalf("expected Milestone 3 status fields: %s", out.String())
 	}
 }

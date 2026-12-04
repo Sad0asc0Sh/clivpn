@@ -16,7 +16,6 @@ import (
 	"clivpn/internal/benchmark/agent"
 	"clivpn/internal/benchmark/aggregate"
 	"clivpn/internal/benchmark/scheduler"
-	"clivpn/internal/config"
 	"clivpn/internal/geoip"
 	"clivpn/internal/optimizer"
 	"clivpn/internal/storage"
@@ -62,7 +61,7 @@ func TestPanelAPISecurityReplayIdempotencyAndNoRawIP(t *testing.T) {
 	now := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
 	st, agID, rawTok := openEvidenceStore(t, now)
 
-	schedCfg := config.BenchmarkSchedulerConfig{
+	schedCfg := benchmark.SchedulerConfig{
 		Enabled:                  true,
 		MaxConcurrentPerAgent:    2,
 		MaxConcurrentPerEndpoint: 4,
@@ -74,7 +73,7 @@ func TestPanelAPISecurityReplayIdempotencyAndNoRawIP(t *testing.T) {
 		MaxRetries:               1,
 	}
 	sched := scheduler.New(st, schedCfg, func() time.Time { return now })
-	bCfg := config.BenchmarkConfig{
+	bCfg := benchmark.Config{
 		Enabled:              true,
 		MaxClockSkewSeconds:  120,
 		MaxRequestBytes:      64 << 10,

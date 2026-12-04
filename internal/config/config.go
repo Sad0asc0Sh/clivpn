@@ -11,6 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"clivpn/internal/benchmark"
 	"clivpn/internal/notify"
 	"clivpn/internal/subproxy"
 )
@@ -138,43 +139,14 @@ type OptimizerConfig struct {
 	Ranking   OptimizerRankingConfig `yaml:"ranking"`
 }
 
-// BenchmarkSchedulerConfig controls bounded active benchmark scheduling.
-// The scheduler is disabled by default and carries zero mutation privileges.
-type BenchmarkSchedulerConfig struct {
-	Enabled                  bool `yaml:"enabled"`
-	MaxConcurrentPerAgent    int  `yaml:"max_concurrent_per_agent"`
-	MaxConcurrentPerEndpoint int  `yaml:"max_concurrent_per_endpoint"`
-	MaxConcurrentGlobal      int  `yaml:"max_concurrent_global"`
-	PerAgentDailyMB          int  `yaml:"per_agent_daily_mb"`
-	PerNodeDailyMB           int  `yaml:"per_node_daily_mb"`
-	GlobalDailyMB            int  `yaml:"global_daily_mb"`
-	JobTimeoutSeconds        int  `yaml:"job_timeout_seconds"`
-	MaxRetries               int  `yaml:"max_retries"`
-}
+// BenchmarkSchedulerConfig aliases benchmark.SchedulerConfig for YAML config compatibility.
+type BenchmarkSchedulerConfig = benchmark.SchedulerConfig
 
-// BenchmarkEndpointConfig configures the optional controlled benchmark endpoint.
-type BenchmarkEndpointConfig struct {
-	Enabled         bool     `yaml:"enabled"`
-	Listen          string   `yaml:"listen"`
-	EndpointID      string   `yaml:"endpoint_id,omitempty"`
-	TokenHashes     []string `yaml:"token_hashes,omitempty"`
-	MaxConcurrency  int      `yaml:"max_concurrency"`
-	MaxDownloadMB   int      `yaml:"max_download_mb"`
-	MaxUploadMB     int      `yaml:"max_upload_mb"`
-	DailyBudgetMB   int      `yaml:"daily_budget_mb"`
-	RateLimitPerMin int      `yaml:"rate_limit_per_min"`
-}
+// BenchmarkEndpointConfig aliases benchmark.EndpointConfig for YAML config compatibility.
+type BenchmarkEndpointConfig = benchmark.EndpointConfig
 
-// BenchmarkConfig configures the read-only Milestone 2 measurement foundation.
-type BenchmarkConfig struct {
-	Enabled              bool                     `yaml:"enabled"`
-	RetentionDays        int                      `yaml:"retention_days"`
-	MaxClockSkewSeconds  int                      `yaml:"max_clock_skew_seconds"`
-	MaxRequestBytes      int                      `yaml:"max_request_bytes"`
-	AgentRateLimitPerMin int                      `yaml:"agent_rate_limit_per_min"`
-	Scheduler            BenchmarkSchedulerConfig `yaml:"scheduler"`
-	Endpoint             BenchmarkEndpointConfig  `yaml:"endpoint"`
-}
+// BenchmarkConfig aliases benchmark.Config for YAML config compatibility.
+type BenchmarkConfig = benchmark.Config
 
 // CapabilityConfig controls bounded, read-only protocol capability discovery.
 // It is disabled by default and carries zero mutation privileges.

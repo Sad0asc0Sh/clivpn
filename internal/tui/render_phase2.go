@@ -17,7 +17,7 @@ func AlertsTable(records []storage.AlertRecord, now time.Time) string {
 	for _, a := range records {
 		color := Yellow
 		switch a.Kind {
-	case "ROUTE_DISRUPTED", "NETWORK_OUTAGE", "TUNNEL_LINK_DOWN":
+		case "ROUTE_DISRUPTED", "NETWORK_OUTAGE", "TUNNEL_LINK_DOWN":
 			color = Red
 		case "DPI_THROTTLING", "UPLOAD_THROTTLED":
 			color = Yellow
@@ -84,7 +84,7 @@ func DemoAlerts() []storage.AlertRecord {
 	now := time.Now()
 	return []storage.AlertRecord{
 		{ID: 4, Time: now.Add(-5 * time.Minute), Kind: "ROUTE_DISRUPTED", NodeID: "master", InboundID: 1, ASN: 44244, Province: "Tehran",
-			Message: "اختلال مسیر (ROUTE_DISRUPTED)\nنود: master | اینباند: 1",
+			Message:      "اختلال مسیر (ROUTE_DISRUPTED)\nنود: master | اینباند: 1",
 			Alternatives: []string{"node master inbound 2 (score 76.0, success 88%, RTT 60ms)"}},
 		{ID: 3, Time: now.Add(-25 * time.Minute), Kind: "NETWORK_OUTAGE", ASN: 197207, Province: "Tehran",
 			Message: "اختلال سراسری شبکه (NETWORK_OUTAGE)\nهمه مسیرهای فعال روی 2 نود دچار اختلال شدند."},

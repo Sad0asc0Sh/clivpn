@@ -14,7 +14,6 @@ import (
 	"clivpn/internal/benchmark/agent"
 	"clivpn/internal/benchmark/aggregate"
 	"clivpn/internal/benchmark/scheduler"
-	"clivpn/internal/config"
 	"clivpn/internal/geoip"
 	"clivpn/internal/storage"
 )
@@ -25,7 +24,7 @@ type PanelHandler struct {
 	Store       *storage.Store
 	Scheduler   *scheduler.Scheduler
 	Resolver    *geoip.Resolver
-	Config      config.BenchmarkConfig
+	Config      benchmark.Config
 	RateLimiter *agent.RateLimiter
 	Now         func() time.Time
 	// ResolveIP is an optional test/override GeoIP hook; when nil, Resolver is used.
@@ -34,7 +33,7 @@ type PanelHandler struct {
 }
 
 // NewPanelHandler constructs the panel benchmark HTTP handler.
-func NewPanelHandler(store *storage.Store, sched *scheduler.Scheduler, resolver *geoip.Resolver, cfg config.BenchmarkConfig) *PanelHandler {
+func NewPanelHandler(store *storage.Store, sched *scheduler.Scheduler, resolver *geoip.Resolver, cfg benchmark.Config) *PanelHandler {
 	if cfg.MaxClockSkewSeconds <= 0 {
 		cfg.MaxClockSkewSeconds = 120
 	}

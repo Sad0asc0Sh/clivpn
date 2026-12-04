@@ -119,16 +119,18 @@ type Remediator interface {
 
 // Dependencies connects the router to live panel services.
 type Dependencies struct {
-	Store           *storage.Store
-	Remediation     Remediator
-	Advisor         Advisor
-	AIInput         func() (ai.Input, error)
-	Doctor          func(ctx context.Context) []doctor.Check
-	KernelCheck     func() tuner.Report
-	Sync            func(ctx context.Context) (string, error)
-	MCPStatus       func(ctx context.Context) string
-	BenchmarkConfig config.BenchmarkConfig
-	BenchmarkStop   func(operator, reason string) (int, error)
+	Store            *storage.Store
+	Remediation      Remediator
+	Advisor          Advisor
+	AIInput          func() (ai.Input, error)
+	Doctor           func(ctx context.Context) []doctor.Check
+	KernelCheck      func() tuner.Report
+	Sync             func(ctx context.Context) (string, error)
+	MCPStatus        func(ctx context.Context) string
+	BenchmarkConfig  config.BenchmarkConfig
+	BenchmarkStop    func(operator, reason string) (int, error)
+	CapabilityConfig config.CapabilityConfig
+	LabConfig        config.LabConfig
 }
 
 // Client is a minimal standard-library Telegram Bot API client.
@@ -556,6 +558,9 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
 	}
 	if strings.HasPrefix(cb.Data, "bench:") {
 		return b.handleBenchmarkCallback(ctx, chatID, messageID, cb.Data)
+	}
+	if strings.HasPrefix(cb.Data, "m3:") {
+		return b.handleMilestone3Callback(ctx, chatID, messageID, cb.Data)
 	}
 	return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("unknown callback"))
 }

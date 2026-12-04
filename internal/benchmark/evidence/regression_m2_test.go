@@ -12,7 +12,6 @@ import (
 	"clivpn/internal/benchmark/agent"
 	"clivpn/internal/benchmark/aggregate"
 	"clivpn/internal/benchmark/scheduler"
-	"clivpn/internal/config"
 	"clivpn/internal/optimizer"
 	"clivpn/internal/storage"
 )
@@ -76,7 +75,7 @@ func TestRegression_AuthoritativeJobBindingDuplicateResultAndCancelledJob(t *tes
 	now := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
 	st, agID, rawTok := openEvidenceStore(t, now)
 
-	schedCfg := config.BenchmarkSchedulerConfig{
+	schedCfg := benchmark.SchedulerConfig{
 		Enabled:                  true,
 		MaxConcurrentPerAgent:    4,
 		MaxConcurrentPerEndpoint: 4,
@@ -87,7 +86,7 @@ func TestRegression_AuthoritativeJobBindingDuplicateResultAndCancelledJob(t *tes
 		JobTimeoutSeconds:        60,
 	}
 	sched := scheduler.New(st, schedCfg, func() time.Time { return now })
-	ph := NewPanelHandler(st, sched, nil, config.BenchmarkConfig{
+	ph := NewPanelHandler(st, sched, nil, benchmark.Config{
 		Enabled:              true,
 		MaxClockSkewSeconds:  120,
 		MaxRequestBytes:      256 << 10,
