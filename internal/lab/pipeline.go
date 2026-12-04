@@ -152,6 +152,7 @@ func (r *Runner) runPipeline(ctx context.Context, req RunRequest) (RunResult, er
 	res.ArtifactDir = isolatedDir
 
 	var activeHandle *RunningCore
+	var dockerInvoked bool
 	finishCleanup := func(failErr error) error {
 		cStart := r.nowFn().UTC()
 		var stopErr error
@@ -160,7 +161,7 @@ func (r *Runner) runPipeline(ctx context.Context, req RunRequest) (RunResult, er
 			activeHandle = nil
 		}
 		dirErr := CleanupIsolatedDir(isolatedDir, r.removeAllFn)
-		if !backend.IsSynthetic() && backend.Name() == "docker" {
+		if dockerInvoked && !backend.IsSynthetic() && backend.Name() == "docker" {
 			if orphErr := VerifyZeroOrphanContainers(context.Background(), "docker", req.LabRunID); orphErr != nil && stopErr == nil {
 				stopErr = orphErr
 			}
@@ -431,6 +432,7 @@ func (r *Runner) runPipeline(ctx context.Context, req RunRequest) (RunResult, er
 		res.ValidationStages = append(res.ValidationStages, makeStage(StageCoreSyntaxCheck, OutcomeUnavailable, ExecutionRuntimeUnavailable,
 			"core binary or isolation backend unavailable", "", s5Start, s5End))
 	} else {
+		dockerInvoked = true
 		chkOut, cerr := backend.RunConfigCheck(runCtx, cspec)
 		s5End := r.nowFn().UTC()
 		if cerr != nil {

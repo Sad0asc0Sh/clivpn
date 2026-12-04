@@ -357,7 +357,9 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	}
 	if cfg.Lab.RetentionDays > 0 {
 		_ = store.PruneMilestone3(cfg.Lab.RetentionDays, time.Now().UTC())
+		_ = store.PruneMilestone4(cfg.Lab.RetentionDays, time.Now().UTC())
 	}
+	_, _ = store.RecoverInterruptedLabJobs(time.Now().UTC())
 
 	for {
 		select {
@@ -391,6 +393,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			}
 			if cfg.Lab.RetentionDays > 0 {
 				_ = store.PruneMilestone3(cfg.Lab.RetentionDays, time.Now().UTC())
+				_ = store.PruneMilestone4(cfg.Lab.RetentionDays, time.Now().UTC())
 			}
 		}
 	}
@@ -671,14 +674,26 @@ func enrichAIInputWithMilestone3(store *storage.Store, in *ai.Input) {
 		}
 		in.Capability = cs
 	}
+	knByRun := map[string]storage.LabKnowledgeRecord{}
+	if knList, err := store.ListLabKnowledge("", false, 20); err == nil {
+		for _, k := range knList {
+			knByRun[k.LabRunID] = k
+		}
+	}
 	runs, _ := store.ListLabRuns("", 5)
 	for _, r := range runs {
+		k := knByRun[r.LabRunID]
 		in.LabValidations = append(in.LabValidations, ai.LabValidationSummary{
 			LabRunID:               r.LabRunID,
 			ProfileID:              r.ProfileID,
 			ProfileRevision:        r.ProfileRevision,
 			Status:                 r.Status,
 			ExecutionKind:          r.ExecutionKind,
+			IsolationBackend:       k.IsolationBackend,
+			MTUVerdict:             k.MTUVerdict,
+			DLGoodputMbps:          k.DLGoodputMbps,
+			ULGoodputMbps:          k.ULGoodputMbps,
+			RTTP50Ms:               k.RTTP50Ms,
 			RealRuntimeValidated:   r.RealRuntimeValidated,
 			SyntheticFixturePassed: r.SyntheticFixturePassed,
 			OperationalEligible:    false,

@@ -244,6 +244,7 @@ func runAIOCoverage(out io.Writer, args []string) error {
 	fs.SetOutput(io.Discard)
 	cfgFlag := fs.String("config", "", "config path")
 	refresh := fs.Bool("refresh", true, "recompute aggregates from results")
+	readiness := fs.Bool("readiness", false, "include lab vs live Iranian ISP field readiness summary")
 	asJSON := fs.Bool("json", false, "json output")
 	if err := fs.Parse(reorderFlagsAndPositional(args, map[string]bool{"config": true})); err != nil {
 		return err
@@ -265,6 +266,51 @@ func runAIOCoverage(out io.Writer, args []string) error {
 		return err
 	}
 	covs := aggregate.BuildISPCoverage(aggs, now)
+	if *readiness {
+		runs, _ := st.ListLabRuns("", 50)
+		var labSum benchmark.LabRuntimeEvidenceSummary
+		labSum.LabRunCount = len(runs)
+		seenProf := map[string]bool{}
+		for _, r := range runs {
+			if r.RealRuntimeValidated {
+				labSum.RealRuntimePassCount++
+				pKey := fmt.Sprintf("%s@r%d", r.ProfileID, r.ProfileRevision)
+				if !seenProf[pKey] {
+					seenProf[pKey] = true
+					labSum.VerifiedProfiles = append(labSum.VerifiedProfiles, pKey)
+				}
+			} else if r.SyntheticFixturePassed {
+				labSum.SyntheticOnlyCount++
+			} else if r.Status == "FAILED" {
+				labSum.FailedCount++
+			}
+		}
+		snaps := make([]benchmark.ISPFieldSnapshot, 0, len(covs))
+		for _, c := range covs {
+			snaps = append(snaps, benchmark.ISPFieldSnapshot{
+				ISPFamily:          c.ISPFamily,
+				DisplayCode:        c.DisplayCode,
+				CoverageStatus:     c.CoverageStatus,
+				EvidenceQuality:    c.EvidenceQuality,
+				VerifiedAgents:     c.VerifiedAgents,
+				IndependentWindows: c.IndependentWindows,
+				ObservedASNs:       c.ObservedASNs,
+				Caveats:            c.Caveats,
+			})
+		}
+		rep := benchmark.BuildFieldReadinessReport(labSum, snaps, now)
+		if *asJSON {
+			return writeJSONOut(out, rep)
+		}
+		fmt.Fprintf(out, "Field Readiness Report (auto_apply=%v real_lab_passes=%d any_isp_field_verified=%v)\n",
+			rep.ProductionAutoApply, rep.LabSummary.RealRuntimePassCount, rep.AnyISPFieldVerified)
+		fmt.Fprintf(out, "Note: %s\n", rep.SummaryNote)
+		for _, isp := range rep.ISPs {
+			fmt.Fprintf(out, "  %s (%s): readiness=%s coverage=%s lab_validated=%v live_field=%v deployable=%v\n",
+				isp.ISPFamily, isp.DisplayCode, isp.ReadinessStatus, isp.CoverageStatus, isp.LabRuntimeValidated, isp.LiveFieldVerified, isp.DeploymentAuthorized)
+		}
+		return nil
+	}
 	if *asJSON {
 		return writeJSONOut(out, map[string]any{
 			"deployment_authorized": false,

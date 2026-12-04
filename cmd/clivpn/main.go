@@ -40,6 +40,10 @@ func main() {
 		return
 	}
 	cmd := os.Args[1]
+	if cmd == "lab-probe" {
+		exitOnErr(runLabProbeCLI(os.Stdout, os.Args[2:]))
+		return
+	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	cfgFlag := fs.String("config", "", "config file path")
 	demo := fs.Bool("demo", false, "render from demo fixtures")

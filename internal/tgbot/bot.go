@@ -562,6 +562,9 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
 	if strings.HasPrefix(cb.Data, "m3:") {
 		return b.handleMilestone3Callback(ctx, chatID, messageID, cb.Data)
 	}
+	if strings.HasPrefix(cb.Data, "m4:") {
+		return b.handleMilestone4Callback(ctx, chatID, messageID, cb.Data)
+	}
 	return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("unknown callback"))
 }
 
