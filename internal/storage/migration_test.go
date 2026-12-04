@@ -623,3 +623,61 @@ func indexExists(t *testing.T, s *Store, name string) bool {
 	err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name=?`, name).Scan(&found)
 	return err == nil && found == name
 }
+
+func TestV160UpgradeToV170PreservesExistingDataAndAddsMilestone4Tables(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v160.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	if err := s.SaveLabRun(LabRunRecord{
+		LabRunID: "m3-run-1", ProfileID: "prof-legacy", ProfileRevision: 1, ConfigDigest: "dig-1",
+		Status: "PASSED", ExecutionKind: "real_core_runtime", CoreFamily: "xray-core",
+		RealRuntimeValidated: true, CleanupVerified: true, StartedAt: now, CompletedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate pre-v1.7.0 (v1.6.0) state by dropping Milestone 4 tables cleanly.
+	for _, tbl := range []string{
+		"lab_resource_usage", "lab_mtu_assessments", "lab_knowledge_records",
+		"lab_probe_metrics", "lab_stage_results", "lab_research_jobs", "lab_runtime_artifacts",
+	} {
+		if _, err := s.db.Exec("DROP TABLE IF EXISTS " + tbl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("v1.6.0 -> v1.7.0 migration reopen failed: %v", err)
+	}
+	defer reopened.Close()
+
+	// All 7 M4 tables and upgraded laboratory_runs columns must exist cleanly.
+	for _, tbl := range []string{
+		"lab_runtime_artifacts", "lab_research_jobs", "lab_stage_results",
+		"lab_probe_metrics", "lab_knowledge_records", "lab_mtu_assessments", "lab_resource_usage",
+	} {
+		cols, cerr := tableColumns(t, reopened, tbl)
+		if cerr != nil || len(cols) == 0 {
+			t.Fatalf("missing Milestone 4 table %s after migration: cols=%v err=%v", tbl, cols, cerr)
+		}
+	}
+	lrCols, _ := tableColumns(t, reopened, "laboratory_runs")
+	for _, c := range []string{"isolation_backend", "renderer_version", "server_config_sha256", "client_config_sha256", "failure_category", "probe_json"} {
+		if !lrCols[c] {
+			t.Fatalf("laboratory_runs missing upgraded M4 column %q", c)
+		}
+	}
+	epCols, _ := tableColumns(t, reopened, "benchmark_endpoints")
+	if !epCols["authoritative_instance_id"] {
+		t.Fatalf("benchmark_endpoints missing upgraded M4 column authoritative_instance_id")
+	}
+
+	gotRun, err := reopened.GetLabRun("m3-run-1")
+	if err != nil || gotRun.LabRunID != "m3-run-1" {
+		t.Fatalf("pre-upgrade laboratory_runs row lost across migration: %+v err=%v", gotRun, err)
+	}
+}

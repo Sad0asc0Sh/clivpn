@@ -369,3 +369,37 @@ optimizer:
 		t.Fatal("expected production lab.work_dir to be rejected")
 	}
 }
+
+func TestMilestone4BoundedLabConfigAndUnsafeBackendRejection(t *testing.T) {
+	def := Default()
+	if def.Lab.Backend != "auto" || def.Lab.ContainerImage != "alpine:3.21" || def.Lab.MemoryLimitMB != 128 || def.Lab.PIDsLimit != 64 || def.Lab.MaxQueuedJobs != 32 || def.Lab.DailyBudgetMB != 512 {
+		t.Fatalf("unexpected M4 Lab defaults: %+v", def.Lab)
+	}
+	p := filepath.Join(t.TempDir(), "m4.yaml")
+	y := `mode: panel
+lab:
+  enabled: true
+  backend: host
+  allow_production_access: true
+  memory_limit_mb: 99999
+  pids_limit: 99999
+  max_queued_jobs: 99999
+  daily_budget_mb: 99999
+optimizer:
+  auto_apply: true
+`
+	if err := os.WriteFile(p, []byte(y), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.Lab.Backend != "unavailable" || got.Lab.AllowProductionAccess || got.Optimizer.AutoApply {
+		t.Fatalf("unsafe backend or auto_apply not clamped cleanly: backend=%q allowProd=%v autoApply=%v",
+			got.Lab.Backend, got.Lab.AllowProductionAccess, got.Optimizer.AutoApply)
+	}
+	if got.Lab.MemoryLimitMB != 1024 || got.Lab.PIDsLimit != 256 || got.Lab.MaxQueuedJobs != 128 || got.Lab.DailyBudgetMB != 4096 {
+		t.Fatalf("M4 resource bounds not clamped: %+v", got.Lab)
+	}
+}

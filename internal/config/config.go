@@ -167,6 +167,14 @@ type LabConfig struct {
 	Enabled               bool   `yaml:"enabled"`
 	Mode                  string `yaml:"mode"`                    // always forced "isolated"
 	AllowProductionAccess bool   `yaml:"allow_production_access"` // always forced false
+	Backend               string `yaml:"backend"`                 // auto | docker | unavailable
+	ContainerImage        string `yaml:"container_image,omitempty"`
+	ProbeBinaryPath       string `yaml:"probe_binary_path,omitempty"`
+	CPULimit              string `yaml:"cpu_limit,omitempty"`
+	MemoryLimitMB         int    `yaml:"memory_limit_mb"`
+	PIDsLimit             int    `yaml:"pids_limit"`
+	MaxQueuedJobs         int    `yaml:"max_queued_jobs"`
+	DailyBudgetMB         int    `yaml:"daily_budget_mb"`
 	WorkDir               string `yaml:"work_dir,omitempty"`
 	TimeoutSeconds        int    `yaml:"timeout_seconds"`
 	MaxConcurrentRuns     int    `yaml:"max_concurrent_runs"`
@@ -327,6 +335,13 @@ func Default() *Config {
 			Enabled:               false,
 			Mode:                  "isolated",
 			AllowProductionAccess: false,
+			Backend:               "auto",
+			ContainerImage:        "alpine:3.21",
+			CPULimit:              "0.5",
+			MemoryLimitMB:         128,
+			PIDsLimit:             64,
+			MaxQueuedJobs:         32,
+			DailyBudgetMB:         512,
 			TimeoutSeconds:        15,
 			MaxConcurrentRuns:     2,
 			MaxArtifactMB:         4,
@@ -485,6 +500,47 @@ func Load(path string) (*Config, error) {
 
 	cfg.Lab.Mode = "isolated"
 	cfg.Lab.AllowProductionAccess = false
+	switch strings.ToLower(strings.TrimSpace(cfg.Lab.Backend)) {
+	case "", "auto", "docker", "unavailable":
+		if strings.TrimSpace(cfg.Lab.Backend) == "" {
+			cfg.Lab.Backend = "auto"
+		} else {
+			cfg.Lab.Backend = strings.ToLower(strings.TrimSpace(cfg.Lab.Backend))
+		}
+	default:
+		// Never accept unsandboxed or unknown host execution backends.
+		cfg.Lab.Backend = "unavailable"
+	}
+	if strings.TrimSpace(cfg.Lab.ContainerImage) == "" {
+		cfg.Lab.ContainerImage = "alpine:3.21"
+	}
+	if strings.TrimSpace(cfg.Lab.CPULimit) == "" {
+		cfg.Lab.CPULimit = "0.5"
+	}
+	if cfg.Lab.MemoryLimitMB <= 0 {
+		cfg.Lab.MemoryLimitMB = 128
+	}
+	if cfg.Lab.MemoryLimitMB > 1024 {
+		cfg.Lab.MemoryLimitMB = 1024
+	}
+	if cfg.Lab.PIDsLimit <= 0 {
+		cfg.Lab.PIDsLimit = 64
+	}
+	if cfg.Lab.PIDsLimit > 256 {
+		cfg.Lab.PIDsLimit = 256
+	}
+	if cfg.Lab.MaxQueuedJobs <= 0 {
+		cfg.Lab.MaxQueuedJobs = 32
+	}
+	if cfg.Lab.MaxQueuedJobs > 128 {
+		cfg.Lab.MaxQueuedJobs = 128
+	}
+	if cfg.Lab.DailyBudgetMB <= 0 {
+		cfg.Lab.DailyBudgetMB = 512
+	}
+	if cfg.Lab.DailyBudgetMB > 4096 {
+		cfg.Lab.DailyBudgetMB = 4096
+	}
 	if cfg.Lab.TimeoutSeconds <= 0 {
 		cfg.Lab.TimeoutSeconds = 15
 	}

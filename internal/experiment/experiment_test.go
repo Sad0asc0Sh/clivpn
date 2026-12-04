@@ -237,3 +237,84 @@ func TestLabVsOperationalExperimentIsolation(t *testing.T) {
 		t.Fatalf("corroborated inbound operational experiment should be comparable, got issues=%v", okOpRes.ComparabilityIssues)
 	}
 }
+
+func TestExperimentRejectsArtifactDigestOrIsolationMismatchAndPreservesFailedPairs(t *testing.T) {
+	now := time.Date(2026, 12, 4, 15, 0, 0, 0, time.UTC)
+	defLab := Definition{
+		ExperimentID:      "exp-m4-lab-1",
+		Name:              "M4 Lab Research Comparability",
+		BaselineArm:       "arm_a",
+		CandidateArm:      "arm_b",
+		BaselineRevision:  "prof@r1",
+		CandidateRevision: "prof@r2",
+		WorkloadID:        "lab-wl",
+		WorkloadVersion:   benchmark.DefaultWorkloadVersion,
+		EndpointID:        "ep-lab",
+		PolicyVersion:     optimizer.PolicyVersion,
+		AllowLabEvidence:  true,
+		Authenticated:     true,
+		Context: MeasurementContext{
+			AccessType:     benchmark.AccessDatacenterVPS,
+			CoreVersion:    "26.11.9",
+			ClientVersion:  "v1.7.0",
+			MaxPairingSkew: 30 * time.Minute,
+		},
+	}
+
+	bAgg := makeAggMeas("prof@r1", "lab-wl", 50, 25, 10, 1.0, now)
+	cAgg := makeAggMeas("prof@r2", "lab-wl", 55, 28, 9, 1.0, now)
+	bAgg.Source = string(benchmark.SourceLabValidation)
+	cAgg.Source = string(benchmark.SourceLabValidation)
+
+	b := makeArmSub("lab-docker-probe", "exp-m4-lab-1", "arm_a", "prof@r1", "lab-wl", benchmark.DefaultWorkloadVersion, "ep-lab", "vless", 50, 25, 10, 1.0, now)
+	c := makeArmSub("lab-docker-probe", "exp-m4-lab-1", "arm_b", "prof@r2", "lab-wl", benchmark.DefaultWorkloadVersion, "ep-lab", "vless", 55, 28, 9, 1.0, now.Add(time.Minute))
+	for _, s := range []*benchmark.ResultSubmission{&b, &c} {
+		s.EvidenceSource = benchmark.SourceLabValidation
+		s.PathClassification = benchmark.PathControlledLab
+		s.CoreVersion = "26.11.9"
+		s.ClientVersion = "v1.7.0"
+		s.AccessType = benchmark.AccessDatacenterVPS
+		s.CoreBinarySHA256 = "aaaa1111"
+		s.ConnectionContext = "container_network_none_loopback_tunnel"
+		s.Successes = 10
+	}
+
+	// Differing binary SHA-256 across arms MUST make experiment non-comparable!
+	cDiffSHA := c
+	cDiffSHA.CoreBinarySHA256 = "bbbb2222"
+	diffRes := Evaluate(defLab, []PairedObservation{{PairID: "p-sha", ObservedAt: now, Baseline: b, Candidate: cDiffSHA}}, bAgg, cAgg, optimizer.DefaultPolicy(), now)
+	if diffRes.Comparable || diffRes.OptimizerResult.ReviewEligible {
+		t.Fatalf("differing core binary SHA-256 across arms must fail comparability: %+v", diffRes)
+	}
+
+	// Mixing synthetic loopback with real container isolation MUST fail comparability!
+	cSynth := c
+	cSynth.ConnectionContext = "isolated_laboratory_loopback"
+	mixIsoRes := Evaluate(defLab, []PairedObservation{{PairID: "p-iso", ObservedAt: now, Baseline: b, Candidate: cSynth}}, bAgg, cAgg, optimizer.DefaultPolicy(), now)
+	if mixIsoRes.Comparable || mixIsoRes.OptimizerResult.ReviewEligible {
+		t.Fatalf("mixing synthetic and real container isolation must fail comparability: %+v", mixIsoRes)
+	}
+
+	// Failed pairs MUST be preserved in PairCount & Caveats rather than dropped silently!
+	cFail := c
+	cFail.Successes = 0
+	cFail.SuccessRate = optimizer.Measured(0)
+	cFail.DLGoodputMbps = optimizer.Missing("failed")
+	cFail.CancelReason = "timeout"
+	failRes := Evaluate(defLab, []PairedObservation{
+		{PairID: "p-1", ObservedAt: now, Baseline: b, Candidate: c},
+		{PairID: "p-2", ObservedAt: now.Add(2 * time.Minute), Baseline: b, Candidate: cFail},
+	}, bAgg, cAgg, optimizer.DefaultPolicy(), now)
+	if failRes.PairCount != 2 {
+		t.Fatalf("expected failed pair preserved in PairCount=2, got %d", failRes.PairCount)
+	}
+	foundPreserved := false
+	for _, cav := range failRes.Caveats {
+		if len(cav) >= 22 && cav[:22] == "failed_pairs_preserved" {
+			foundPreserved = true
+		}
+	}
+	if !foundPreserved {
+		t.Fatalf("expected failed_pairs_preserved caveat, got %v", failRes.Caveats)
+	}
+}
