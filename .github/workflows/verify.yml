@@ -98,7 +98,7 @@ jobs:
             echo "internal/config/config.go no longer forces optimizer.auto_apply off" >&2
             exit 1
           fi
-          if grep -rnE 'clivpn/internal/(remediate|mcp|xui|subproxy|tuner)' internal/benchmark internal/experiment cmd/clivpn-bench-agent; then
+          if go list -f '{{.ImportPath}} {{join .Imports " "}} {{join .TestImports " "}}' ./internal/benchmark/... ./internal/experiment/... ./cmd/clivpn-bench-agent | grep -E 'clivpn/internal/(remediate|mcp|xui|subproxy|tuner)'; then
             echo "benchmark/experiment packages must not import mutation packages" >&2
             exit 1
           fi
