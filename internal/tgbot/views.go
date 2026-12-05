@@ -79,8 +79,9 @@ func mainKeyboard(language string) *InlineKeyboardMarkup {
 			{button("🛡️ Probing", "probes"), button("🖥️ Nodes", "nodes")},
 			{button("⚙️ Kernel (BBR)", "kernel"), button("🩺 Health check", "doctor")},
 			{button("🤖 AI analysis", "ai"), button("🔧 Anti-DPI (MCP)", "plan")},
-			{button("🧪 AIO Benchmarks", "bench:menu"), button("🔔 Alerts", "alerts")},
-			{button("🔄 Sync 3x-ui", "sync"), button("♻️ Refresh", "refresh")},
+			{button("🧪 AIO Benchmarks", "bench:menu"), button("🛡️ Automation & Recovery", "auto:menu")},
+			{button("🔔 Alerts", "alerts"), button("🔄 Sync 3x-ui", "sync")},
+			{button("♻️ Refresh", "refresh")},
 		}}
 	}
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
@@ -89,8 +90,9 @@ func mainKeyboard(language string) *InlineKeyboardMarkup {
 		{button("🛡️ Probing", "probes"), button("🖥️ وضعیت نودها", "nodes")},
 		{button("⚙️ وضعیت کرنل (BBR)", "kernel"), button("🩺 چک سلامت", "doctor")},
 		{button("🤖 تحلیل هوش مصنوعی", "ai"), button("🔧 ضد-DPI (MCP)", "plan")},
-		{button("🧪 اندازه‌گیری AIO", "bench:menu"), button("🔔 هشدارها", "alerts")},
-		{button("🔄 سینک 3x-ui", "sync"), button("♻️ بروزرسانی", "refresh")},
+		{button("🧪 اندازه‌گیری AIO", "bench:menu"), button("🤖 اتوماسیون و بازیابی", "auto:menu")},
+		{button("🔔 هشدارها", "alerts"), button("🔄 سینک 3x-ui", "sync")},
+		{button("♻️ بروزرسانی", "refresh")},
 	}}
 }
 

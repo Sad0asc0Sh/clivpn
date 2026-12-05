@@ -330,3 +330,75 @@ func TestMilestone4CLILabDoctorRuntimesInspectPositionalAndReadiness(t *testing.
 		t.Fatalf("unexpected readiness report: %s", out.String())
 	}
 }
+
+func TestMilestone5CLIAutomationIncidentsDNSAndN8N(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "clivpn-m5.db")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgText := fmt.Sprintf(`mode: panel
+storage:
+  db_path: %q
+automation:
+  enabled: true
+  mode: shadow
+dns_manager:
+  enabled: true
+  provider: mock
+  allowed_zones:
+    - example.com
+n8n:
+  enabled: false
+`, dbPath)
+	if err := os.WriteFile(cfgPath, []byte(cfgText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runDNSCLI(&out, []string{
+		"register-endpoint", "--config", cfgPath,
+		"--id", "svc-cli-1", "--zone", "example.com", "--name", "edge.example.com",
+		"--dest", "203.0.113.10", "--backups", "203.0.113.20", "--json",
+	}); err != nil {
+		t.Fatalf("dns register-endpoint: %v", err)
+	}
+
+	out.Reset()
+	if err := runAutomationCLI(&out, []string{"status", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("automation status: %v", err)
+	}
+	if !strings.Contains(out.String(), `"mode": "shadow"`) || !strings.Contains(out.String(), `"allow_subscription_rewrite": false`) {
+		t.Fatalf("unexpected automation status JSON: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runAutomationCLI(&out, []string{"pause", "--config", cfgPath, "--scope", "dns", "--json"}); err != nil {
+		t.Fatalf("automation pause dns: %v", err)
+	}
+	out.Reset()
+	if err := runAutomationCLI(&out, []string{"freeze", "--config", cfgPath, "--service", "svc-cli-1", "--json"}); err != nil {
+		t.Fatalf("automation freeze: %v", err)
+	}
+	out.Reset()
+	if err := runAutomationCLI(&out, []string{"unfreeze", "--config", cfgPath, "--service", "svc-cli-1", "--json"}); err != nil {
+		t.Fatalf("automation unfreeze: %v", err)
+	}
+
+	// controlled_auto without config controlled_auto_authorized_by MUST fail closed!
+	out.Reset()
+	if err := runAutomationCLI(&out, []string{"mode", "--config", cfgPath, "controlled_auto"}); err == nil {
+		t.Fatal("mode controlled_auto without controlled_auto_authorized_by must fail")
+	}
+
+	out.Reset()
+	if err := runIncidentsCLI(&out, []string{"list", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("incidents list: %v", err)
+	}
+
+	out.Reset()
+	if err := runN8NCLI(&out, []string{"validate", "--dir", filepath.Join("..", "..", "deploy", "n8n"), "--json"}); err != nil {
+		t.Fatalf("n8n validate: %v", err)
+	}
+	if !strings.Contains(out.String(), `"valid": true`) {
+		t.Fatalf("expected valid templates report: %s", out.String())
+	}
+}

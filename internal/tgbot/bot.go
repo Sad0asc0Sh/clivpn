@@ -18,10 +18,12 @@ import (
 	"time"
 
 	"clivpn/internal/ai"
+	"clivpn/internal/automation"
 	"clivpn/internal/config"
 	"clivpn/internal/doctor"
 	"clivpn/internal/geoip"
 	"clivpn/internal/notify"
+	"clivpn/internal/orchestration"
 	"clivpn/internal/remediate"
 	"clivpn/internal/storage"
 	"clivpn/internal/tuner"
@@ -31,7 +33,7 @@ const (
 	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
 	MaxMessageBytes   = 4096
 	defaultAPIBase    = "https://api.telegram.org"
-	defaultVersion    = "v1.6.0"
+	defaultVersion    = "v1.8.0"
 	planTTL           = 15 * time.Minute
 	defaultPollSecond = 25
 )
@@ -117,6 +119,25 @@ type Remediator interface {
 	Operation(ref string) (storage.Operation, error)
 }
 
+// AutomationController exposes bounded Milestone 5 automation controls cleanly.
+type AutomationController interface {
+	Status() (automation.SafetyState, error)
+	CurrentMode() string
+	SetMode(mode, actor string) error
+	PauseGlobal(actor, reason string) error
+	ResumeGlobal(actor string) error
+	PauseDNS(actor, reason string) error
+	ResumeDNS(actor string) error
+	PauseN8N(actor, reason string) error
+	ResumeN8N(actor string) error
+	FreezeService(serviceID, actor, reason string) error
+	UnfreezeService(serviceID, actor string) error
+	ApprovePlan(ctx context.Context, planID, actor string, executeNow bool) (storage.RecoveryPlanRecord, *storage.AutomationOperationRecord, error)
+	RejectPlan(planID, actor, reason string) (storage.RecoveryPlanRecord, error)
+	RollbackOperation(ctx context.Context, opID, actor string) (storage.AutomationOperationRecord, error)
+	SummarizeIncidentReport(ctx context.Context, incidentID string) (ai.AdvisoryIncidentReport, error)
+}
+
 // Dependencies connects the router to live panel services.
 type Dependencies struct {
 	Store            *storage.Store
@@ -131,6 +152,11 @@ type Dependencies struct {
 	BenchmarkStop    func(operator, reason string) (int, error)
 	CapabilityConfig config.CapabilityConfig
 	LabConfig        config.LabConfig
+	Automation       AutomationController
+	AutomationConfig config.AutomationConfig
+	DNSConfig        config.DNSManagerConfig
+	N8NConfig        config.N8NConfig
+	N8NHealth        func(ctx context.Context) orchestration.OrchestrationHealth
 }
 
 // Client is a minimal standard-library Telegram Bot API client.
@@ -475,6 +501,16 @@ func (b *Bot) handleMessage(ctx context.Context, msg *Message) error {
 		return b.runAI(ctx, chatID)
 	case "/sync":
 		return b.runSync(ctx, chatID, 0)
+	case "/automation", "/incidents", "/dns", "/n8n":
+		text, keyboard, err := b.autoMenuView(ctx)
+		if commandName(msg.Text) == "/incidents" {
+			text, keyboard, err = b.autoIncidentsView(ctx)
+		} else if commandName(msg.Text) == "/dns" {
+			text, keyboard, err = b.autoDNSView(ctx)
+		} else if commandName(msg.Text) == "/n8n" {
+			text, keyboard, err = b.autoN8NView(ctx)
+		}
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
 	default:
 		text, keyboard, err := b.dashboard(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
@@ -564,6 +600,9 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
 	}
 	if strings.HasPrefix(cb.Data, "m4:") {
 		return b.handleMilestone4Callback(ctx, chatID, messageID, cb.Data)
+	}
+	if strings.HasPrefix(cb.Data, "auto:") {
+		return b.handleMilestone5Callback(ctx, chatID, messageID, cb.Data)
 	}
 	return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("unknown callback"))
 }

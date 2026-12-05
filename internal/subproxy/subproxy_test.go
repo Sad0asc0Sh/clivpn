@@ -12,6 +12,7 @@ import (
 
 	"clivpn/internal/geoip"
 	"clivpn/internal/storage"
+	"gopkg.in/yaml.v3"
 )
 
 func portMatcher(scores map[uint16]float64) MatchFunc {
@@ -287,5 +288,100 @@ func TestTrustedProxyCIDRParsing(t *testing.T) {
 	}
 	if _, err := New(Config{TrustedProxyCIDRs: []string{"bad-cidr"}}, resolver, store); err == nil {
 		t.Fatal("invalid CIDR must fail")
+	}
+}
+
+func TestSubProxyPreservesIdentityCredentialsAndSpeedGamingAcrossDNSFailover(t *testing.T) {
+	// Simulates authorized DNS failover keeping the stable public service hostname (edge.example.com)
+	// while the backing DNS A-record switches from failed IP to approved backup IP.
+	// Existing subscription URLs, user UUIDs/passwords, and Speed/Gaming YAML profiles must remain intact.
+	clashSub := `proxies:
+  - name: "de-edge-speed"
+    type: vless
+    server: edge.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+  - name: "us-west-gaming"
+    type: vless
+    server: game.example.com
+    port: 8443
+    uuid: 22222222-2222-2222-2222-222222222222
+proxy-groups:
+  - name: "⚡ Speed"
+    type: url-test
+    proxies:
+      - de-edge-speed
+  - name: "🎮 Gaming"
+    type: select
+    proxies:
+      - us-west-gaming
+rules:
+  - MATCH,⚡ Speed
+`
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sub/user-token-m5" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(clashSub))
+	}))
+	defer upstream.Close()
+
+	store := testStore(t)
+	now := time.Now().Add(-time.Minute)
+	_ = store.UpsertNode(storage.Node{ID: "edge", Name: "edge", Addr: "edge.example.com:2053", Online: true, LastHeartbeat: now})
+	_ = store.UpsertNode(storage.Node{ID: "game", Name: "game", Addr: "game.example.com:2053", Online: true, LastHeartbeat: now})
+	_ = store.UpsertInbounds([]storage.Inbound{
+		{ID: 1, NodeID: "edge", Tag: "de-edge-speed", Port: 443, Protocol: "vless", Direct: true},
+		{ID: 2, NodeID: "game", Tag: "us-west-gaming", Port: 8443, Protocol: "vless", Direct: true},
+	})
+	_ = store.UpsertRankings([]storage.Ranking{
+		{ASN: 0, Province: "unknown", NodeID: "edge", InboundID: 1, Score: 92, UpdatedAt: now, ExpiresAt: time.Now().Add(time.Hour)},
+		{ASN: 0, Province: "unknown", NodeID: "game", InboundID: 2, Score: 85, UpdatedAt: now, ExpiresAt: time.Now().Add(time.Hour)},
+	})
+
+	resolver, _ := geoip.NewResolver("", "")
+	p, err := New(Config{Enabled: true, UpstreamBaseURL: upstream.URL}, resolver, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/sub/user-token-m5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, 8192)
+	n, _ := resp.Body.Read(buf)
+	got := string(buf[:n])
+
+	for _, want := range []string{
+		"server: edge.example.com",
+		"11111111-1111-1111-1111-111111111111",
+		"22222222-2222-2222-2222-222222222222",
+		"de-edge-speed",
+		"us-west-gaming",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("subscription response missing %q after DNS failover compatibility check:\n%s", want, got)
+		}
+	}
+	var parsed struct {
+		ProxyGroups []struct {
+			Name string `yaml:"name"`
+		} `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal([]byte(got), &parsed); err != nil {
+		t.Fatalf("yaml decode failed: %v", err)
+	}
+	var names []string
+	for _, g := range parsed.ProxyGroups {
+		names = append(names, g.Name)
+	}
+	joined := strings.Join(names, ",")
+	if !strings.Contains(joined, "⚡ Speed") || !strings.Contains(joined, "🎮 Gaming") {
+		t.Fatalf("expected Speed & Gaming proxy groups preserved, got %v", names)
 	}
 }
