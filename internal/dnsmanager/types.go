@@ -31,8 +31,9 @@ var (
 )
 
 const (
-	ActionFailoverDNS = "failover_dns_endpoint"
-	ActionRestoreDNS  = "restore_dns_endpoint"
+	ActionFailoverDNS           = "failover_dns_endpoint"
+	ActionRestoreDNS            = "restore_dns_endpoint"
+	ActionFailoverAlternateHost = "failover_approved_alternate_host"
 )
 
 // DNSRecord represents a single authoritative DNS record managed by CLIVPN.
