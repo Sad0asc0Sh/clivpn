@@ -18,6 +18,9 @@ const (
 	ArtifactSourceApprovedUpstream = "approved_upstream"
 	ArtifactSourceOperatorPinned   = "operator_pinned"
 	ArtifactSourceUnverifiedLocal  = "unverified_local"
+
+	DefaultArtifactTTL = 7 * 24 * time.Hour
+	MaxArtifactTTL     = 30 * 24 * time.Hour
 )
 
 var (
@@ -27,6 +30,8 @@ var (
 	ErrArtifactArchitectureMismatch = errors.New("runtime artifact architecture mismatch")
 	// ErrArtifactSymlinkRejected indicates a symlink escaped the approved root or symlink traversal is disallowed.
 	ErrArtifactSymlinkRejected = errors.New("runtime artifact symlink rejected")
+	// ErrArtifactExpired indicates a runtime artifact verification has expired and must be re-verified.
+	ErrArtifactExpired = errors.New("runtime artifact verification expired")
 )
 
 // UpstreamReleaseEntry documents a known pinned upstream core archive for
@@ -68,13 +73,30 @@ type RuntimeArtifact struct {
 	RevokedAt        time.Time  `json:"revoked_at,omitempty"`
 	VerificationNote string     `json:"verification_note,omitempty"`
 	VerifiedAt       time.Time  `json:"verified_at"`
+	ExpiresAt        time.Time  `json:"expires_at,omitempty"`
 	VerifiedBy       string     `json:"verified_by,omitempty"`
 }
 
+// IsExpired reports whether this artifact verification has expired at now.
+// Zero ExpiresAt or zero now fails closed (expired) so un-expiring trust is impossible.
+func (a RuntimeArtifact) IsExpired(now time.Time) bool {
+	if now.IsZero() || a.ExpiresAt.IsZero() {
+		return true
+	}
+	return !now.Before(a.ExpiresAt)
+}
+
 // UsableInLab reports whether this runtime artifact passed cryptographic, path,
-// and architecture checks and has not been revoked.
+// and architecture checks and has not been revoked. Use UsableInLabAt for
+// explicit clock-aware expiration checks.
 func (a RuntimeArtifact) UsableInLab() bool {
-	return a.Verified && !a.Revoked && len(strings.TrimSpace(a.SHA256)) == 64 &&
+	return a.UsableInLabAt(time.Now().UTC())
+}
+
+// UsableInLabAt reports whether this runtime artifact is verified, unrevoked,
+// has matching SHA-256 digest, and has not expired at now.
+func (a RuntimeArtifact) UsableInLabAt(now time.Time) bool {
+	return a.Verified && !a.Revoked && !a.IsExpired(now) && len(strings.TrimSpace(a.SHA256)) == 64 &&
 		subtle.ConstantTimeCompare([]byte(strings.ToLower(a.SHA256)), []byte(strings.ToLower(a.ExpectedSHA256))) == 1
 }
 
@@ -147,6 +169,8 @@ type ArtifactVerifyOptions struct {
 	AllowSymlinkWithin string
 	VerifiedBy         string
 	Note               string
+	TTL                time.Duration
+	ExpiresAt          time.Time
 	Now                time.Time
 }
 
@@ -219,6 +243,23 @@ func VerifyRuntimeArtifact(binaryPath string, opts ArtifactVerifyOptions) (Runti
 		srcType = ArtifactSourceOperatorPinned
 	}
 
+	exp := opts.ExpiresAt
+	if exp.IsZero() {
+		ttl := opts.TTL
+		if ttl <= 0 {
+			ttl = DefaultArtifactTTL
+		}
+		if ttl > MaxArtifactTTL {
+			ttl = MaxArtifactTTL
+		}
+		exp = now.UTC().Add(ttl)
+	} else {
+		exp = exp.UTC()
+		if exp.After(now.UTC().Add(MaxArtifactTTL)) {
+			exp = now.UTC().Add(MaxArtifactTTL)
+		}
+	}
+
 	out := RuntimeArtifact{
 		Core:             core,
 		Version:          ver,
@@ -228,6 +269,7 @@ func VerifyRuntimeArtifact(binaryPath string, opts ArtifactVerifyOptions) (Runti
 		SourceURL:        strings.TrimSpace(opts.SourceURL),
 		ReleaseTag:       strings.TrimSpace(opts.ReleaseTag),
 		VerifiedAt:       now.UTC(),
+		ExpiresAt:        exp,
 		VerifiedBy:       strings.TrimSpace(opts.VerifiedBy),
 		VerificationNote: strings.TrimSpace(opts.Note),
 	}

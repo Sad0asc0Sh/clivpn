@@ -49,6 +49,8 @@ type ValidateOptions struct {
 	AuthoritativeSource             EvidenceSource
 	AuthoritativeEndpointInstanceID string
 	CorroborationSecret             string
+	InboundTraversalSecret          string
+	AuthoritativeEgressHash         string
 }
 
 func DefaultValidateOptions() ValidateOptions {
@@ -218,14 +220,27 @@ func ValidateSubmission(
 			if !epMatch || !sigOK {
 				rep.SanitizedSubmission.PathClassification = PathUnverified
 				flag("corroboration_unverified_server_side")
+			} else if job.InboundID > 0 {
+				egressHash := strings.TrimSpace(opts.AuthoritativeEgressHash)
+				if egressHash == "" {
+					egressHash = strings.TrimSpace(rep.SanitizedSubmission.ObservedEgressHash)
+				}
+				travOK := strings.TrimSpace(opts.InboundTraversalSecret) != "" &&
+					VerifyInboundTraversalProof(job.JobID, job.LeaseToken, job.NodeID, job.InboundID, instID, egressHash, opts.InboundTraversalSecret, rep.SanitizedSubmission.TraversalProofToken)
+				if !travOK {
+					// Endpoint Bearer auth HMAC proves destination identity only; it is NOT proof of VPN inbound traversal.
+					rep.SanitizedSubmission.PathClassification = PathEndpointAuthenticated
+					flag("endpoint_auth_only_not_inbound_traversal")
+				}
 			}
 		case PathOperatorAttested:
-			if job.InboundID > 0 && job.ExpectedPathClass == "" {
+			if strings.TrimSpace(job.ExpectedPathClass) == "" {
 				rep.SanitizedSubmission.PathClassification = PathUnverified
 				flag("unverified_agent_path_claim")
 			}
 		}
 	}
+	rep.SanitizedSubmission.TrustLevel = DeriveTrustLevel(rep.SanitizedSubmission.EvidenceSource, rep.SanitizedSubmission.PathClassification)
 
 	// 3. Clock skew and window ordering.
 	if sub.MeasuredAt.IsZero() || sub.WindowStart.IsZero() || sub.WindowEnd.IsZero() {
@@ -418,6 +433,11 @@ func ValidateSubmission(
 		(sub.ULTransferredBytes > 0 && sub.ULDurationMs > 0 && sub.ULDurationMs < 100) {
 		flag("suspiciously_short_transfer_window")
 	}
+	actualClass := ClassifyMeasurement(rep.SanitizedSubmission)
+	if sub.MeasurementClass == ClassSustainedBenchmark && actualClass != ClassSustainedBenchmark {
+		flag("downgraded_to_functional_smoke")
+	}
+	rep.SanitizedSubmission.MeasurementClass = actualClass
 
 	if len(rep.RejectedReasons) > 0 {
 		rep.Valid = false

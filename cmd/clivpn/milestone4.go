@@ -132,6 +132,7 @@ func runAIOLabM4(out io.Writer, sub string, rest []string) error {
 				FileSizeBytes:  art.FileSizeBytes,
 				Verified:       art.Verified,
 				VerifiedAt:     art.VerifiedAt,
+				ExpiresAt:      art.ExpiresAt,
 				VerifiedBy:     art.VerifiedBy,
 			}); err != nil {
 				return err

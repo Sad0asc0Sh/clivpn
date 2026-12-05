@@ -30,6 +30,8 @@ const (
 	QualityNonOperationalSource     = "NON_OPERATIONAL_SOURCE"
 	QualityForeignOrDatacenterOnly  = "FOREIGN_OR_DATACENTER_ONLY"
 	QualityUnverifiedPath           = "UNVERIFIED_PATH"
+	QualityEndpointAuthOnly         = "ENDPOINT_AUTH_ONLY"
+	QualityDirectMeasurementOnly    = "DIRECT_MEASUREMENT_ONLY"
 	QualityCorrelatedNonIndependent = "CORRELATED_NON_INDEPENDENT"
 )
 
@@ -56,31 +58,36 @@ type ComputeReport struct {
 // PartitionKey defines the strict cohort boundaries across which benchmark
 // observations must NEVER be silently mixed.
 type PartitionKey struct {
-	EvidenceSource     benchmark.EvidenceSource     `json:"evidence_source"`
-	PathClassification benchmark.PathClassification `json:"path_classification"`
-	ISPFamily          string                       `json:"isp_family"`
-	ASN                uint                         `json:"asn"`
-	Region             string                       `json:"region"`
-	AccessType         string                       `json:"access_type"`
-	NodeID             string                       `json:"node_id"`
-	InboundID          int                          `json:"inbound_id"`
-	ConfigRevision     string                       `json:"config_revision"`
-	Protocol           string                       `json:"protocol"`
-	Transport          string                       `json:"transport"`
-	Security           string                       `json:"security"`
-	CoreVersion        string                       `json:"core_version"`
-	ClientVersion      string                       `json:"client_version"`
-	WorkloadID         string                       `json:"workload_id"`
-	WorkloadVersion    string                       `json:"workload_version"`
-	EndpointID         string                       `json:"endpoint_id"`
-	ExperimentID       string                       `json:"experiment_id,omitempty"`
-	ExperimentArm      string                       `json:"experiment_arm,omitempty"`
+	EvidenceSource     benchmark.EvidenceSource        `json:"evidence_source"`
+	PathClassification benchmark.PathClassification    `json:"path_classification"`
+	TrustLevel         benchmark.MeasurementTrustLevel `json:"trust_level,omitempty"`
+	ISPFamily          string                          `json:"isp_family"`
+	ASN                uint                            `json:"asn"`
+	Region             string                          `json:"region"`
+	AccessType         string                          `json:"access_type"`
+	NodeID             string                          `json:"node_id"`
+	InboundID          int                             `json:"inbound_id"`
+	ConfigRevision     string                          `json:"config_revision"`
+	Protocol           string                          `json:"protocol"`
+	Transport          string                          `json:"transport"`
+	Security           string                          `json:"security"`
+	CoreVersion        string                          `json:"core_version"`
+	ClientVersion      string                          `json:"client_version"`
+	WorkloadID         string                          `json:"workload_id"`
+	WorkloadVersion    string                          `json:"workload_version"`
+	EndpointID         string                          `json:"endpoint_id"`
+	ExperimentID       string                          `json:"experiment_id,omitempty"`
+	ExperimentArm      string                          `json:"experiment_arm,omitempty"`
 }
 
 // Key returns a deterministic collision-free identifier for the partition.
 func (k PartitionKey) Key() string {
-	raw := fmt.Sprintf("%s|%s|%s|%d|%s|%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s",
-		k.EvidenceSource, k.PathClassification, k.ISPFamily, k.ASN, k.Region, k.AccessType,
+	tl := k.TrustLevel
+	if tl == "" {
+		tl = benchmark.DeriveTrustLevel(k.EvidenceSource, k.PathClassification)
+	}
+	raw := fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s|%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s",
+		k.EvidenceSource, k.PathClassification, tl, k.ISPFamily, k.ASN, k.Region, k.AccessType,
 		k.NodeID, k.InboundID, k.ConfigRevision, k.Protocol, k.Transport, k.Security,
 		k.CoreVersion, k.ClientVersion, k.WorkloadID, k.WorkloadVersion,
 		k.EndpointID, k.ExperimentID, k.ExperimentArm)
@@ -459,9 +466,12 @@ func computeDetailedInner(results []storage.BenchmarkResultRecord, opts Options,
 		if acc == "" {
 			acc = string(benchmark.AccessUnknown)
 		}
+		src := benchmark.EvidenceSource(r.EvidenceSource)
+		tl := benchmark.DeriveTrustLevel(src, pathClass)
 		pk := PartitionKey{
-			EvidenceSource:     benchmark.EvidenceSource(r.EvidenceSource),
+			EvidenceSource:     src,
 			PathClassification: pathClass,
+			TrustLevel:         tl,
 			ISPFamily:          isp,
 			ASN:                r.ASN,
 			Region:             geoip.CleanProvince(r.Region),
@@ -655,7 +665,15 @@ func computeDetailedInner(results []storage.BenchmarkResultRecord, opts Options,
 			quality = QualityNonOperationalSource
 			coverage = benchmark.CoverageInsufficient
 			caveats = append(caveats, fmt.Sprintf("path classification %q is not operational ISP field evidence", b.key.PathClassification))
-		case b.key.InboundID > 0 && !b.key.PathClassification.EligibleForInboundOperational():
+		case b.key.PathClassification == benchmark.PathEndpointAuthenticated:
+			quality = QualityEndpointAuthOnly
+			coverage = benchmark.CoverageInsufficient
+			caveats = append(caveats, "endpoint HMAC authentication verified destination only without proof of VPN inbound traversal")
+		case b.key.PathClassification == benchmark.PathDirect:
+			quality = QualityDirectMeasurementOnly
+			coverage = benchmark.CoverageInsufficient
+			caveats = append(caveats, "direct measurement without VPN inbound traversal; isolated from inbound operational rankings")
+		case b.key.PathClassification == benchmark.PathUnverified || (b.key.InboundID > 0 && !b.key.PathClassification.EligibleForInboundOperational()):
 			quality = QualityUnverifiedPath
 			coverage = benchmark.CoverageInsufficient
 			caveats = append(caveats, fmt.Sprintf("path classification %q is unverified for inbound #%d evaluation", b.key.PathClassification, b.key.InboundID))
@@ -765,21 +783,23 @@ func computeDetailedInner(results []storage.BenchmarkResultRecord, opts Options,
 // ISPCoverageReport describes verified active evidence coverage for one target
 // Iranian ISP family without ever inventing missing data.
 type ISPCoverageReport struct {
-	ISPFamily            string                   `json:"isp_family"`
-	DisplayCode          string                   `json:"display_code"`
-	CoverageStatus       benchmark.CoverageStatus `json:"coverage_status"`
-	EvidenceSource       benchmark.EvidenceSource `json:"evidence_source"`
-	EvidenceQuality      string                   `json:"evidence_quality"`
-	VerifiedAgents       int                      `json:"verified_agents"`
-	IndependentWindows   int                      `json:"independent_windows"`
-	CompletedWorkloads   int                      `json:"completed_workloads"`
-	TotalAttempts        int                      `json:"total_attempts"`
-	ObservedASNs         []uint                   `json:"observed_asns,omitempty"`
-	Regions              []string                 `json:"regions,omitempty"`
-	LatestAggregate      *Aggregate               `json:"latest_aggregate,omitempty"`
-	LastMeasuredAt       time.Time                `json:"last_measured_at,omitempty"`
-	DeploymentAuthorized bool                     `json:"deployment_authorized"`
-	Caveats              []string                 `json:"caveats,omitempty"`
+	ISPFamily            string                          `json:"isp_family"`
+	DisplayCode          string                          `json:"display_code"`
+	CoverageStatus       benchmark.CoverageStatus        `json:"coverage_status"`
+	EvidenceSource       benchmark.EvidenceSource        `json:"evidence_source"`
+	PathClassification   benchmark.PathClassification    `json:"path_classification,omitempty"`
+	TrustLevel           benchmark.MeasurementTrustLevel `json:"trust_level,omitempty"`
+	EvidenceQuality      string                          `json:"evidence_quality"`
+	VerifiedAgents       int                             `json:"verified_agents"`
+	IndependentWindows   int                             `json:"independent_windows"`
+	CompletedWorkloads   int                             `json:"completed_workloads"`
+	TotalAttempts        int                             `json:"total_attempts"`
+	ObservedASNs         []uint                          `json:"observed_asns,omitempty"`
+	Regions              []string                        `json:"regions,omitempty"`
+	LatestAggregate      *Aggregate                      `json:"latest_aggregate,omitempty"`
+	LastMeasuredAt       time.Time                       `json:"last_measured_at,omitempty"`
+	DeploymentAuthorized bool                            `json:"deployment_authorized"`
+	Caveats              []string                        `json:"caveats,omitempty"`
 }
 
 // BuildISPCoverage always produces explicit reports for all four Iranian target
@@ -793,6 +813,7 @@ func BuildISPCoverage(aggs []Aggregate, now time.Time) []ISPCoverageReport {
 			DisplayCode:          benchmark.ISPCodeForFamily(fam),
 			CoverageStatus:       benchmark.CoverageInsufficient,
 			EvidenceSource:       benchmark.SourceActiveBenchmark,
+			TrustLevel:           benchmark.TrustLevelUnverified,
 			EvidenceQuality:      QualityInsufficientEvidence,
 			DeploymentAuthorized: false,
 		}
@@ -808,11 +829,16 @@ func BuildISPCoverage(aggs []Aggregate, now time.Time) []ISPCoverageReport {
 			continue
 		}
 
-		// Pick highest-quality fresh active aggregate as primary headline without
-		// falsely elevating single-agent/foreign evidence.
+		// Pick highest-trust, highest-quality fresh active aggregate as primary headline
+		// without elevating direct/endpoint-only/single-agent/foreign evidence.
 		sort.Slice(matching, func(i, j int) bool {
 			if matching[i].OperationalEligible != matching[j].OperationalEligible {
 				return matching[i].OperationalEligible
+			}
+			ri := benchmark.TrustLevelRank(benchmark.DeriveTrustLevel(matching[i].Key.EvidenceSource, matching[i].Key.PathClassification))
+			rj := benchmark.TrustLevelRank(benchmark.DeriveTrustLevel(matching[j].Key.EvidenceSource, matching[j].Key.PathClassification))
+			if ri != rj {
+				return ri > rj
 			}
 			if matching[i].Fresh != matching[j].Fresh {
 				return matching[i].Fresh
@@ -850,7 +876,9 @@ func BuildISPCoverage(aggs []Aggregate, now time.Time) []ISPCoverageReport {
 		}
 		sort.Slice(rep.ObservedASNs, func(i, j int) bool { return rep.ObservedASNs[i] < rep.ObservedASNs[j] })
 		rep.Regions = mapKeysSorted(regs)
-		if best.OperationalEligible || best.Key.PathClassification.EligibleForInboundOperational() {
+		rep.PathClassification = best.Key.PathClassification
+		rep.TrustLevel = benchmark.DeriveTrustLevel(best.Key.EvidenceSource, best.Key.PathClassification)
+		if best.OperationalEligible || (best.Fresh && best.Key.EvidenceSource.IsOperationalEligible() && best.Key.PathClassification.EligibleForInboundOperational()) {
 			rep.VerifiedAgents = best.IndependentAgents
 		}
 		rep.IndependentWindows = best.IndependentWindows
@@ -907,9 +935,12 @@ func attachIndependence(aggs []Aggregate, results []storage.BenchmarkResultRecor
 		if acc == "" {
 			acc = string(benchmark.AccessUnknown)
 		}
+		src := benchmark.EvidenceSource(r.EvidenceSource)
+		tl := benchmark.DeriveTrustLevel(src, pathClass)
 		pk := PartitionKey{
-			EvidenceSource:     benchmark.EvidenceSource(r.EvidenceSource),
+			EvidenceSource:     src,
 			PathClassification: pathClass,
+			TrustLevel:         tl,
 			ISPFamily:          isp,
 			ASN:                r.ASN,
 			Region:             geoip.CleanProvince(r.Region),

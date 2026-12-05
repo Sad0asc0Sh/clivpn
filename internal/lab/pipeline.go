@@ -209,8 +209,45 @@ func (r *Runner) runPipeline(ctx context.Context, req RunRequest) (RunResult, er
 	if req.RuntimeArtifact != nil {
 		art := *req.RuntimeArtifact
 		artPath := firstStr(art.PinnedPath, art.BinaryPath)
-		if !art.UsableInLab() {
+		if _, pErr := ValidatePathSafeStrict("", artPath, req.ProductionRoots); pErr != nil {
 			s1End := r.nowFn().UTC()
+			res.FailureCategory = "unsafe_path"
+			res.FailureReason = pErr.Error()
+			res.ValidationStages = append(res.ValidationStages, makeStage(StageArtifactTrust, OutcomeFailed, ExecutionRuntimeUnavailable, "", pErr.Error(), s1Start, s1End))
+			appendBlockedFrom(&res.ValidationStages, 1, OutcomeBlocked, "blocked by artifact_trust failure", s1End)
+			return res, finishCleanup(pErr)
+		}
+		if art.Core != capability.NormalizeCore(string(req.ProfileRevision.CoreFamily)) {
+			s1End := r.nowFn().UTC()
+			msg := fmt.Sprintf("runtime_artifact core %q does not match profile core %q", art.Core, req.ProfileRevision.CoreFamily)
+			res.FailureCategory = "artifact_core_mismatch"
+			res.FailureReason = msg
+			res.ValidationStages = append(res.ValidationStages, makeStage(StageArtifactTrust, OutcomeFailed, ExecutionRuntimeUnavailable, "", msg, s1Start, s1End))
+			appendBlockedFrom(&res.ValidationStages, 1, OutcomeBlocked, "blocked by artifact_trust failure", s1End)
+			return res, finishCleanup(fmt.Errorf("%w: %s", capability.ErrArtifactUntrusted, msg))
+		}
+		if r.registry != nil {
+			for _, regArt := range r.registry.ListRuntimeArtifacts() {
+				if (art.ArtifactID != "" && regArt.ArtifactID == art.ArtifactID) || (art.SHA256 != "" && strings.EqualFold(regArt.SHA256, art.SHA256)) {
+					if regArt.Revoked {
+						art.Revoked = true
+					}
+					if !regArt.ExpiresAt.IsZero() && (art.ExpiresAt.IsZero() || regArt.ExpiresAt.Before(art.ExpiresAt)) {
+						art.ExpiresAt = regArt.ExpiresAt
+					}
+				}
+			}
+		}
+		if !art.UsableInLabAt(req.Now) {
+			s1End := r.nowFn().UTC()
+			if art.Verified && !art.Revoked && art.IsExpired(req.Now) {
+				msg := "runtime_artifact verification expired"
+				res.FailureCategory = "artifact_expired"
+				res.FailureReason = msg
+				res.ValidationStages = append(res.ValidationStages, makeStage(StageArtifactTrust, OutcomeFailed, ExecutionRuntimeUnavailable, "", msg, s1Start, s1End))
+				appendBlockedFrom(&res.ValidationStages, 1, OutcomeBlocked, "blocked by artifact_trust failure", s1End)
+				return res, finishCleanup(fmt.Errorf("%w: %s", capability.ErrArtifactExpired, msg))
+			}
 			msg := "runtime_artifact not trusted or revoked"
 			res.FailureCategory = "artifact_untrusted"
 			res.FailureReason = msg
@@ -574,8 +611,13 @@ func (r *Runner) runPipeline(ctx context.Context, req RunRequest) (RunResult, er
 			res.ValidationStages = append(res.ValidationStages, makeStage(StageUploadGoodput, OutcomePassed, ExecutionRealCoreRuntime,
 				fmt.Sprintf("%dB in %dms (%.2f Mbps)", pr.UploadTransferredBytes, pr.UploadDurationMs, pr.UploadGoodputMbps), "", s7Start, s7End))
 
+			loadedNote := "unmeasured"
+			if pr.LoadedRTTMeasured {
+				loadedNote = fmt.Sprintf("%.2fms", pr.LoadedRTTMs)
+			}
+			res.MeasurementClass = pr.MeasurementClass
 			res.ValidationStages = append(res.ValidationStages, makeStage(StageLatencyJitter, OutcomePassed, ExecutionRealCoreRuntime,
-				fmt.Sprintf("p50=%.2fms p95=%.2fms loaded=%.2fms ipdv_jitter=%.2fms", pr.RTTP50Ms, pr.RTTP95Ms, pr.LoadedRTTMs, pr.JitterMs), "", s7Start, s7End))
+				fmt.Sprintf("p50=%.2fms p95=%.2fms loaded=%s ipdv_jitter=%.2fms class=%s", pr.RTTP50Ms, pr.RTTP95Ms, loadedNote, pr.JitterMs, pr.MeasurementClass), "", s7Start, s7End))
 
 			// Update MTU compatibility verdict using real observed probe frame capability.
 			obsMTU := capability.AssessMTUCompatibility(res.CoreFamily, req.ProfileRevision.Protocol, req.ProfileRevision.Transport, cfgMTU, false, &capability.MTUProbeObservation{
@@ -635,6 +677,9 @@ func (r *Runner) runPipeline(ctx context.Context, req RunRequest) (RunResult, er
 	case syntaxPassed:
 		res.ExecutionKind = ExecutionRealCoreRuntime
 		res.Status = RunPassed
+		if res.Details == "" {
+			res.Details = "syntax check passed only; process startup and tunnel traversal not verified"
+		}
 	default:
 		res.ExecutionKind = ExecutionRuntimeUnavailable
 		res.Status = RunUnavailable
@@ -687,6 +732,8 @@ func buildLabSubmissionFromProbe(req RunRequest, res RunResult, pr ProbeResult) 
 		ExperimentArm:        req.ExperimentArm,
 		PairID:               req.PairID,
 		PathClassification:   benchmark.PathControlledLab,
+		TrustLevel:           benchmark.TrustLevelLaboratory,
+		MeasurementClass:     pr.MeasurementClass,
 		AgentNetworkIdentity: "lab-container-netns-none",
 		DestinationIdentity:  "lab-endpoint:loopback",
 		EndpointInstanceID:   pr.EndpointInstanceID,
@@ -720,7 +767,7 @@ func buildLabSubmissionFromProbe(req RunRequest, res RunResult, pr ProbeResult) 
 		RTTP50Ms:             optimizer.Measured(pr.RTTP50Ms),
 		RTTP95Ms:             optimizer.Measured(pr.RTTP95Ms),
 		RTTP99Ms:             optimizer.Measured(pr.RTTP99Ms),
-		LoadedRTTMs:          optimizer.Measured(pr.LoadedRTTMs),
+		LoadedRTTMs:          loadedMetric(pr),
 		JitterMs:             optimizer.Measured(pr.JitterMs),
 		JitterDefinition:     benchmark.JitterDefIPDV,
 		PacketLossRate:       optimizer.Unsupported("userspace_socks_tunnel_probe"),
@@ -728,6 +775,13 @@ func buildLabSubmissionFromProbe(req RunRequest, res RunResult, pr ProbeResult) 
 	}
 	sub.PayloadSHA256 = sub.CanonicalPayloadHash()
 	return sub
+}
+
+func loadedMetric(pr ProbeResult) optimizer.Metric {
+	if pr.LoadedRTTMeasured {
+		return optimizer.Measured(pr.LoadedRTTMs)
+	}
+	return optimizer.Missing("no_loaded_rtt_samples_collected")
 }
 
 func firstStr(a, b string) string {

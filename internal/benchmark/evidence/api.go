@@ -331,6 +331,7 @@ func (h *PanelHandler) handleSubmitResult(w http.ResponseWriter, r *http.Request
 		}
 	}
 	vOpts.CorroborationSecret = strings.TrimSpace(h.Config.CorroborationSecret)
+	vOpts.InboundTraversalSecret = strings.TrimSpace(h.Config.InboundTraversalSecret)
 	rep := benchmark.ValidateSubmission(sub, ag, job, vOpts, now)
 	if !rep.Valid {
 		writeJSONStatus(w, http.StatusUnprocessableEntity, map[string]any{

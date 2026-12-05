@@ -24,8 +24,11 @@ jobs:
           go-version: '1.26.x'
           check-latest: true
 
-      - name: Pull alpine:3.21 isolation base image
-        run: docker pull alpine:3.21
+      - name: Pull alpine:3.21 by verified immutable digest
+        run: |
+          IMAGE="alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
+          docker pull "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{json .RepoDigests}}' | grep -F "sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
 
       - name: Download & verify pinned Xray-core v26.11.9 and sing-box v1.14.7
         run: |

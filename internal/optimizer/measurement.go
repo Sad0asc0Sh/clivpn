@@ -86,6 +86,7 @@ type Measurement struct {
 	Transport      string `json:"transport,omitempty"`
 	Security       string `json:"security,omitempty"`
 	Source         string `json:"source,omitempty"`
+	TrustLevel     string `json:"trust_level,omitempty"`
 	WorkloadID     string `json:"workload_id,omitempty"`
 	ASN            uint   `json:"asn,omitempty"`
 	ISP            string `json:"isp,omitempty"`

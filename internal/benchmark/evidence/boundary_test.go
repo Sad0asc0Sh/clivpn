@@ -10,11 +10,14 @@ import (
 )
 
 var forbiddenMutationPackages = map[string]bool{
-	"clivpn/internal/remediate": true,
-	"clivpn/internal/mcp":       true,
-	"clivpn/internal/xui":       true,
-	"clivpn/internal/subproxy":  true,
-	"clivpn/internal/tuner":     true,
+	"clivpn/internal/remediate":     true,
+	"clivpn/internal/mcp":           true,
+	"clivpn/internal/xui":           true,
+	"clivpn/internal/subproxy":      true,
+	"clivpn/internal/tuner":         true,
+	"clivpn/internal/dnsmanager":    true,
+	"clivpn/internal/orchestration": true,
+	"clivpn/internal/automation":    true,
 }
 
 // TestArchitecturalIsolationFromMutationPackages enforces that Milestone 2 and
@@ -74,6 +77,7 @@ func TestArchitecturalIsolationFromMutationPackages(t *testing.T) {
 	}
 
 	isolatedPrefixes := []string{
+		"clivpn/internal/optimizer",
 		"clivpn/internal/benchmark",
 		"clivpn/internal/experiment",
 		"clivpn/internal/capability",

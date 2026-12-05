@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,10 +19,11 @@ import (
 
 // Default paths (overridable via config or XUI_INSIGHT_CONFIG env).
 const (
-	DefaultConfigPath = "/etc/clivpn/config.yaml"
-	DefaultDBPath     = "/var/lib/clivpn/clivpn.db"
-	DefaultGeoIPDir   = "/var/lib/clivpn/geoip"
-	DefaultListen     = ":8443"
+	DefaultConfigPath     = "/etc/clivpn/config.yaml"
+	DefaultDBPath         = "/var/lib/clivpn/clivpn.db"
+	DefaultGeoIPDir       = "/var/lib/clivpn/geoip"
+	DefaultListen         = ":8443"
+	DefaultPinnedLabImage = "alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
 )
 
 type PanelConfig struct {
@@ -336,7 +338,7 @@ func Default() *Config {
 			Mode:                  "isolated",
 			AllowProductionAccess: false,
 			Backend:               "auto",
-			ContainerImage:        "alpine:3.21",
+			ContainerImage:        DefaultPinnedLabImage,
 			CPULimit:              "0.5",
 			MemoryLimitMB:         128,
 			PIDsLimit:             64,
@@ -424,11 +426,9 @@ func Load(path string) (*Config, error) {
 	if strings.TrimSpace(cfg.Remediation.SnapshotKeyPath) == "" {
 		cfg.Remediation.SnapshotKeyPath = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "snapshot.key")
 	}
-	// The AIO evaluation engine is read-only in v1.4.0. These values are
-	// normalized for forward compatibility but can never enable mutation.
-	if cfg.Optimizer.Mode == "" {
-		cfg.Optimizer.Mode = "shadow"
-	}
+	// The AIO evaluation engine is read-only; autonomous production mutation is
+	// permanently disabled and optimizer.mode is forced to "shadow".
+	cfg.Optimizer.Mode = "shadow"
 	cfg.Optimizer.AutoApply = false
 	if cfg.Benchmark.RetentionDays <= 0 {
 		cfg.Benchmark.RetentionDays = 30
@@ -512,16 +512,31 @@ func Load(path string) (*Config, error) {
 		cfg.Lab.Backend = "unavailable"
 	}
 	if strings.TrimSpace(cfg.Lab.ContainerImage) == "" {
-		cfg.Lab.ContainerImage = "alpine:3.21"
+		cfg.Lab.ContainerImage = DefaultPinnedLabImage
+	}
+	if !hasValidPinnedSHA256(cfg.Lab.ContainerImage) {
+		return nil, fmt.Errorf("lab.container_image %q must be pinned by immutable @sha256 digest", cfg.Lab.ContainerImage)
 	}
 	if strings.TrimSpace(cfg.Lab.CPULimit) == "" {
 		cfg.Lab.CPULimit = "0.5"
+	} else {
+		cpuVal, err := strconv.ParseFloat(strings.TrimSpace(cfg.Lab.CPULimit), 64)
+		if err != nil || math.IsNaN(cpuVal) || math.IsInf(cpuVal, 0) || cpuVal <= 0 {
+			return nil, fmt.Errorf("invalid lab.cpu_limit %q", cfg.Lab.CPULimit)
+		}
+		if cpuVal < 0.1 {
+			cfg.Lab.CPULimit = "0.1"
+		} else if cpuVal > 2.0 {
+			cfg.Lab.CPULimit = "2.0"
+		} else {
+			cfg.Lab.CPULimit = strconv.FormatFloat(cpuVal, 'f', -1, 64)
+		}
 	}
 	if cfg.Lab.MemoryLimitMB <= 0 {
 		cfg.Lab.MemoryLimitMB = 128
 	}
-	if cfg.Lab.MemoryLimitMB > 1024 {
-		cfg.Lab.MemoryLimitMB = 1024
+	if cfg.Lab.MemoryLimitMB > 512 {
+		cfg.Lab.MemoryLimitMB = 512
 	}
 	if cfg.Lab.PIDsLimit <= 0 {
 		cfg.Lab.PIDsLimit = 64
@@ -532,14 +547,14 @@ func Load(path string) (*Config, error) {
 	if cfg.Lab.MaxQueuedJobs <= 0 {
 		cfg.Lab.MaxQueuedJobs = 32
 	}
-	if cfg.Lab.MaxQueuedJobs > 128 {
-		cfg.Lab.MaxQueuedJobs = 128
+	if cfg.Lab.MaxQueuedJobs > 64 {
+		cfg.Lab.MaxQueuedJobs = 64
 	}
 	if cfg.Lab.DailyBudgetMB <= 0 {
 		cfg.Lab.DailyBudgetMB = 512
 	}
-	if cfg.Lab.DailyBudgetMB > 4096 {
-		cfg.Lab.DailyBudgetMB = 4096
+	if cfg.Lab.DailyBudgetMB > 2048 {
+		cfg.Lab.DailyBudgetMB = 2048
 	}
 	if cfg.Lab.TimeoutSeconds <= 0 {
 		cfg.Lab.TimeoutSeconds = 15
@@ -580,6 +595,19 @@ func Load(path string) (*Config, error) {
 		}
 		cfg.Lab.WorkDir = filepath.Clean(wd)
 	}
+	for _, bin := range []struct {
+		field, val string
+	}{
+		{"lab.probe_binary_path", cfg.Lab.ProbeBinaryPath},
+		{"capability.xray_binary_path", cfg.Capability.XrayBinaryPath},
+		{"capability.singbox_binary_path", cfg.Capability.SingBoxBinaryPath},
+	} {
+		if strings.TrimSpace(bin.val) != "" {
+			if err := validateSafeLabWorkDir(bin.val, cfg.Storage.DBPath); err != nil {
+				return nil, fmt.Errorf("%s: %w", bin.field, err)
+			}
+		}
+	}
 	cfg.Panel.Listen = normalizeListenAddr(cfg.Panel.Listen)
 	cfg.SubProxy.ListenAddr = normalizeListenAddr(cfg.SubProxy.ListenAddr)
 	if len(cfg.Collector.TargetCountries) > 0 {
@@ -610,21 +638,58 @@ func Exists(path string) bool {
 	return err == nil
 }
 
-func validateSafeLabWorkDir(workDir, dbPath string) error {
-	clean := filepath.Clean(workDir)
-	norm := strings.ToLower(strings.ReplaceAll(clean, "\\", "/"))
-	if strings.Contains(workDir, "..") || norm == "/" {
-		return fmt.Errorf("unsafe lab.work_dir %q", workDir)
+func hasValidPinnedSHA256(imageRef string) bool {
+	trimmed := strings.TrimSpace(imageRef)
+	idx := strings.LastIndex(trimmed, "@sha256:")
+	if idx <= 0 {
+		return false
 	}
-	for _, prod := range []string{"/etc/clivpn", "/var/lib/clivpn", "/etc/x-ui", "/usr/local/x-ui"} {
-		if norm == prod || strings.HasPrefix(norm, prod+"/") {
-			return fmt.Errorf("lab.work_dir %q cannot point into production path %q", workDir, prod)
+	hexPart := strings.ToLower(strings.TrimSpace(trimmed[idx+len("@sha256:"):]))
+	if len(hexPart) != 64 {
+		return false
+	}
+	for _, ch := range hexPart {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return false
 		}
 	}
-	if dbDir := strings.TrimSpace(filepath.Dir(dbPath)); dbDir != "" && dbDir != "." {
-		dbNorm := strings.ToLower(strings.ReplaceAll(filepath.Clean(dbDir), "\\", "/"))
-		if norm == dbNorm || strings.HasPrefix(norm, dbNorm+"/") {
-			return fmt.Errorf("lab.work_dir %q cannot overlap production storage directory %q", workDir, dbDir)
+	return true
+}
+
+func validateSafeLabWorkDir(workDir, dbPath string) error {
+	clean := filepath.Clean(workDir)
+	if strings.Contains(workDir, "..") {
+		return fmt.Errorf("unsafe lab path %q", workDir)
+	}
+	check := func(p string) error {
+		norm := strings.ToLower(strings.ReplaceAll(filepath.Clean(p), "\\", "/"))
+		if norm == "/" || (len(norm) == 2 && norm[1] == ':') {
+			return fmt.Errorf("unsafe lab path %q", workDir)
+		}
+		forbidden := []string{
+			"/etc/clivpn", "/var/lib/clivpn", "/etc/x-ui", "/usr/local/x-ui",
+			"/etc/nginx", "/etc/systemd", "/var/lib/x-ui", "/opt/3x-ui",
+			"/root/.ssh", "/var/run/docker.sock", "/run/docker.sock",
+		}
+		for _, prod := range forbidden {
+			if norm == prod || strings.HasPrefix(norm, prod+"/") {
+				return fmt.Errorf("lab path %q cannot point into production path %q", workDir, prod)
+			}
+		}
+		if dbDir := strings.TrimSpace(filepath.Dir(dbPath)); dbDir != "" && dbDir != "." {
+			dbNorm := strings.ToLower(strings.ReplaceAll(filepath.Clean(dbDir), "\\", "/"))
+			if norm == dbNorm || strings.HasPrefix(norm, dbNorm+"/") {
+				return fmt.Errorf("lab path %q cannot overlap production storage directory %q", workDir, dbDir)
+			}
+		}
+		return nil
+	}
+	if err := check(clean); err != nil {
+		return err
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		if err := check(resolved); err != nil {
+			return err
 		}
 	}
 	return nil

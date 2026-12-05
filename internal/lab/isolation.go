@@ -18,7 +18,30 @@ import (
 	"clivpn/internal/capability"
 )
 
-const DefaultDockerImage = "alpine:3.21"
+const DefaultDockerImage = "alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
+
+// ErrImageNotDigestPinned indicates a container image reference lacks an immutable @sha256 digest pin.
+var ErrImageNotDigestPinned = errors.New("container image must be pinned by immutable @sha256 digest")
+
+// ValidatePinnedImageRef enforces that ref carries a valid immutable @sha256:<64 hex> digest.
+func ValidatePinnedImageRef(ref string) (string, error) {
+	trimmed := strings.TrimSpace(ref)
+	idx := strings.LastIndex(trimmed, "@sha256:")
+	if idx <= 0 {
+		return "", fmt.Errorf("%w: %q", ErrImageNotDigestPinned, ref)
+	}
+	digest := strings.ToLower(strings.TrimSpace(trimmed[idx+1:]))
+	hexPart := strings.TrimPrefix(digest, "sha256:")
+	if len(hexPart) != 64 {
+		return "", fmt.Errorf("%w: invalid sha256 digest length in %q", ErrImageNotDigestPinned, ref)
+	}
+	for _, ch := range hexPart {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return "", fmt.Errorf("%w: invalid sha256 hex in %q", ErrImageNotDigestPinned, ref)
+		}
+	}
+	return digest, nil
+}
 
 // IsolationCapabilities summarizes enforced runtime containment primitives.
 type IsolationCapabilities struct {
@@ -33,6 +56,8 @@ type IsolationCapabilities struct {
 	DockerVersion    string `json:"docker_version,omitempty"`
 	CgroupVersion    string `json:"cgroup_version,omitempty"`
 	Image            string `json:"image,omitempty"`
+	ImageDigest      string `json:"image_digest,omitempty"`
+	DigestPinned     bool   `json:"digest_pinned"`
 	Reason           string `json:"reason,omitempty"`
 }
 
@@ -195,6 +220,14 @@ func (d *DockerIsolationBackend) CheckAvailability(ctx context.Context) (Isolati
 		UnprivilegedUser: true,
 		Image:            d.cfg.Image,
 	}
+	wantDigest, pinErr := ValidatePinnedImageRef(d.cfg.Image)
+	if pinErr != nil {
+		caps.Reason = pinErr.Error()
+		return caps, fmt.Errorf("%w: %s", ErrIsolationUnavailable, caps.Reason)
+	}
+	caps.DigestPinned = true
+	caps.ImageDigest = wantDigest
+
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(cctx, d.cfg.DockerBin, "info", "--format", "{{.ServerVersion}}|{{.OSType}}|{{.CgroupVersion}}").CombinedOutput()
@@ -209,9 +242,25 @@ func (d *DockerIsolationBackend) CheckAvailability(ctx context.Context) (Isolati
 	if len(parts) >= 3 {
 		caps.CgroupVersion = parts[2]
 	}
-	imgOut, imgErr := exec.CommandContext(cctx, d.cfg.DockerBin, "image", "inspect", d.cfg.Image, "--format", "{{.Id}}").CombinedOutput()
+	imgOut, imgErr := exec.CommandContext(cctx, d.cfg.DockerBin, "image", "inspect", d.cfg.Image, "--format", "{{json .RepoDigests}}").CombinedOutput()
 	if imgErr != nil {
 		caps.Reason = fmt.Sprintf("container image %q unavailable locally: %v (%s)", d.cfg.Image, imgErr, strings.TrimSpace(string(imgOut)))
+		return caps, fmt.Errorf("%w: %s", ErrIsolationUnavailable, caps.Reason)
+	}
+	var repoDigests []string
+	if jerr := json.Unmarshal(bytes.TrimSpace(imgOut), &repoDigests); jerr != nil {
+		caps.Reason = fmt.Sprintf("invalid docker image RepoDigests output for %q: %v", d.cfg.Image, jerr)
+		return caps, fmt.Errorf("%w: %s", ErrIsolationUnavailable, caps.Reason)
+	}
+	digestMatched := false
+	for _, rd := range repoDigests {
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(rd)), "@"+wantDigest) {
+			digestMatched = true
+			break
+		}
+	}
+	if !digestMatched {
+		caps.Reason = fmt.Sprintf("local container image %q digest mismatch (expected %s in %v)", d.cfg.Image, wantDigest, repoDigests)
 		return caps, fmt.Errorf("%w: %s", ErrIsolationUnavailable, caps.Reason)
 	}
 	caps.Available = true
@@ -248,6 +297,9 @@ func coreCheckCommand(core capability.CoreFamily, cfgInContainer string) ([]stri
 }
 
 func (d *DockerIsolationBackend) RunConfigCheck(ctx context.Context, spec ContainerSpec) (string, error) {
+	if _, err := ValidatePinnedImageRef(d.cfg.Image); err != nil {
+		return "", fmt.Errorf("%w: %v", ErrConfigCheckFailed, err)
+	}
 	if err := ValidateRunID(spec.RunID); err != nil {
 		return "", err
 	}
@@ -274,6 +326,9 @@ func (d *DockerIsolationBackend) RunConfigCheck(ctx context.Context, spec Contai
 }
 
 func (d *DockerIsolationBackend) StartCore(ctx context.Context, spec ContainerSpec) (RunningCore, error) {
+	if _, err := ValidatePinnedImageRef(d.cfg.Image); err != nil {
+		return RunningCore{}, fmt.Errorf("%w: %v", ErrRuntimeStartFailed, err)
+	}
 	if err := ValidateRunID(spec.RunID); err != nil {
 		return RunningCore{}, err
 	}

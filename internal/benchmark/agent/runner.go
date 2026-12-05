@@ -237,6 +237,7 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		probeBytes         int64
 		interruptedBytes   int64
 		endpointInstanceID string
+		instanceMismatch   bool
 		observedCorrToken  string
 		seq                int
 		cancelWhy          string
@@ -266,6 +267,11 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		mu.Lock()
 		if endpointInstanceID == "" {
 			endpointInstanceID = id
+		} else if endpointInstanceID != id {
+			instanceMismatch = true
+			if cancelWhy == "" {
+				cancelWhy = "endpoint_instance_mismatch"
+			}
 		}
 		mu.Unlock()
 	}
@@ -612,11 +618,12 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		EvidenceSource:       src,
 		GoodputKind:          benchmark.GoodputApplication,
 		PathClassification:   pathClass,
+		TrustLevel:           benchmark.DeriveTrustLevel(src, pathClass),
 		AgentNetworkIdentity: firstNonEmpty(spec.AgentNetworkIdentity, r.cfg.AgentNetworkIdentity),
 		DestinationIdentity:  destIdent,
 		EndpointInstanceID:   endpointInstanceID,
 		ConnectionContext:    fmt.Sprintf("tls_http:%s", epURL.Scheme),
-		CorroborationToken:   firstNonEmpty(spec.CorroborationToken, observedCorrToken),
+		CorroborationToken:   firstNonEmpty(observedCorrToken, spec.CorroborationToken),
 		NodeID:               spec.NodeID,
 		InboundID:            spec.InboundID,
 		ConfigRevision:       spec.ConfigRevision,
@@ -675,12 +682,16 @@ func (r *Runner) ExecuteJob(ctx context.Context, spec JobSpec) (benchmark.Result
 		RetransmissionRate: lat.RetransmissionRate,
 		AttemptRecords:     attempts,
 	}
+	sub.MeasurementClass = benchmark.ClassifyMeasurement(sub)
 	if appTot, ok := benchmark.TotalAccountedAppBytes(sub); ok && appTot > 0 {
 		if wb, ok := benchmark.EstimateWireBytes(appTot, totAtt); ok {
 			sub.EstimatedWireBytes = wb
 		}
 	}
 	sub.PayloadSHA256 = sub.CanonicalPayloadHash()
+	if instanceMismatch {
+		return sub, fmt.Errorf("endpoint instance identity changed mid-job")
+	}
 	return sub, nil
 }
 

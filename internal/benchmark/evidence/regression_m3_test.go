@@ -72,8 +72,9 @@ func TestRegressionM3_ServerAcceptsValidCryptographicCorroborationAndRejectsWron
 	st, agID, rawTok := openEvidenceStore(t, now)
 
 	const (
-		corrSecret = "m4-test-corroboration-secret-key"
-		epInstID   = "ep-inst-auth-01"
+		corrSecret      = "m4-test-corroboration-secret-key"
+		traversalSecret = "m5-test-inbound-traversal-secret"
+		epInstID        = "ep-inst-auth-01"
 	)
 
 	epTok := "ep-bearer-token-m4"
@@ -105,12 +106,73 @@ func TestRegressionM3_ServerAcceptsValidCryptographicCorroborationAndRejectsWron
 	}, func() time.Time { return now })
 	ph := NewPanelHandler(st, sched, nil, benchmark.Config{
 		Enabled: true, MaxClockSkewSeconds: 120, MaxRequestBytes: 256 << 10, AgentRateLimitPerMin: 60,
-		CorroborationSecret: corrSecret,
+		CorroborationSecret:    corrSecret,
+		InboundTraversalSecret: traversalSecret,
 	})
 	ph.Now = func() time.Time { return now }
 	handler := ph.Handler()
 
-	// Positive path: job authorizes independently_corroborated_path and Runner gets HMAC header from endpoint.
+	// Endpoint auth ONLY (without inbound traversal proof) must NOT claim PathIndependentlyCorroborated.
+	if err := st.CreateBenchmarkJob(storage.BenchmarkJob{
+		JobID: "job-m4-ep-auth-only", AgentID: agID, EndpointID: "ep-de-1",
+		NodeID: "node-de", InboundID: 9, ConfigRevision: "rev-auth",
+		Protocol: "vless", Transport: "xhttp", Security: "reality",
+		ExpectedPathClass: string(benchmark.PathIndependentlyCorroborated),
+		JobKind:           string(benchmark.JobRTT), WorkloadID: "wl-1", WorkloadVersion: benchmark.DefaultWorkloadVersion,
+		State: "leased", LeaseToken: "lease-ep-auth", ByteBudget: 1 << 20, CreatedAt: now, StartedAt: now, ExpiresAt: now.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("seed ep-auth-only job: %v", err)
+	}
+
+	al, err := endpoint.NewAllowlist([]endpoint.AllowlistEntry{{
+		EndpointID: "ep-de-1", BaseURL: epHTTP.URL, Purpose: "both", MaxDownloadBytes: 64 << 20, MaxUploadBytes: 64 << 20,
+	}}, false)
+	if err != nil {
+		t.Fatalf("NewAllowlist: %v", err)
+	}
+	runner, err := agent.NewRunner(agent.RunnerConfig{
+		Allowlist: al, EndpointToken: epTok,
+		AgentVersion:       "v1.8.0",
+		PathClassification: benchmark.PathIndependentlyCorroborated,
+		HTTPClient:         epHTTP.Client(),
+		Now:                func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	epAuthSub, err := runner.ExecuteJob(context.Background(), agent.JobSpec{
+		JobID: "job-m4-ep-auth-only", LeaseToken: "lease-ep-auth", AgentID: agID, EndpointID: "ep-de-1",
+		NodeID: "node-de", InboundID: 9, ConfigRevision: "rev-auth",
+		Protocol: "vless", Transport: "xhttp", Security: "reality",
+		JobKind: benchmark.JobRTT, WorkloadID: "wl-1", WorkloadVersion: benchmark.DefaultWorkloadVersion,
+		ByteBudget: 1 << 20, Params: benchmark.JobParams{ProbeCount: 6, TimeoutMs: 5000},
+		PathClassification: benchmark.PathIndependentlyCorroborated,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteJob ep-auth-only: %v", err)
+	}
+	epAuthSub.Region = "Tehran"
+	epAuthSub.AccessType = benchmark.AccessMobile
+	epAuthSub.PayloadSHA256 = epAuthSub.CanonicalPayloadHash()
+	rawEpAuth, _ := json.Marshal(epAuthSub)
+	reqEpAuth, _ := http.NewRequest(http.MethodPost, "/api/v1/benchmark/results", bytes.NewReader(rawEpAuth))
+	reqEpAuth.RemoteAddr = "198.51.100.42:40000"
+	agent.SignRequest(reqEpAuth, agID, rawTok, "nonce-m4-ep-auth-01", now, rawEpAuth)
+	recEpAuth := httptest.NewRecorder()
+	handler.ServeHTTP(recEpAuth, reqEpAuth)
+	if recEpAuth.Code != http.StatusCreated {
+		t.Fatalf("expected HTTP 201 for endpoint-auth-only downgrade, got %d: %s", recEpAuth.Code, recEpAuth.Body.String())
+	}
+	var respEpAuth struct {
+		PathClassification string `json:"path_classification"`
+		ValidationStatus   string `json:"validation_status"`
+	}
+	_ = json.Unmarshal(recEpAuth.Body.Bytes(), &respEpAuth)
+	if respEpAuth.PathClassification != string(benchmark.PathEndpointAuthenticated) || respEpAuth.ValidationStatus != benchmark.ValidationFlagged {
+		t.Fatalf("endpoint auth without traversal proof must downgrade to endpoint_authenticated_only/flagged, got %+v", respEpAuth)
+	}
+
+	// Positive path: job authorizes independently_corroborated_path with BOTH endpoint HMAC and inbound traversal proof.
 	if err := st.CreateBenchmarkJob(storage.BenchmarkJob{
 		JobID: "job-m4-corr-ok", AgentID: agID, EndpointID: "ep-de-1",
 		NodeID: "node-de", InboundID: 9, ConfigRevision: "rev-auth",
@@ -122,22 +184,6 @@ func TestRegressionM3_ServerAcceptsValidCryptographicCorroborationAndRejectsWron
 		t.Fatalf("seed positive job: %v", err)
 	}
 
-	al, err := endpoint.NewAllowlist([]endpoint.AllowlistEntry{{
-		EndpointID: "ep-de-1", BaseURL: epHTTP.URL, Purpose: "both", MaxDownloadBytes: 64 << 20, MaxUploadBytes: 64 << 20,
-	}}, false)
-	if err != nil {
-		t.Fatalf("NewAllowlist: %v", err)
-	}
-	runner, err := agent.NewRunner(agent.RunnerConfig{
-		Allowlist: al, EndpointToken: epTok,
-		AgentVersion:       "v1.7.0",
-		PathClassification: benchmark.PathIndependentlyCorroborated,
-		HTTPClient:         epHTTP.Client(),
-		Now:                func() time.Time { return now },
-	})
-	if err != nil {
-		t.Fatalf("NewRunner: %v", err)
-	}
 	sub, err := runner.ExecuteJob(context.Background(), agent.JobSpec{
 		JobID: "job-m4-corr-ok", LeaseToken: "lease-corr-ok", AgentID: agID, EndpointID: "ep-de-1",
 		NodeID: "node-de", InboundID: 9, ConfigRevision: "rev-auth",
@@ -151,6 +197,8 @@ func TestRegressionM3_ServerAcceptsValidCryptographicCorroborationAndRejectsWron
 	}
 	sub.Region = "Tehran"
 	sub.AccessType = benchmark.AccessMobile
+	sub.ObservedEgressHash = "egress-node-de-hash"
+	sub.TraversalProofToken = benchmark.ComputeInboundTraversalProof("job-m4-corr-ok", "lease-corr-ok", "node-de", 9, epInstID, sub.ObservedEgressHash, traversalSecret)
 	sub.PayloadSHA256 = sub.CanonicalPayloadHash()
 	if sub.CorroborationToken == "" {
 		t.Fatalf("expected Runner to capture endpoint X-CLIVPN-Corroboration-Proof header")

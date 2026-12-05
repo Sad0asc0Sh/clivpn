@@ -217,9 +217,13 @@ func TestRealRuntimeAcceptanceXrayAndSingBoxEnforcedDockerIsolation(t *testing.T
 		}
 	}
 
-	// 6. Paired A/B lab experiment over two real containerized Xray results.
+	// 6. Paired A/B lab smoke test rejection by default + explicit smoke-comparison mode (still non-deployable!).
 	if xrayWSRes.Submission == nil || xrayXHTTPRes.Submission == nil {
 		t.Fatal("expected non-nil ResultSubmissions on passed real runtime runs")
+	}
+	if xrayWSRes.MeasurementClass != benchmark.ClassFunctionalSmoke || !xrayWSRes.ProbeMetrics.SmokeTestOnly {
+		t.Fatalf("expected short loopback probe to classify as functional_smoke, got class=%q smoke=%v",
+			xrayWSRes.MeasurementClass, xrayWSRes.ProbeMetrics.SmokeTestOnly)
 	}
 	bSub := *xrayWSRes.Submission
 	cSub := *xrayXHTTPRes.Submission
@@ -242,9 +246,17 @@ func TestRealRuntimeAcceptanceXrayAndSingBoxEnforcedDockerIsolation(t *testing.T
 	}
 	bAgg := optimizer.Measurement{Source: string(benchmark.SourceLabValidation), WorkloadID: def.WorkloadID, Protocol: "VLESS", Transport: "WebSocket", Attempts: 10, Successes: optimizer.Measured(10), SuccessRate: optimizer.Measured(1), DownloadMbps: bSub.DLGoodputMbps, UploadMbps: bSub.ULGoodputMbps, P50Millis: bSub.RTTP50Ms, P95Millis: bSub.RTTP95Ms, JitterMillis: bSub.JitterMs, RetransmissionRate: optimizer.Unsupported("socks")}
 	cAgg := optimizer.Measurement{Source: string(benchmark.SourceLabValidation), WorkloadID: def.WorkloadID, Protocol: "VLESS", Transport: "XHTTP", Attempts: 10, Successes: optimizer.Measured(10), SuccessRate: optimizer.Measured(1), DownloadMbps: cSub.DLGoodputMbps, UploadMbps: cSub.ULGoodputMbps, P50Millis: cSub.RTTP50Ms, P95Millis: cSub.RTTP95Ms, JitterMillis: cSub.JitterMs, RetransmissionRate: optimizer.Unsupported("socks")}
+	// Default experiment MUST reject short functional smoke probes as sustained performance evidence.
+	expRejected := experiment.Evaluate(def, []experiment.PairedObservation{{PairID: "pair-1", ObservedAt: now, Baseline: bSub, Candidate: cSub}}, bAgg, cAgg, optimizer.DefaultPolicy(), now)
+	if expRejected.Comparable || expRejected.DeploymentApproved {
+		t.Fatalf("short smoke tests must not pass sustained performance experiment comparability by default: %+v", expRejected)
+	}
+	// When AllowSmokeComparison is explicitly opted in, pairing succeeds for diagnostic review but ReviewEligible & DeploymentApproved remain false.
+	def.AllowSmokeComparison = true
 	expSum := experiment.Evaluate(def, []experiment.PairedObservation{{PairID: "pair-1", ObservedAt: now, Baseline: bSub, Candidate: cSub}}, bAgg, cAgg, optimizer.DefaultPolicy(), now)
-	if !expSum.Comparable || expSum.DeploymentApproved {
-		t.Fatalf("expected comparable non-deployable real lab A/B summary: issues=%v summary=%+v", expSum.ComparabilityIssues, expSum)
+	if !expSum.Comparable || expSum.OptimizerResult.ReviewEligible || expSum.DeploymentApproved {
+		t.Fatalf("expected comparable non-review-eligible smoke comparison: comparable=%v issues=%v review=%v dep=%v",
+			expSum.Comparable, expSum.ComparabilityIssues, expSum.OptimizerResult.ReviewEligible, expSum.DeploymentApproved)
 	}
 
 	// 7. Negative corrupted/invalid configuration test fails cleanly with downstream blocked stages & cleanup.

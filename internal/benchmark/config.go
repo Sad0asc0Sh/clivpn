@@ -29,14 +29,15 @@ type EndpointConfig struct {
 
 // Config configures the read-only Milestone 2 measurement foundation.
 type Config struct {
-	Enabled              bool            `yaml:"enabled"`
-	RetentionDays        int             `yaml:"retention_days"`
-	MaxClockSkewSeconds  int             `yaml:"max_clock_skew_seconds"`
-	MaxRequestBytes      int             `yaml:"max_request_bytes"`
-	AgentRateLimitPerMin int             `yaml:"agent_rate_limit_per_min"`
-	CorroborationSecret  string          `yaml:"corroboration_secret,omitempty" json:"-"`
-	Scheduler            SchedulerConfig `yaml:"scheduler"`
-	Endpoint             EndpointConfig  `yaml:"endpoint"`
+	Enabled                bool            `yaml:"enabled"`
+	RetentionDays          int             `yaml:"retention_days"`
+	MaxClockSkewSeconds    int             `yaml:"max_clock_skew_seconds"`
+	MaxRequestBytes        int             `yaml:"max_request_bytes"`
+	AgentRateLimitPerMin   int             `yaml:"agent_rate_limit_per_min"`
+	CorroborationSecret    string          `yaml:"corroboration_secret,omitempty" json:"-"`
+	InboundTraversalSecret string          `yaml:"inbound_traversal_secret,omitempty" json:"-"`
+	Scheduler              SchedulerConfig `yaml:"scheduler"`
+	Endpoint               EndpointConfig  `yaml:"endpoint"`
 }
 
 // DefaultConfig returns the safe disabled-by-default benchmark configuration.

@@ -77,13 +77,14 @@ const (
 	PathUnverified                PathClassification = "path_unverified"
 	PathControlledLab             PathClassification = "controlled_lab_path"
 	PathOperatorAttested          PathClassification = "operator_attested_path"
+	PathEndpointAuthenticated     PathClassification = "endpoint_authenticated_only"
 	PathIndependentlyCorroborated PathClassification = "independently_corroborated_path"
 )
 
 // Valid reports whether p is a recognized measurement path classification.
 func (p PathClassification) Valid() bool {
 	switch p {
-	case PathDirect, PathUnverified, PathControlledLab, PathOperatorAttested, PathIndependentlyCorroborated:
+	case PathDirect, PathUnverified, PathControlledLab, PathOperatorAttested, PathEndpointAuthenticated, PathIndependentlyCorroborated:
 		return true
 	default:
 		return false
@@ -100,11 +101,118 @@ func (p PathClassification) TrustAssumption() string {
 		return "isolated local laboratory test path against controlled lab fixture; never operational ISP field evidence"
 	case PathOperatorAttested:
 		return "operator-attested routing configuration over TLS endpoint; NOT cryptographic proof of intermediate hops"
+	case PathEndpointAuthenticated:
+		return "endpoint HMAC proof verified destination Bearer authentication only; NOT proof of VPN inbound traversal"
 	case PathIndependentlyCorroborated:
-		return "operator-attested path corroborated by independent endpoint/fixture instance identity; NOT full cryptographic path proof"
+		return "operator-attested path corroborated by independent endpoint identity AND inbound traversal proof; NOT full cryptographic hop proof"
 	default:
 		return "path traversal unverified; legacy or unattributed measurement cannot enter verified inbound evaluation"
 	}
+}
+
+// MeasurementTrustLevel cleanly separates direct, laboratory, declared,
+// endpoint-authenticated-only, independently verified, and unverified evidence.
+type MeasurementTrustLevel string
+
+const (
+	TrustLevelDirect                MeasurementTrustLevel = "direct"
+	TrustLevelLaboratory            MeasurementTrustLevel = "laboratory"
+	TrustLevelDeclared              MeasurementTrustLevel = "declared"
+	TrustLevelEndpointAuthenticated MeasurementTrustLevel = "endpoint_authenticated_only"
+	TrustLevelIndependentlyVerified MeasurementTrustLevel = "independently_verified"
+	TrustLevelUnverified            MeasurementTrustLevel = "unverified"
+)
+
+// Valid reports whether t is a known trust level.
+func (t MeasurementTrustLevel) Valid() bool {
+	switch t {
+	case TrustLevelDirect, TrustLevelLaboratory, TrustLevelDeclared, TrustLevelEndpointAuthenticated, TrustLevelIndependentlyVerified, TrustLevelUnverified:
+		return true
+	default:
+		return false
+	}
+}
+
+// DeriveTrustLevel maps evidence source and path classification to an explicit trust tier.
+func DeriveTrustLevel(source EvidenceSource, path PathClassification) MeasurementTrustLevel {
+	if source == SourceLabValidation || path == PathControlledLab {
+		return TrustLevelLaboratory
+	}
+	if !source.IsOperationalEligible() {
+		return TrustLevelUnverified
+	}
+	switch path {
+	case PathIndependentlyCorroborated:
+		return TrustLevelIndependentlyVerified
+	case PathOperatorAttested:
+		return TrustLevelDeclared
+	case PathEndpointAuthenticated:
+		return TrustLevelEndpointAuthenticated
+	case PathDirect:
+		return TrustLevelDirect
+	default:
+		return TrustLevelUnverified
+	}
+}
+
+// TrustLevelRank returns a deterministic comparison order from least trusted (0)
+// to highest independent operational verification (5).
+func TrustLevelRank(t MeasurementTrustLevel) int {
+	switch t {
+	case TrustLevelIndependentlyVerified:
+		return 5
+	case TrustLevelDeclared:
+		return 4
+	case TrustLevelEndpointAuthenticated:
+		return 3
+	case TrustLevelLaboratory:
+		return 2
+	case TrustLevelDirect:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// MeasurementClass distinguishes short functional smoke tests from sustained
+// steady-state performance benchmarks and pure latency probes.
+type MeasurementClass string
+
+const (
+	ClassFunctionalSmoke    MeasurementClass = "functional_smoke"
+	ClassSustainedBenchmark MeasurementClass = "sustained_benchmark"
+	ClassLatencyProbe       MeasurementClass = "latency_probe"
+)
+
+// Valid reports whether c is a recognized measurement class.
+func (c MeasurementClass) Valid() bool {
+	switch c {
+	case ClassFunctionalSmoke, ClassSustainedBenchmark, ClassLatencyProbe:
+		return true
+	default:
+		return false
+	}
+}
+
+const (
+	MinSustainedWarmupMs   int64 = 500
+	MinSustainedDurationMs int64 = 3000
+	MinSustainedBytes      int64 = 1 << 20
+)
+
+// ClassifyMeasurement classifies a submission as latency_probe,
+// sustained_benchmark, or functional_smoke based on actual warmup, duration, and bytes.
+func ClassifyMeasurement(sub ResultSubmission) MeasurementClass {
+	if sub.DLTransferredBytes == 0 && sub.ULTransferredBytes == 0 && sub.DLAttemptedBytes == 0 && sub.ULAttemptedBytes == 0 && sub.Attempts > 0 {
+		return ClassLatencyProbe
+	}
+	hasWarmup := sub.WarmupMs >= MinSustainedWarmupMs
+	hasDuration := sub.DLDurationMs >= MinSustainedDurationMs || sub.ULDurationMs >= MinSustainedDurationMs
+	hasBytes := sub.DLTransferredBytes >= MinSustainedBytes || sub.ULTransferredBytes >= MinSustainedBytes
+	if hasWarmup && hasDuration && hasBytes {
+		return ClassSustainedBenchmark
+	}
+	return ClassFunctionalSmoke
 }
 
 // EligibleForInboundOperational reports whether this path classification can be
@@ -227,12 +335,16 @@ type ResultSubmission struct {
 	ExperimentArm   string         `json:"experiment_arm,omitempty"`
 	PairID          string         `json:"pair_id,omitempty"`
 
-	PathClassification   PathClassification `json:"path_classification,omitempty"`
-	AgentNetworkIdentity string             `json:"agent_network_identity,omitempty"`
-	DestinationIdentity  string             `json:"destination_identity,omitempty"`
-	EndpointInstanceID   string             `json:"endpoint_instance_id,omitempty"`
-	ConnectionContext    string             `json:"connection_context,omitempty"`
-	CorroborationToken   string             `json:"corroboration_token,omitempty"`
+	PathClassification   PathClassification    `json:"path_classification,omitempty"`
+	TrustLevel           MeasurementTrustLevel `json:"trust_level,omitempty"`
+	MeasurementClass     MeasurementClass      `json:"measurement_class,omitempty"`
+	AgentNetworkIdentity string                `json:"agent_network_identity,omitempty"`
+	DestinationIdentity  string                `json:"destination_identity,omitempty"`
+	EndpointInstanceID   string                `json:"endpoint_instance_id,omitempty"`
+	ConnectionContext    string                `json:"connection_context,omitempty"`
+	CorroborationToken   string                `json:"corroboration_token,omitempty"`
+	TraversalProofToken  string                `json:"traversal_proof_token,omitempty"`
+	ObservedEgressHash   string                `json:"observed_egress_hash,omitempty"`
 
 	LabRunID         string   `json:"lab_run_id,omitempty"`
 	ProfileID        string   `json:"profile_id,omitempty"`

@@ -25,28 +25,30 @@ type MeasurementContext struct {
 	CoreVersion       string               `json:"core_version,omitempty"`
 	ClientVersion     string               `json:"client_version,omitempty"`
 	MaxPairingSkew    time.Duration        `json:"max_pairing_skew,omitempty"`
+	MaxEvidenceAge    time.Duration        `json:"max_evidence_age,omitempty"`
 	ByteBudget        int64                `json:"byte_budget,omitempty"`
 }
 
 // Definition describes an authenticated, controlled A/B experiment comparing two
 // declared configuration revisions under equivalent workloads and endpoints.
 type Definition struct {
-	ExperimentID      string             `json:"experiment_id"`
-	Name              string             `json:"name"`
-	BaselineArm       string             `json:"baseline_arm"`
-	CandidateArm      string             `json:"candidate_arm"`
-	BaselineRevision  string             `json:"baseline_revision"`
-	CandidateRevision string             `json:"candidate_revision"`
-	WorkloadID        string             `json:"workload_id"`
-	WorkloadVersion   string             `json:"workload_version"`
-	EndpointID        string             `json:"endpoint_id"`
-	PolicyVersion     string             `json:"policy_version"`
-	AllowProtocolDiff bool               `json:"allow_protocol_diff,omitempty"`
-	AllowLabEvidence  bool               `json:"allow_lab_evidence,omitempty"`
-	Context           MeasurementContext `json:"context"`
-	Authenticated     bool               `json:"authenticated"`
-	CreatedBy         string             `json:"created_by,omitempty"`
-	CreatedAt         time.Time          `json:"created_at"`
+	ExperimentID         string             `json:"experiment_id"`
+	Name                 string             `json:"name"`
+	BaselineArm          string             `json:"baseline_arm"`
+	CandidateArm         string             `json:"candidate_arm"`
+	BaselineRevision     string             `json:"baseline_revision"`
+	CandidateRevision    string             `json:"candidate_revision"`
+	WorkloadID           string             `json:"workload_id"`
+	WorkloadVersion      string             `json:"workload_version"`
+	EndpointID           string             `json:"endpoint_id"`
+	PolicyVersion        string             `json:"policy_version"`
+	AllowProtocolDiff    bool               `json:"allow_protocol_diff,omitempty"`
+	AllowLabEvidence     bool               `json:"allow_lab_evidence,omitempty"`
+	AllowSmokeComparison bool               `json:"allow_smoke_comparison,omitempty"`
+	Context              MeasurementContext `json:"context"`
+	Authenticated        bool               `json:"authenticated"`
+	CreatedBy            string             `json:"created_by,omitempty"`
+	CreatedAt            time.Time          `json:"created_at"`
 }
 
 // PairedObservation groups one time-matched baseline and candidate measurement.
@@ -119,6 +121,16 @@ func ValidateDefinition(def Definition) error {
 	return nil
 }
 
+func isSmokeMeasurement(sub benchmark.ResultSubmission) bool {
+	if sub.MeasurementClass == benchmark.ClassFunctionalSmoke {
+		return true
+	}
+	if sub.DLTransferredBytes > 0 || sub.ULTransferredBytes > 0 || sub.DLAttemptedBytes > 0 || sub.ULAttemptedBytes > 0 {
+		return benchmark.ClassifyMeasurement(sub) == benchmark.ClassFunctionalSmoke
+	}
+	return false
+}
+
 // CheckPairComparability validates that both runs inside a pair belong to the
 // declared experiment, match workload/endpoint/software/access context, and
 // stay within the allowed timing skew without undeclared differences.
@@ -134,6 +146,17 @@ func CheckPairComparability(def Definition, pair PairedObservation) []string {
 	if b.PathClassification != c.PathClassification {
 		issues = append(issues, fmt.Sprintf("path_classification_mismatch:%s!=%s", b.PathClassification, c.PathClassification))
 	}
+	bTrust := benchmark.DeriveTrustLevel(b.EvidenceSource, b.PathClassification)
+	cTrust := benchmark.DeriveTrustLevel(c.EvidenceSource, c.PathClassification)
+	if bTrust != cTrust {
+		issues = append(issues, fmt.Sprintf("trust_level_mismatch:%s!=%s", bTrust, cTrust))
+	}
+	if b.GoodputKind != c.GoodputKind {
+		issues = append(issues, fmt.Sprintf("goodput_kind_mismatch:%s!=%s", b.GoodputKind, c.GoodputKind))
+	}
+	if !def.AllowSmokeComparison && (isSmokeMeasurement(b) || isSmokeMeasurement(c)) {
+		issues = append(issues, "smoke_test_not_sustainable_benchmark")
+	}
 	if def.AllowLabEvidence {
 		if b.EvidenceSource != benchmark.SourceLabValidation || c.EvidenceSource != benchmark.SourceLabValidation ||
 			b.PathClassification != benchmark.PathControlledLab || c.PathClassification != benchmark.PathControlledLab {
@@ -145,6 +168,12 @@ func CheckPairComparability(def Definition, pair PairedObservation) []string {
 		}
 		if b.PathClassification == benchmark.PathControlledLab || c.PathClassification == benchmark.PathControlledLab {
 			issues = append(issues, "lab_path_forbidden_in_operational_experiment")
+		}
+		if b.PathClassification == benchmark.PathEndpointAuthenticated || c.PathClassification == benchmark.PathEndpointAuthenticated {
+			issues = append(issues, "endpoint_auth_only_forbidden_in_operational_experiment")
+		}
+		if b.PathClassification == benchmark.PathUnverified || c.PathClassification == benchmark.PathUnverified {
+			issues = append(issues, "path_unverified_for_operational_experiment")
 		}
 		if (b.InboundID > 0 || c.InboundID > 0) &&
 			(!b.PathClassification.EligibleForInboundOperational() || !c.PathClassification.EligibleForInboundOperational()) {
@@ -187,7 +216,7 @@ func CheckPairComparability(def Definition, pair PairedObservation) []string {
 	if (b.CoreBinarySHA256 != "" || c.CoreBinarySHA256 != "") && b.CoreBinarySHA256 != c.CoreBinarySHA256 {
 		issues = append(issues, fmt.Sprintf("core_artifact_sha256_mismatch:%s!=%s", shortHash(b.CoreBinarySHA256), shortHash(c.CoreBinarySHA256)))
 	}
-	if b.ConnectionContext != "" && c.ConnectionContext != "" && b.ConnectionContext != c.ConnectionContext {
+	if (b.ConnectionContext != "" || c.ConnectionContext != "") && b.ConnectionContext != c.ConnectionContext {
 		issues = append(issues, fmt.Sprintf("isolation_context_mismatch:%s!=%s", b.ConnectionContext, c.ConnectionContext))
 	}
 	if def.AllowLabEvidence {
@@ -364,6 +393,13 @@ func Evaluate(
 
 	var dlDeltas, ulDeltas, p95Deltas, srDeltas []float64
 	failedPairs := 0
+	maxAge := def.Context.MaxEvidenceAge
+	if maxAge <= 0 {
+		maxAge = p.MaxMeasurementAge
+	}
+	if def.AllowSmokeComparison {
+		summary.Caveats = append(summary.Caveats, "smoke_test_comparison_not_sustained_benchmark_evidence")
+	}
 	for _, pair := range pairs {
 		if summary.PairID == "" && pair.PairID != "" {
 			summary.PairID = pair.PairID
@@ -372,6 +408,20 @@ func Evaluate(
 			summary.Comparable = false
 			for _, s := range iss {
 				summary.ComparabilityIssues = append(summary.ComparabilityIssues, fmt.Sprintf("%s:%s", pair.PairID, s))
+			}
+		}
+		if !now.IsZero() && maxAge > 0 {
+			for armName, ts := range map[string]time.Time{"baseline": pair.Baseline.MeasuredAt, "candidate": pair.Candidate.MeasuredAt} {
+				if ts.IsZero() {
+					summary.Comparable = false
+					summary.ComparabilityIssues = append(summary.ComparabilityIssues, fmt.Sprintf("%s:%s_measured_at_absent", pair.PairID, armName))
+				} else if ts.After(now.Add(5 * time.Minute)) {
+					summary.Comparable = false
+					summary.ComparabilityIssues = append(summary.ComparabilityIssues, fmt.Sprintf("%s:%s_measured_in_future", pair.PairID, armName))
+				} else if now.Sub(ts) > maxAge {
+					summary.Comparable = false
+					summary.ComparabilityIssues = append(summary.ComparabilityIssues, fmt.Sprintf("%s:%s_evidence_expired:%s>%s", pair.PairID, armName, now.Sub(ts), maxAge))
+				}
 			}
 		}
 		bFailed := pair.Baseline.Successes == 0 || strings.TrimSpace(pair.Baseline.CancelReason) != ""
@@ -419,6 +469,10 @@ func Evaluate(
 	}
 	res := optimizer.EvaluateExperiment(contract, baselineAgg, candidateAgg, p, now)
 	res.DeploymentApproved = false
+	if def.AllowSmokeComparison {
+		res.ReviewEligible = false
+		res.Caveats = append(res.Caveats, "smoke_test_comparison_not_sustained_benchmark_evidence")
+	}
 	if !summary.Comparable {
 		res.ReviewEligible = false
 		res.Comparability.Comparable = false

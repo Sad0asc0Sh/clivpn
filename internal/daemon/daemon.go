@@ -656,7 +656,11 @@ func enrichAIInputWithMilestone3(store *storage.Store, in *ai.Input) {
 		if len(revs) > 0 {
 			cs.RegistryRevision = revs[0].RevisionID
 		}
+		now := time.Now().UTC()
 		for _, inv := range invs {
+			if inv.ExpiresAt.IsZero() || !now.Before(inv.ExpiresAt) {
+				continue
+			}
 			if inv.ComponentKind == "panel" && inv.Available {
 				cs.PanelAvailable = true
 			}

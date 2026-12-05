@@ -18,15 +18,20 @@ const (
 	ReadinessFieldVerified            FieldReadinessStatus = "FIELD_VERIFIED_REVIEW_ELIGIBLE"
 )
 
+const DefaultMaxLabEvidenceAge = 14 * 24 * time.Hour
+
 // LabRuntimeEvidenceSummary summarizes local isolated laboratory readiness
 // while distinguishing real containerized runtime verification from synthetic stubs.
 type LabRuntimeEvidenceSummary struct {
-	LabRunCount          int      `json:"lab_run_count"`
-	RealRuntimePassCount int      `json:"real_runtime_pass_count"`
-	SyntheticOnlyCount   int      `json:"synthetic_only_count"`
-	FailedCount          int      `json:"failed_count"`
-	VerifiedProfiles     []string `json:"verified_profiles,omitempty"`
-	RealRuntimeVerified  bool     `json:"real_runtime_verified"`
+	LabRunCount          int           `json:"lab_run_count"`
+	RealRuntimePassCount int           `json:"real_runtime_pass_count"`
+	StaleLabRunCount     int           `json:"stale_lab_run_count,omitempty"`
+	SyntheticOnlyCount   int           `json:"synthetic_only_count"`
+	FailedCount          int           `json:"failed_count"`
+	LatestLabRunAt       time.Time     `json:"latest_lab_run_at,omitempty"`
+	MaxLabEvidenceAge    time.Duration `json:"max_lab_evidence_age,omitempty"`
+	VerifiedProfiles     []string      `json:"verified_profiles,omitempty"`
+	RealRuntimeVerified  bool          `json:"real_runtime_verified"`
 }
 
 // ISPFieldSnapshot captures minimal aggregated operational field evidence for one target ISP.
@@ -73,7 +78,17 @@ func BuildFieldReadinessReport(labSummary LabRuntimeEvidenceSummary, fieldSnapsh
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	labSummary.RealRuntimeVerified = labSummary.RealRuntimePassCount > 0
+	maxAge := labSummary.MaxLabEvidenceAge
+	if maxAge <= 0 {
+		maxAge = DefaultMaxLabEvidenceAge
+	}
+	labFresh := true
+	if !labSummary.LatestLabRunAt.IsZero() {
+		if now.Before(labSummary.LatestLabRunAt) || now.Sub(labSummary.LatestLabRunAt) > maxAge {
+			labFresh = false
+		}
+	}
+	labSummary.RealRuntimeVerified = labSummary.RealRuntimePassCount > 0 && labFresh
 	if len(labSummary.VerifiedProfiles) > 0 {
 		p := append([]string(nil), labSummary.VerifiedProfiles...)
 		sort.Strings(p)

@@ -57,12 +57,15 @@ type ProbeResult struct {
 	UploadDurationMs       int64   `json:"upload_duration_ms"`
 	UploadGoodputMbps      float64 `json:"upload_goodput_mbps"`
 
-	ConnectMs   float64 `json:"connect_ms"`
-	RTTP50Ms    float64 `json:"rtt_p50_ms"`
-	RTTP95Ms    float64 `json:"rtt_p95_ms"`
-	RTTP99Ms    float64 `json:"rtt_p99_ms"`
-	LoadedRTTMs float64 `json:"loaded_rtt_ms"`
-	JitterMs    float64 `json:"jitter_ms"`
+	ConnectMs         float64                    `json:"connect_ms"`
+	RTTP50Ms          float64                    `json:"rtt_p50_ms"`
+	RTTP95Ms          float64                    `json:"rtt_p95_ms"`
+	RTTP99Ms          float64                    `json:"rtt_p99_ms"`
+	LoadedRTTMs       float64                    `json:"loaded_rtt_ms"`
+	LoadedRTTMeasured bool                       `json:"loaded_rtt_measured"`
+	JitterMs          float64                    `json:"jitter_ms"`
+	MeasurementClass  benchmark.MeasurementClass `json:"measurement_class,omitempty"`
+	SmokeTestOnly     bool                       `json:"smoke_test_only"`
 
 	Attempts       int    `json:"attempts"`
 	Successes      int    `json:"successes"`
@@ -364,10 +367,21 @@ func RunInternalProbe(ctx context.Context, cfg ProbeConfig) (ProbeResult, error)
 	out.RTTP99Ms = lat.P99Ms.Value
 	if lat.LoadedRTTMs.Usable() {
 		out.LoadedRTTMs = lat.LoadedRTTMs.Value
+		out.LoadedRTTMeasured = true
 	} else {
-		out.LoadedRTTMs = out.RTTP95Ms
+		// Never copy unloaded RTT into LoadedRTTMs when no loaded samples were captured.
+		out.LoadedRTTMs = 0
+		out.LoadedRTTMeasured = false
 	}
 	out.JitterMs = lat.JitterMs.Value
+	out.MeasurementClass = benchmark.ClassifyMeasurement(benchmark.ResultSubmission{
+		DLTransferredBytes: out.DownloadTransferredBytes,
+		DLDurationMs:       out.DownloadDurationMs,
+		ULTransferredBytes: out.UploadTransferredBytes,
+		ULDurationMs:       out.UploadDurationMs,
+		Attempts:           out.Attempts,
+	})
+	out.SmokeTestOnly = out.MeasurementClass == benchmark.ClassFunctionalSmoke
 	out.CoreClientLogs = clientSup.Logs()
 	return out, nil
 }

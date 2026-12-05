@@ -270,14 +270,27 @@ func runAIOCoverage(out io.Writer, args []string) error {
 		runs, _ := st.ListLabRuns("", 50)
 		var labSum benchmark.LabRuntimeEvidenceSummary
 		labSum.LabRunCount = len(runs)
+		labSum.MaxLabEvidenceAge = benchmark.DefaultMaxLabEvidenceAge
 		seenProf := map[string]bool{}
 		for _, r := range runs {
+			runTS := r.CompletedAt
+			if runTS.IsZero() {
+				runTS = r.StartedAt
+			}
+			fresh := !runTS.IsZero() && !now.Before(runTS) && now.Sub(runTS) <= benchmark.DefaultMaxLabEvidenceAge
 			if r.RealRuntimeValidated {
-				labSum.RealRuntimePassCount++
-				pKey := fmt.Sprintf("%s@r%d", r.ProfileID, r.ProfileRevision)
-				if !seenProf[pKey] {
-					seenProf[pKey] = true
-					labSum.VerifiedProfiles = append(labSum.VerifiedProfiles, pKey)
+				if fresh {
+					labSum.RealRuntimePassCount++
+					if labSum.LatestLabRunAt.IsZero() || runTS.After(labSum.LatestLabRunAt) {
+						labSum.LatestLabRunAt = runTS
+					}
+					pKey := fmt.Sprintf("%s@r%d", r.ProfileID, r.ProfileRevision)
+					if !seenProf[pKey] {
+						seenProf[pKey] = true
+						labSum.VerifiedProfiles = append(labSum.VerifiedProfiles, pKey)
+					}
+				} else {
+					labSum.StaleLabRunCount++
 				}
 			} else if r.SyntheticFixturePassed {
 				labSum.SyntheticOnlyCount++

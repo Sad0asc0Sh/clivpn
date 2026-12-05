@@ -31,6 +31,7 @@ type LabRuntimeArtifactRecord struct {
 	RevokedReason  string    `json:"revoked_reason,omitempty"`
 	RevokedAt      time.Time `json:"revoked_at,omitempty"`
 	VerifiedAt     time.Time `json:"verified_at"`
+	ExpiresAt      time.Time `json:"expires_at,omitempty"`
 	VerifiedBy     string    `json:"verified_by,omitempty"`
 	Notes          string    `json:"notes,omitempty"`
 }
@@ -193,6 +194,7 @@ func migrateMilestone4(db *sql.DB) error {
 			revoked_reason TEXT NOT NULL DEFAULT '',
 			revoked_at INTEGER NOT NULL DEFAULT 0,
 			verified_at INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL DEFAULT 0,
 			verified_by TEXT NOT NULL DEFAULT '',
 			notes TEXT NOT NULL DEFAULT ''
 		)`,
@@ -328,6 +330,11 @@ func migrateMilestone4(db *sql.DB) error {
 			return fmt.Errorf("milestone4 schema: %w", err)
 		}
 	}
+	if err := ensureColumns(db, "lab_runtime_artifacts", []colDef{
+		{name: "expires_at", ddl: "INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -340,23 +347,23 @@ func (s *Store) UpsertLabRuntimeArtifact(a LabRuntimeArtifactRecord) error {
 	_, err := s.db.Exec(`INSERT INTO lab_runtime_artifacts
 		(artifact_id,core_family,version,platform,arch,elf_machine,source_type,source_url,release_tag,
 		 binary_path,pinned_path,sha256,expected_sha256,file_size_bytes,verified,revoked,revoked_reason,revoked_at,
-		 verified_at,verified_by,notes)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		 verified_at,expires_at,verified_by,notes)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(artifact_id) DO UPDATE SET
 			pinned_path=excluded.pinned_path, verified=excluded.verified,
 			revoked=excluded.revoked, revoked_reason=excluded.revoked_reason, revoked_at=excluded.revoked_at,
-			verified_at=excluded.verified_at, verified_by=excluded.verified_by, notes=excluded.notes`,
+			verified_at=excluded.verified_at, expires_at=excluded.expires_at, verified_by=excluded.verified_by, notes=excluded.notes`,
 		a.ArtifactID, a.CoreFamily, a.Version, a.Platform, a.Arch, a.ELFMachine, a.SourceType,
 		a.SourceURL, a.ReleaseTag, a.BinaryPath, a.PinnedPath, a.SHA256, a.ExpectedSHA256,
 		a.FileSizeBytes, boolInt(a.Verified), boolInt(a.Revoked), a.RevokedReason, unixOrZero(a.RevokedAt),
-		unixOrZero(a.VerifiedAt), a.VerifiedBy, a.Notes)
+		unixOrZero(a.VerifiedAt), unixOrZero(a.ExpiresAt), a.VerifiedBy, a.Notes)
 	return err
 }
 
 func (s *Store) ListLabRuntimeArtifacts(includeRevoked bool) ([]LabRuntimeArtifactRecord, error) {
 	q := `SELECT artifact_id,core_family,version,platform,arch,elf_machine,source_type,source_url,release_tag,
 		binary_path,pinned_path,sha256,expected_sha256,file_size_bytes,verified,revoked,revoked_reason,revoked_at,
-		verified_at,verified_by,notes FROM lab_runtime_artifacts`
+		verified_at,expires_at,verified_by,notes FROM lab_runtime_artifacts`
 	if !includeRevoked {
 		q += ` WHERE revoked=0`
 	}
@@ -370,16 +377,17 @@ func (s *Store) ListLabRuntimeArtifacts(includeRevoked bool) ([]LabRuntimeArtifa
 	for rows.Next() {
 		var a LabRuntimeArtifactRecord
 		var ver, rev int
-		var revAt, verAt int64
+		var revAt, verAt, expAt int64
 		if err := rows.Scan(&a.ArtifactID, &a.CoreFamily, &a.Version, &a.Platform, &a.Arch, &a.ELFMachine,
 			&a.SourceType, &a.SourceURL, &a.ReleaseTag, &a.BinaryPath, &a.PinnedPath, &a.SHA256,
-			&a.ExpectedSHA256, &a.FileSizeBytes, &ver, &rev, &a.RevokedReason, &revAt, &verAt, &a.VerifiedBy, &a.Notes); err != nil {
+			&a.ExpectedSHA256, &a.FileSizeBytes, &ver, &rev, &a.RevokedReason, &revAt, &verAt, &expAt, &a.VerifiedBy, &a.Notes); err != nil {
 			return nil, err
 		}
 		a.Verified = ver == 1
 		a.Revoked = rev == 1
 		a.RevokedAt = timeFromUnix(revAt)
 		a.VerifiedAt = timeFromUnix(verAt)
+		a.ExpiresAt = timeFromUnix(expAt)
 		out = append(out, a)
 	}
 	return out, rows.Err()
