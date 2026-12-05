@@ -1,0 +1,38 @@
+services:
+  n8n:
+    # Pinned immutable digest for verified self-hosted compatibility (v1.95.3).
+    image: docker.n8n.io/n8nio/n8n:1.95.3@sha256:509c9138e88a94bc0a5396f1ce3d3040034206ef74c99b5a72128d95f8101adb
+    container_name: clivpn-n8n
+    restart: unless-stopped
+    user: "1000:1000"
+    ports:
+      - "127.0.0.1:5678:5678"
+    env_file:
+      - .env
+    environment:
+      N8N_LISTEN_ADDRESS: "0.0.0.0"
+      N8N_PORT: "5678"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "168"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./incident-notification.json:/templates/incident-notification.json:ro
+      - ./authorized-dns-recovery.json:/templates/authorized-dns-recovery.json:ro
+      - ./recovery-verification.json:/templates/recovery-verification.json:ro
+      - ./recovery-failure-report.json:/templates/recovery-failure-report.json:ro
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  n8n_data:
