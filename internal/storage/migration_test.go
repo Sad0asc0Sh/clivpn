@@ -681,3 +681,61 @@ func TestV160UpgradeToV170PreservesExistingDataAndAddsMilestone4Tables(t *testin
 		t.Fatalf("pre-upgrade laboratory_runs row lost across migration: %+v err=%v", gotRun, err)
 	}
 }
+
+func TestV170UpgradeToV180PreservesExistingDataAndAddsMilestone5Tables(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v170.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	if err := s.UpsertLabRuntimeArtifact(LabRuntimeArtifactRecord{
+		ArtifactID: "art-v170", CoreFamily: "xray-core", Version: "26.11.9", Platform: "linux", Arch: "amd64",
+		SourceType: "approved_upstream", SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ExpectedSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Verified: true,
+		VerifiedAt: now, ExpiresAt: now.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate pre-v1.8.0 (v1.7.0) by dropping Milestone 5 tables cleanly.
+	for _, tbl := range []string{
+		"orchestration_seen_nonces", "dns_record_locks", "automation_audit_events",
+		"automation_outbox", "workflow_executions", "dns_snapshots",
+		"automation_transitions", "automation_operations", "recovery_plans",
+		"service_incidents", "managed_dns_records", "service_endpoints",
+	} {
+		if _, err := s.db.Exec("DROP TABLE IF EXISTS " + tbl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("v1.7.0 -> v1.8.0 migration reopen failed: %v", err)
+	}
+	defer reopened.Close()
+
+	for _, tbl := range []string{
+		"service_endpoints", "managed_dns_records", "service_incidents", "recovery_plans",
+		"automation_operations", "automation_transitions", "dns_snapshots", "workflow_executions",
+		"automation_outbox", "automation_audit_events", "dns_record_locks", "orchestration_seen_nonces",
+	} {
+		cols, cerr := tableColumns(t, reopened, tbl)
+		if cerr != nil || len(cols) == 0 {
+			t.Fatalf("missing Milestone 5 table %s after migration: cols=%v err=%v", tbl, cols, cerr)
+		}
+	}
+	brCols, _ := tableColumns(t, reopened, "benchmark_results")
+	if !brCols["trust_level"] || !brCols["measurement_class"] {
+		t.Fatalf("benchmark_results missing M5 trust_level/measurement_class columns: %+v", brCols)
+	}
+	baCols, _ := tableColumns(t, reopened, "benchmark_aggregates")
+	if !baCols["path_classification"] || !baCols["trust_level"] {
+		t.Fatalf("benchmark_aggregates missing M5 path_classification/trust_level columns: %+v", baCols)
+	}
+	arts, err := reopened.ListLabRuntimeArtifacts(true)
+	if err != nil || len(arts) != 1 || arts[0].ArtifactID != "art-v170" {
+		t.Fatalf("pre-upgrade lab_runtime_artifacts row lost: %+v err=%v", arts, err)
+	}
+}

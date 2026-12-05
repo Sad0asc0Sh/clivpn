@@ -327,3 +327,32 @@ func VerifyCorroborationProof(jobID, leaseToken, instanceID, secret, proof strin
 	presented := strings.TrimSpace(proof)
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(presented)) == 1
 }
+
+// ComputeInboundTraversalProof produces an HMAC-SHA256 hex token binding a
+// benchmark job, inbound target, endpoint instance, and observed node egress
+// identity so endpoint Bearer authentication cannot masquerade as inbound traversal.
+func ComputeInboundTraversalProof(jobID, leaseToken, nodeID string, inboundID int, instanceID, egressHash, secret string) string {
+	jobID = strings.TrimSpace(jobID)
+	leaseToken = strings.TrimSpace(leaseToken)
+	nodeID = strings.TrimSpace(nodeID)
+	instanceID = strings.TrimSpace(instanceID)
+	egressHash = strings.TrimSpace(egressHash)
+	secret = strings.TrimSpace(secret)
+	if jobID == "" || leaseToken == "" || nodeID == "" || inboundID <= 0 || instanceID == "" || secret == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(fmt.Sprintf("traversal|%s|%s|%s|%d|%s|%s",
+		jobID, leaseToken, nodeID, inboundID, instanceID, egressHash)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyInboundTraversalProof validates an inbound traversal proof token in constant time.
+func VerifyInboundTraversalProof(jobID, leaseToken, nodeID string, inboundID int, instanceID, egressHash, secret, proof string) bool {
+	expected := ComputeInboundTraversalProof(jobID, leaseToken, nodeID, inboundID, instanceID, egressHash, secret)
+	if expected == "" {
+		return false
+	}
+	presented := strings.TrimSpace(proof)
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(presented)) == 1
+}

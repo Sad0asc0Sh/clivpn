@@ -167,13 +167,17 @@ func (r *Registry) AddInventory(inv CoreInventory) {
 }
 
 // RecordObservation records an observed capability state from a binary, panel,
-// or isolated laboratory run.
+// or isolated laboratory run. Observations require non-zero ExpiresAt and reject
+// future timestamps beyond 5 minutes skew.
 func (r *Registry) RecordObservation(obs CapabilityObservation) error {
 	if !obs.ObservedState.Valid() {
 		return fmt.Errorf("invalid observed_state %q", obs.ObservedState)
 	}
 	if strings.TrimSpace(obs.CapabilityID) == "" {
 		return fmt.Errorf("capability_id is required")
+	}
+	if obs.ExpiresAt.IsZero() {
+		return fmt.Errorf("expires_at is required for capability observation")
 	}
 	r.mu.Lock()
 	r.observations[obs.CapabilityID] = append(r.observations[obs.CapabilityID], obs)
@@ -330,6 +334,11 @@ func (r *Registry) LookupDefinition(id string) (CapabilityDefinition, bool) {
 // at now, strictly distinguishing upstream specification support, local binary
 // support, panel exposure, client compatibility, expiration, and conflicts.
 func (r *Registry) Evaluate(q EvaluationQuery, now time.Time) EvaluationResult {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
 	coreFam := NormalizeCore(string(q.CoreFamily))
 	proto := NormalizeProtocol(string(q.Protocol))
 	trans := NormalizeTransport(string(q.Transport))
@@ -353,6 +362,7 @@ func (r *Registry) Evaluate(q EvaluationQuery, now time.Time) EvaluationResult {
 	}
 	revokedMatch := false
 	revokedReason := ""
+	expiredArtMatch := false
 	hasActiveVerifiedArt := false
 	for _, art := range r.artifacts {
 		if art.Core != coreFam {
@@ -364,8 +374,10 @@ func (r *Registry) Evaluate(q EvaluationQuery, now time.Time) EvaluationResult {
 		if art.Revoked {
 			revokedMatch = true
 			revokedReason = art.RevokedReason
-		} else if art.UsableInLab() {
+		} else if art.UsableInLabAt(now) {
 			hasActiveVerifiedArt = true
+		} else if art.Verified && art.IsExpired(now) {
+			expiredArtMatch = true
 		}
 	}
 	r.mu.RUnlock()
@@ -385,9 +397,13 @@ func (r *Registry) Evaluate(q EvaluationQuery, now time.Time) EvaluationResult {
 	res.Definition = &defCopy
 	res.SpecState = def.SpecState
 
-	if !def.ExpiresAt.IsZero() && now.After(def.ExpiresAt) {
+	if def.ExpiresAt.IsZero() || !now.Before(def.ExpiresAt) {
 		res.ReasonCodes = append(res.ReasonCodes, "capability_definition_expired")
-		res.Limitations = append(res.Limitations, fmt.Sprintf("definition expired at %s", def.ExpiresAt.UTC().Format(time.RFC3339)))
+		if !def.ExpiresAt.IsZero() {
+			res.Limitations = append(res.Limitations, fmt.Sprintf("definition expired at %s", def.ExpiresAt.UTC().Format(time.RFC3339)))
+		} else {
+			res.Limitations = append(res.Limitations, "definition missing expiration timestamp")
+		}
 		res.EffectiveState = StateUnknown
 		return res
 	}
@@ -441,9 +457,13 @@ func (r *Registry) Evaluate(q EvaluationQuery, now time.Time) EvaluationResult {
 		}
 	}
 
-	// Check panel inventory exposure cleanly.
+	// Check panel inventory exposure cleanly (fail closed on missing/expired ExpiresAt).
 	for _, inv := range invs {
-		if inv.ComponentKind == "panel" && inv.Available && (inv.ExpiresAt.IsZero() || !now.After(inv.ExpiresAt)) {
+		if inv.ComponentKind == "panel" && inv.Available {
+			if inv.ExpiresAt.IsZero() || !now.Before(inv.ExpiresAt) {
+				res.ReasonCodes = append(res.ReasonCodes, "panel_inventory_expired")
+				continue
+			}
 			hasP := containsIgnoreCase(inv.ExposedProtocols, string(proto))
 			hasT := len(inv.ExposedTransports) == 0 || containsIgnoreCase(inv.ExposedTransports, string(trans))
 			if hasP && hasT {
@@ -455,11 +475,17 @@ func (r *Registry) Evaluate(q EvaluationQuery, now time.Time) EvaluationResult {
 		}
 	}
 
-	// Evaluate non-expired local/binary/lab observations and detect conflicts!
-	var sawSupported, sawUnsupported, sawExpiredOnly, sawBinaryVerified bool
+	// Evaluate non-expired, non-future local/binary/lab observations and detect conflicts!
+	var sawSupported, sawUnsupported, sawExpiredOnly, sawExpiredLab, sawBinaryVerified bool
 	for _, obs := range obsList {
-		if !obs.ExpiresAt.IsZero() && now.After(obs.ExpiresAt) {
+		if obs.ExpiresAt.IsZero() || !now.Before(obs.ExpiresAt) {
 			sawExpiredOnly = true
+			if obs.EvidenceSource == SourceLabValidation {
+				sawExpiredLab = true
+			}
+			continue
+		}
+		if !obs.ObservedAt.IsZero() && obs.ObservedAt.After(now.Add(5*time.Minute)) {
 			continue
 		}
 		if obs.CoreVersion != "" && q.CoreVersion != "" && obs.CoreVersion != q.CoreVersion {
@@ -483,10 +509,12 @@ func (r *Registry) Evaluate(q EvaluationQuery, now time.Time) EvaluationResult {
 		}
 	}
 
-	// Also check CoreInventory digests and availability for untrusted/missing binaries.
+	// Also check CoreInventory digests and availability for untrusted/missing/expired binaries.
+	var sawExpiredBinaryInv bool
 	for _, inv := range invs {
 		if inv.ComponentKind == "core_binary" && inv.CoreFamily == coreFam {
-			if !inv.ExpiresAt.IsZero() && now.After(inv.ExpiresAt) {
+			if inv.ExpiresAt.IsZero() || !now.Before(inv.ExpiresAt) {
+				sawExpiredBinaryInv = true
 				continue
 			}
 			if !inv.Available {
@@ -538,11 +566,20 @@ func (r *Registry) Evaluate(q EvaluationQuery, now time.Time) EvaluationResult {
 		res.ReasonCodes = append(res.ReasonCodes, reason)
 		return res
 	}
-	if sawExpiredOnly && res.MatchingObservations == 0 && !sawBinaryVerified {
+	if expiredArtMatch && !hasActiveVerifiedArt {
+		res.EffectiveState = StateUnknown
+		res.LocalCoreSupported = StateUnknown
+		res.ReasonCodes = append(res.ReasonCodes, "runtime_artifact_expired")
+		return res
+	}
+	if (sawExpiredOnly && res.MatchingObservations == 0 && !sawBinaryVerified) || (sawExpiredBinaryInv && !sawBinaryVerified && res.MatchingObservations == 0) {
 		res.EffectiveState = StateUnknown
 		res.LocalCoreSupported = StateUnknown
 		res.ReasonCodes = append(res.ReasonCodes, "capability_observation_expired")
 		return res
+	}
+	if sawExpiredLab && !res.LabValidated {
+		res.ReasonCodes = append(res.ReasonCodes, "lab_validation_observation_expired")
 	}
 
 	// Never promote upstream spec announcement alone to SUPPORTED unless local
@@ -617,6 +654,11 @@ func containsIgnoreCase(list []string, target string) bool {
 // for Xray-core and sing-box across documented protocols and transports without
 // inventing undocumented parameters or asserting local runtime availability.
 func DefaultRegistry(now time.Time) *Registry {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
 	reg := NewRegistry()
 	exp := now.Add(365 * 24 * time.Hour)
 

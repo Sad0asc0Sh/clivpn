@@ -46,6 +46,7 @@ func AggregateToMeasurement(a aggregate.Aggregate) optimizer.Measurement {
 		Transport:          a.Key.Transport,
 		Security:           a.Key.Security,
 		Source:             string(a.Key.EvidenceSource),
+		TrustLevel:         string(a.Key.TrustLevel),
 		WorkloadID:         a.Key.WorkloadID,
 		ASN:                a.Key.ASN,
 		ISP:                a.Key.ISPFamily,
@@ -87,12 +88,15 @@ func BuildPurposeEvidence(aggs []aggregate.Aggregate, inbounds []storage.Inbound
 		code := benchmark.ISPCodeForFamily(a.Key.ISPFamily)
 		fresh := a.Fresh && (a.ExpiresAt.IsZero() || !now.After(a.ExpiresAt))
 		out = append(out, optimizer.PurposeEvidence{
-			ID:                 id,
-			Title:              title,
-			ISPCode:            code,
-			EndpointID:         a.Key.EndpointID,
-			EvidenceSource:     string(a.Key.EvidenceSource),
-			Verified:           a.OperationalEligible && !a.Key.EvidenceSource.IsLab() && a.Key.EvidenceSource.IsOperationalEligible(),
+			ID:             id,
+			Title:          title,
+			ISPCode:        code,
+			EndpointID:     a.Key.EndpointID,
+			EvidenceSource: string(a.Key.EvidenceSource),
+			Verified: a.OperationalEligible &&
+				!a.Key.EvidenceSource.IsLab() &&
+				a.Key.EvidenceSource.IsOperationalEligible() &&
+				a.Key.PathClassification.EligibleForInboundOperational(),
 			Fresh:              fresh,
 			Attempts:           a.TotalAttempts,
 			IndependentAgents:  a.IndependentAgents,
@@ -289,6 +293,7 @@ func EvaluateExperiment(store *storage.Store, expID string, p optimizer.Policy, 
 		EndpointID:        defRec.EndpointID,
 		PolicyVersion:     defRec.PolicyVersion,
 		AllowProtocolDiff: defRec.AllowProtocolDiff,
+		AllowLabEvidence:  defRec.AllowLabEvidence,
 		Context:           ctxMeta,
 		Authenticated:     defRec.Status != "rejected" && defRec.Status != "cancelled",
 		CreatedBy:         defRec.CreatedBy,
@@ -305,7 +310,7 @@ func EvaluateExperiment(store *storage.Store, expID string, p optimizer.Policy, 
 	var baseRows, candRows []storage.BenchmarkResultRecord
 	for i := range rows {
 		r := rows[i]
-		if r.ValidationStatus == benchmark.ValidationRejected {
+		if r.Invalidated || r.ValidationStatus == benchmark.ValidationRejected || r.ValidationStatus == benchmark.ValidationFlagged || len(r.ValidationFlags) > 0 {
 			continue
 		}
 		isBase := r.ExperimentArm == def.BaselineArm || (r.ExperimentArm == "" && r.ConfigRevision == def.BaselineRevision)
@@ -346,11 +351,28 @@ func EvaluateExperiment(store *storage.Store, expID string, p optimizer.Policy, 
 	baseAggs := aggregate.Compute(baseRows, aggregate.DefaultOptions(), now)
 	candAggs := aggregate.Compute(candRows, aggregate.DefaultOptions(), now)
 	var bMeas, cMeas optimizer.Measurement
-	if len(baseAggs) > 0 {
-		bMeas = AggregateToMeasurement(baseAggs[0])
+	matchedAgg := false
+	bestRank := -1
+	for _, ba := range baseAggs {
+		for _, ca := range candAggs {
+			if ba.Key.PathClassification == ca.Key.PathClassification && ba.Key.TrustLevel == ca.Key.TrustLevel {
+				r := benchmark.TrustLevelRank(ba.Key.TrustLevel)
+				if !matchedAgg || r > bestRank {
+					bMeas = AggregateToMeasurement(ba)
+					cMeas = AggregateToMeasurement(ca)
+					bestRank = r
+					matchedAgg = true
+				}
+			}
+		}
 	}
-	if len(candAggs) > 0 {
-		cMeas = AggregateToMeasurement(candAggs[0])
+	if !matchedAgg {
+		if len(baseAggs) > 0 {
+			bMeas = AggregateToMeasurement(baseAggs[0])
+		}
+		if len(candAggs) > 0 {
+			cMeas = AggregateToMeasurement(candAggs[0])
+		}
 	}
 
 	sum := experiment.Evaluate(def, pairs, bMeas, cMeas, p, now)

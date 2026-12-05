@@ -28,7 +28,19 @@ const (
 	defaultDiscoveryTimeout = 5 * time.Second
 	maxDiscoveryTimeout     = 15 * time.Second
 	maxVersionOutputBytes   = 64 << 10
+	defaultDiscoveryTTL     = 24 * time.Hour
+	maxDiscoveryTTL         = 168 * time.Hour
 )
+
+func clampDiscoveryTTL(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return defaultDiscoveryTTL
+	}
+	if ttl > maxDiscoveryTTL {
+		return maxDiscoveryTTL
+	}
+	return ttl
+}
 
 // BinarySpec specifies an explicitly approved local core binary to inspect
 // read-only. Auto-downloading or arbitrary shell arguments are strictly forbidden.
@@ -109,6 +121,15 @@ func ParseCoreVersion(core CoreFamily, output string) (string, bool) {
 // SHA-256 verification and a bounded predefined `<core> version` invocation.
 // Missing binaries are reported as Available=false cleanly without auto-download.
 func DiscoverBinary(ctx context.Context, spec BinarySpec, timeout time.Duration, now time.Time) (CoreInventory, error) {
+	return DiscoverBinaryWithTTL(ctx, spec, timeout, defaultDiscoveryTTL, now)
+}
+
+// DiscoverBinaryWithTTL behaves like DiscoverBinary with an explicit cache TTL.
+func DiscoverBinaryWithTTL(ctx context.Context, spec BinarySpec, timeout, ttl time.Duration, now time.Time) (CoreInventory, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ttl = clampDiscoveryTTL(ttl)
 	core := NormalizeCore(string(spec.CoreFamily))
 	inv := CoreInventory{
 		InventoryID:        fmt.Sprintf("core_binary:%s", core),
@@ -118,7 +139,7 @@ func DiscoverBinary(ctx context.Context, spec BinarySpec, timeout time.Duration,
 		EvidenceSource:     SourceLocalBinary,
 		VerificationMethod: "bounded_version_exec",
 		DiscoveredAt:       now.UTC(),
-		ExpiresAt:          now.UTC().Add(24 * time.Hour),
+		ExpiresAt:          now.UTC().Add(ttl),
 	}
 
 	cleaned, err := validateBinaryPath(spec.Path)
@@ -156,7 +177,9 @@ func DiscoverBinary(ctx context.Context, spec BinarySpec, timeout time.Duration,
 		}
 		inv.DigestVerified = true
 	} else {
-		inv.DigestVerified = true
+		// Without an explicit expected SHA-256, do not falsely claim digest verification.
+		inv.DigestVerified = false
+		inv.VerificationMethod = "hash_recorded_unpinned"
 	}
 
 	args, err := predefinedVersionArgs(core)
@@ -255,6 +278,15 @@ type PanelMetadataReader interface {
 // DiscoverPanel queries reader read-only and returns a CoreInventory record
 // documenting which protocols/transports and MCP tools the panel exposes.
 func DiscoverPanel(ctx context.Context, reader PanelMetadataReader, now time.Time) (CoreInventory, error) {
+	return DiscoverPanelWithTTL(ctx, reader, defaultDiscoveryTTL, now)
+}
+
+// DiscoverPanelWithTTL behaves like DiscoverPanel with an explicit cache TTL.
+func DiscoverPanelWithTTL(ctx context.Context, reader PanelMetadataReader, ttl time.Duration, now time.Time) (CoreInventory, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ttl = clampDiscoveryTTL(ttl)
 	inv := CoreInventory{
 		InventoryID:        "panel:3x-ui",
 		ComponentKind:      "panel",
@@ -263,7 +295,7 @@ func DiscoverPanel(ctx context.Context, reader PanelMetadataReader, now time.Tim
 		EvidenceSource:     SourcePanelAPI,
 		VerificationMethod: "panel_readonly_list",
 		DiscoveredAt:       now.UTC(),
-		ExpiresAt:          now.UTC().Add(24 * time.Hour),
+		ExpiresAt:          now.UTC().Add(ttl),
 	}
 	if reader == nil {
 		inv.Available = false

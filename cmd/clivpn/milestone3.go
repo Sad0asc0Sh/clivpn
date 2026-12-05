@@ -125,6 +125,33 @@ func buildRegistryFromStore(st *storage.Store, now time.Time) (*capability.Regis
 			ExpiresAt:          o.ExpiresAt,
 		})
 	}
+	if arts, aerr := st.ListLabRuntimeArtifacts(true); aerr == nil {
+		for _, a := range arts {
+			_ = reg.RegisterRuntimeArtifact(capability.RuntimeArtifact{
+				ArtifactID:     a.ArtifactID,
+				Core:           capability.NormalizeCore(a.CoreFamily),
+				Version:        a.Version,
+				Platform:       a.Platform,
+				Arch:           a.Arch,
+				ELFMachine:     a.ELFMachine,
+				SourceType:     a.SourceType,
+				SourceURL:      a.SourceURL,
+				ReleaseTag:     a.ReleaseTag,
+				BinaryPath:     a.BinaryPath,
+				PinnedPath:     a.PinnedPath,
+				SHA256:         a.SHA256,
+				ExpectedSHA256: a.ExpectedSHA256,
+				FileSizeBytes:  a.FileSizeBytes,
+				Verified:       a.Verified,
+				Revoked:        a.Revoked,
+				RevokedReason:  a.RevokedReason,
+				RevokedAt:      a.RevokedAt,
+				VerifiedAt:     a.VerifiedAt,
+				ExpiresAt:      a.ExpiresAt,
+				VerifiedBy:     a.VerifiedBy,
+			})
+		}
+	}
 	return reg, nil
 }
 
@@ -213,7 +240,8 @@ func runAIOCapability(out io.Writer, args []string) error {
 				}
 			} else {
 				var derr error
-				inv, derr = capability.DiscoverBinary(ctx, spec, time.Duration(cfg.Capability.DiscoveryTimeoutSeconds)*time.Second, now)
+				cacheTTL := time.Duration(cfg.Capability.CacheTTLHours) * time.Hour
+				inv, derr = capability.DiscoverBinaryWithTTL(ctx, spec, time.Duration(cfg.Capability.DiscoveryTimeoutSeconds)*time.Second, cacheTTL, now)
 				if derr != nil && inv.UnavailableReason == "" {
 					inv.UnavailableReason = derr.Error()
 				}
@@ -222,7 +250,7 @@ func runAIOCapability(out io.Writer, args []string) error {
 			reg.AddInventory(inv)
 			_ = st.UpsertCoreInventory(coreInventoryToRecord(inv))
 		}
-		panelInv, perr := capability.DiscoverPanel(ctx, panelMetadataAdapter{cfg: cfg.Panel}, now)
+		panelInv, perr := capability.DiscoverPanelWithTTL(ctx, panelMetadataAdapter{cfg: cfg.Panel}, time.Duration(cfg.Capability.CacheTTLHours)*time.Hour, now)
 		if perr != nil && panelInv.UnavailableReason == "" {
 			panelInv.UnavailableReason = perr.Error()
 		}
@@ -764,6 +792,10 @@ func runAIOLab(out io.Writer, args []string) error {
 			ConfigDigest:           runRes.ConfigDigest,
 			Status:                 string(runRes.Status),
 			ExecutionKind:          string(runRes.ExecutionKind),
+			IsolationBackend:       runRes.IsolationBackend,
+			RendererVersion:        runRes.RendererVersion,
+			ServerConfigSHA256:     runRes.ServerConfigSHA256,
+			ClientConfigSHA256:     runRes.ClientConfigSHA256,
 			CoreFamily:             string(runRes.CoreFamily),
 			CoreVersion:            runRes.CoreVersion,
 			CoreBinarySHA256:       runRes.CoreBinarySHA256,
@@ -773,6 +805,7 @@ func runAIOLab(out io.Writer, args []string) error {
 			OperationalEligible:    false,
 			DeploymentApproved:     false,
 			CleanupVerified:        runRes.CleanupVerified,
+			FailureCategory:        runRes.FailureCategory,
 			FailureReason:          runRes.FailureReason,
 			Details:                runRes.Details,
 			StartedAt:              runRes.StartedAt,
@@ -781,7 +814,7 @@ func runAIOLab(out io.Writer, args []string) error {
 			Stages:                 stages,
 		})
 		persistLabM4Details(st, runRes, now)
-		if runErr == nil && (runRes.RealRuntimeValidated || runRes.SyntheticFixturePassed) {
+		if runErr == nil && runRes.RealRuntimeValidated {
 			_ = st.UpdateLabProfileRevisionStatus(rev.ProfileID, rev.Revision, string(profile.StatusLabValidated), now)
 		}
 		if *asJSON {

@@ -68,7 +68,7 @@ func TestApprovedUpstreamCatalogAndArtifactVerification(t *testing.T) {
 		VerifiedBy:     "ci-verifier",
 		Now:            now,
 	})
-	if err != nil || !art.Verified || !art.UsableInLab() || art.SHA256 != elfSum {
+	if err != nil || !art.Verified || !art.UsableInLabAt(now) || art.SHA256 != elfSum || art.ExpiresAt.IsZero() {
 		t.Fatalf("expected valid ELF64 artifact to verify cleanly, got art=%+v err=%v", art, err)
 	}
 
@@ -152,7 +152,7 @@ func TestRegistryRevocationInvalidatesPriorObservations(t *testing.T) {
 	art := RuntimeArtifact{
 		ArtifactID: "art_test_xray", Core: CoreXray, Version: "26.11.9", Platform: "linux", Arch: "amd64",
 		SourceType: ArtifactSourceApprovedUpstream, BinaryPath: "/opt/xray", SHA256: sha, ExpectedSHA256: sha,
-		Verified: true, VerifiedAt: now,
+		Verified: true, VerifiedAt: now, ExpiresAt: now.Add(24 * time.Hour),
 	}
 	if err := reg.RegisterRuntimeArtifact(art); err != nil {
 		t.Fatalf("RegisterRuntimeArtifact: %v", err)

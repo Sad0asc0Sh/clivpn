@@ -32,7 +32,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.7.0"
+var version = "v1.8.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -40,8 +40,21 @@ func main() {
 		return
 	}
 	cmd := os.Args[1]
-	if cmd == "lab-probe" {
+	switch cmd {
+	case "lab-probe":
 		exitOnErr(runLabProbeCLI(os.Stdout, os.Args[2:]))
+		return
+	case "automation":
+		exitOnErr(runAutomationCLI(os.Stdout, os.Args[2:]))
+		return
+	case "incidents":
+		exitOnErr(runIncidentsCLI(os.Stdout, os.Args[2:]))
+		return
+	case "dns":
+		exitOnErr(runDNSCLI(os.Stdout, os.Args[2:]))
+		return
+	case "n8n":
+		exitOnErr(runN8NCLI(os.Stdout, os.Args[2:]))
 		return
 	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
@@ -208,6 +221,10 @@ Usage:
   clivpn aio agent <subcmd>            Benchmark agents: register|list|rotate|revoke
   clivpn aio endpoint <subcmd>         Benchmark endpoints: add|list|serve
   clivpn aio experiment <subcmd>       Controlled A/B trials: create|evaluate|list
+  clivpn automation <subcmd>           Recovery automation: status|mode|pause|resume|freeze|unfreeze|approve|reject|rollback|reconcile
+  clivpn incidents <subcmd>            Unified incidents: list|show|report [--json]
+  clivpn dns <subcmd>                  Managed DNS recovery: status|endpoints|records|verify|register-endpoint
+  clivpn n8n <subcmd>                  Self-hosted n8n: status|validate|workflows|outbox
   clivpn tune check                    Check kernel BBR/fq/Upload-buffer tuning
   clivpn tune apply [--yes]            Apply safe Direct & Upload sysctl tuning
   clivpn tune rollback                 Restore pre-clivpn sysctl backup

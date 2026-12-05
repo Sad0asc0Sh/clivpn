@@ -372,7 +372,7 @@ optimizer:
 
 func TestMilestone4BoundedLabConfigAndUnsafeBackendRejection(t *testing.T) {
 	def := Default()
-	if def.Lab.Backend != "auto" || def.Lab.ContainerImage != "alpine:3.21" || def.Lab.MemoryLimitMB != 128 || def.Lab.PIDsLimit != 64 || def.Lab.MaxQueuedJobs != 32 || def.Lab.DailyBudgetMB != 512 {
+	if def.Lab.Backend != "auto" || def.Lab.ContainerImage != DefaultPinnedLabImage || def.Lab.MemoryLimitMB != 128 || def.Lab.PIDsLimit != 64 || def.Lab.MaxQueuedJobs != 32 || def.Lab.DailyBudgetMB != 512 {
 		t.Fatalf("unexpected M4 Lab defaults: %+v", def.Lab)
 	}
 	p := filepath.Join(t.TempDir(), "m4.yaml")
@@ -381,11 +381,13 @@ lab:
   enabled: true
   backend: host
   allow_production_access: true
+  cpu_limit: "8.0"
   memory_limit_mb: 99999
   pids_limit: 99999
   max_queued_jobs: 99999
   daily_budget_mb: 99999
 optimizer:
+  mode: active
   auto_apply: true
 `
 	if err := os.WriteFile(p, []byte(y), 0o600); err != nil {
@@ -395,11 +397,77 @@ optimizer:
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if got.Lab.Backend != "unavailable" || got.Lab.AllowProductionAccess || got.Optimizer.AutoApply {
-		t.Fatalf("unsafe backend or auto_apply not clamped cleanly: backend=%q allowProd=%v autoApply=%v",
-			got.Lab.Backend, got.Lab.AllowProductionAccess, got.Optimizer.AutoApply)
+	if got.Lab.Backend != "unavailable" || got.Lab.AllowProductionAccess || got.Optimizer.AutoApply || got.Optimizer.Mode != "shadow" {
+		t.Fatalf("unsafe backend or optimizer mode not clamped cleanly: backend=%q allowProd=%v mode=%q autoApply=%v",
+			got.Lab.Backend, got.Lab.AllowProductionAccess, got.Optimizer.Mode, got.Optimizer.AutoApply)
 	}
-	if got.Lab.MemoryLimitMB != 1024 || got.Lab.PIDsLimit != 256 || got.Lab.MaxQueuedJobs != 128 || got.Lab.DailyBudgetMB != 4096 {
+	if got.Lab.MemoryLimitMB != 512 || got.Lab.PIDsLimit != 256 || got.Lab.MaxQueuedJobs != 64 || got.Lab.DailyBudgetMB != 2048 || got.Lab.CPULimit != "2.0" {
 		t.Fatalf("M4 resource bounds not clamped: %+v", got.Lab)
+	}
+
+	unpinnedPath := filepath.Join(t.TempDir(), "m4_unpinned.yaml")
+	if err := os.WriteFile(unpinnedPath, []byte("mode: panel\nlab:\n  container_image: alpine:3.21\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(unpinnedPath); err == nil {
+		t.Fatal("expected unpinned mutable lab.container_image tag to be rejected")
+	}
+}
+
+func TestMilestone5ConfigSafetyInvariantsAndValidation(t *testing.T) {
+	def := Default()
+	if def.Automation.Enabled || def.Automation.Mode != "shadow" || def.Automation.AllowSubscriptionRewrite {
+		t.Fatalf("unsafe M5 automation defaults: %+v", def.Automation)
+	}
+	if def.DNSManager.Enabled || def.DNSManager.Provider != "" || def.DNSManager.AllowWildcardPerms {
+		t.Fatalf("unsafe M5 DNS defaults (must not assume provider): %+v", def.DNSManager)
+	}
+	if def.N8N.Enabled || !def.N8N.RequireSignedCallbacks {
+		t.Fatalf("unsafe M5 n8n defaults: %+v", def.N8N)
+	}
+
+	p := filepath.Join(t.TempDir(), "m5.yaml")
+	y := `mode: panel
+automation:
+  mode: approval
+  allow_subscription_rewrite: true
+  max_concurrent_operations: 99
+  max_approved_alternates: 99
+dns_manager:
+  provider: Cloudflare
+  allowed_zones: ["Example.COM."]
+  allow_wildcard_perms: true
+n8n:
+  base_url: https://n8n.example.com
+  require_signed_callbacks: false
+`
+	if err := os.WriteFile(p, []byte(y), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.Automation.AllowSubscriptionRewrite || got.DNSManager.AllowWildcardPerms || !got.N8N.RequireSignedCallbacks {
+		t.Fatalf("M5 safety invariants were not forced: auto=%v dns=%v n8n=%v",
+			got.Automation.AllowSubscriptionRewrite, got.DNSManager.AllowWildcardPerms, got.N8N.RequireSignedCallbacks)
+	}
+	if got.Automation.MaxConcurrentOperations != 4 || got.Automation.MaxApprovedAlternates != 3 || got.DNSManager.AllowedZones[0] != "example.com" {
+		t.Fatalf("unexpected M5 clamping/normalization: auto=%+v dns=%+v", got.Automation, got.DNSManager)
+	}
+
+	// Reject controlled_auto without explicit administrator authorization, wildcard zone, and non-HTTPS remote n8n.
+	for name, badYAML := range map[string]string{
+		"controlled_auto_unauth": "mode: panel\nautomation:\n  mode: controlled_auto\n",
+		"wildcard_zone":          "mode: panel\ndns_manager:\n  allowed_zones: [\"*.example.com\"]\n",
+		"insecure_remote_n8n":    "mode: panel\nn8n:\n  base_url: http://n8n.example.com:5678\n  allow_insecure_loopback: true\n",
+	} {
+		bp := filepath.Join(t.TempDir(), name+".yaml")
+		if err := os.WriteFile(bp, []byte(badYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(bp); err == nil {
+			t.Fatalf("expected invalid M5 config %q to be rejected", name)
+		}
 	}
 }

@@ -16,16 +16,19 @@ import (
 
 	"clivpn/internal/ai"
 	"clivpn/internal/analyzer"
+	"clivpn/internal/automation"
 	"clivpn/internal/benchmark"
 	"clivpn/internal/benchmark/aggregate"
 	"clivpn/internal/benchmark/evidence"
 	"clivpn/internal/benchmark/scheduler"
 	"clivpn/internal/collector"
 	"clivpn/internal/config"
+	"clivpn/internal/dnsmanager"
 	"clivpn/internal/doctor"
 	"clivpn/internal/geoip"
 	"clivpn/internal/mcp"
 	"clivpn/internal/notify"
+	"clivpn/internal/orchestration"
 	"clivpn/internal/remediate"
 	"clivpn/internal/storage"
 	"clivpn/internal/subproxy"
@@ -145,7 +148,7 @@ func PanelExternalURL(cfg *config.Config) string {
 // RunPanel runs the master-panel daemon. The optional version is displayed in
 // the Telegram dashboard and defaults to the current release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.6.0"
+	panelVersion := "v1.8.0"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}
@@ -291,27 +294,153 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		fmt.Println("smart sub proxy listening on", cfg.SubProxy.ListenAddr)
 	}
 
+	advisor := ai.New(ai.Config{
+		Enabled: cfg.AI.Enabled, APIBaseURL: cfg.AI.APIBaseURL, APIKey: cfg.AI.APIKey,
+		Model: cfg.AI.Model, Language: cfg.AI.Language, ProxyURL: cfg.AI.ProxyURL,
+	}, nil)
+
+	// --- Milestone 5: intelligent service recovery, scoped DNS failover & self-hosted n8n ---
+	var (
+		dnsEng    *dnsmanager.Engine
+		n8nClient *orchestration.Client
+	)
+	if cfg.DNSManager.Enabled {
+		var dnsProv dnsmanager.Provider
+		switch strings.ToLower(strings.TrimSpace(cfg.DNSManager.Provider)) {
+		case "mock":
+			mp := dnsmanager.NewMockProvider(cfg.DNSManager.AllowedZones)
+			if recs, rerr := store.ListManagedDNSRecords(); rerr == nil {
+				for _, r := range recs {
+					mp.SeedRecord(dnsmanager.DNSRecord{
+						ID: r.ProviderRecordID, Zone: r.Zone, Name: r.Name, Type: r.RecordType,
+						Content: r.Content, TTL: r.TTL, Proxied: r.Proxied, OwnerTag: r.OwnerTag,
+					})
+				}
+			}
+			dnsProv = mp
+		case "cloudflare":
+			cf, cerr := dnsmanager.NewCloudflareProvider(dnsmanager.CloudflareConfig{
+				BaseURL:               cfg.DNSManager.APIBaseURL,
+				APIToken:              cfg.DNSManager.APIToken,
+				APITokenEnv:           cfg.DNSManager.APITokenEnv,
+				APITokenFile:          cfg.DNSManager.APITokenFile,
+				AllowedZones:          cfg.DNSManager.AllowedZones,
+				OwnerTag:              cfg.DNSManager.ManagedRecordOwner,
+				AllowInsecureLoopback: cfg.DNSManager.AllowInsecureLoopback,
+				Timeout:               time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
+			})
+			if cerr != nil {
+				fmt.Fprintf(os.Stderr, "warning: dnsmanager cloudflare init failed (healthy services unaffected): %v\n", cerr)
+			} else {
+				dnsProv = cf
+			}
+		}
+		if dnsProv != nil {
+			var authVer dnsmanager.AuthoritativeVerifier
+			if len(cfg.DNSManager.AuthoritativeResolvers) > 0 || cfg.DNSManager.Provider == "cloudflare" {
+				authVer = &dnsmanager.NetAuthoritativeVerifier{Resolvers: cfg.DNSManager.AuthoritativeResolvers}
+			}
+			snapKey := cfg.Automation.SnapshotKeyPath
+			if snapKey == "" {
+				snapKey = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "dns_snapshot.key")
+			}
+			dnsEng = dnsmanager.NewEngine(store, dnsProv, authVer,
+				&dnsmanager.HTTPServiceHealthChecker{Timeout: time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second, UseTLS: true},
+				func() (bool, string, error) {
+					p1, _ := store.Setting(automation.SettingAutomationPaused)
+					p2, _ := store.Setting(automation.SettingDNSPaused)
+					if p1 == "true" || p2 == "true" {
+						return true, "paused via persistent operator control", nil
+					}
+					return false, "", nil
+				},
+				dnsmanager.EngineConfig{
+					Enabled:                    cfg.DNSManager.Enabled,
+					AllowedZones:               cfg.DNSManager.AllowedZones,
+					ManagedRecordOwner:         cfg.DNSManager.ManagedRecordOwner,
+					SnapshotKeyPath:            snapKey,
+					LockLeaseDuration:          time.Duration(cfg.DNSManager.LockLeaseSeconds) * time.Second,
+					LockAcquireTimeout:         time.Duration(cfg.DNSManager.LockAcquireTimeoutSeconds) * time.Second,
+					VerifyTimeout:              time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
+					AllowSubdomainProvisioning: cfg.Automation.AllowSubdomainProvisioning,
+				}, nil)
+		}
+	}
+
+	if cfg.N8N.Enabled {
+		c, nerr := orchestration.NewClient(cfg.N8N, store, nil)
+		if nerr != nil {
+			fmt.Fprintf(os.Stderr, "warning: n8n client init failed (healthy services unaffected): %v\n", nerr)
+		} else {
+			n8nClient = c
+		}
+	}
+
+	orch := automation.NewOrchestrator(cfg, store, dnsEng, n8nClient, advisor, nil, nil)
+	orch.SetNodeStatusProvider(func() []automation.NodeStatusSnapshot {
+		nodes, _ := store.Nodes()
+		out := make([]automation.NodeStatusSnapshot, 0, len(nodes))
+		for _, n := range nodes {
+			out = append(out, automation.NodeStatusSnapshot{
+				NodeID:   n.ID,
+				Online:   n.Online,
+				Degraded: !n.Online,
+			})
+		}
+		return out
+	})
+
+	if cfg.Automation.Enabled && dnsEng != nil {
+		if rerr := orch.Reconcile(ctx); rerr != nil {
+			fmt.Fprintf(os.Stderr, "warning: automation startup reconciliation: %v\n", rerr)
+		}
+	}
+
+	if n8nClient != nil && cfg.N8N.Enabled && strings.TrimSpace(cfg.N8N.CallbackListen) != "" {
+		cbHandler := orchestration.NewCallbackHandler(cfg.N8N, store, n8nClient, orch.HandleN8NCallback, nil)
+		if cbSrv, hasTLS, cerr := orchestration.NewCallbackHTTPServer(cfg.N8N, cbHandler); cerr != nil {
+			fmt.Fprintf(os.Stderr, "warning: n8n callback listener disabled (%v)\n", cerr)
+		} else {
+			go func() {
+				var serr error
+				if hasTLS {
+					serr = cbSrv.ListenAndServeTLS(cfg.N8N.CallbackTLSCert, cfg.N8N.CallbackTLSKey)
+				} else {
+					serr = cbSrv.ListenAndServe()
+				}
+				if serr != nil && serr != http.ErrServerClosed {
+					fmt.Fprintf(os.Stderr, "n8n callback server: %v\n", serr)
+				}
+			}()
+			defer cbSrv.Close()
+		}
+	}
+
 	// --- Phase 5: outbound-only interactive Telegram control panel ---
 	if cfg.TelegramBotEnabled() {
-		mc := mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
-		engine := remediate.New(store, mc, cfg.Remediation)
-		advisor := ai.New(ai.Config{
-			Enabled: cfg.AI.Enabled, APIBaseURL: cfg.AI.APIBaseURL, APIKey: cfg.AI.APIKey,
-			Model: cfg.AI.Model, Language: cfg.AI.Language, ProxyURL: cfg.AI.ProxyURL,
-		}, nil)
 		botCfg := tgbot.FromConfig(cfg)
 		botCfg.Version = panelVersion
 		bot, botErr := tgbot.New(botCfg, tgbot.Dependencies{
 			Store:            store,
-			Remediation:      engine,
+			Remediation:      recoveryEngine,
 			Advisor:          advisor,
 			AIInput:          func() (ai.Input, error) { return BuildAIInput(store, time.Hour), nil },
 			BenchmarkConfig:  cfg.Benchmark,
 			BenchmarkStop:    benchSched.StopActiveJobs,
 			CapabilityConfig: cfg.Capability,
 			LabConfig:        cfg.Lab,
-			Doctor:           func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
-			Sync:             syncNow,
+			Automation:       orch,
+			AutomationConfig: cfg.Automation,
+			DNSConfig:        cfg.DNSManager,
+			N8NConfig:        cfg.N8N,
+			N8NHealth: func(cctx context.Context) orchestration.OrchestrationHealth {
+				if n8nClient == nil {
+					return orchestration.OrchestrationHealth{Enabled: cfg.N8N.Enabled}
+				}
+				return n8nClient.HealthCheck(cctx)
+			},
+			Doctor: func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
+			Sync:   syncNow,
 			MCPStatus: func(ctx context.Context) string {
 				statusClient := mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
 				if _, err := statusClient.Initialize(ctx); err != nil {
@@ -359,12 +488,38 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		_ = store.PruneMilestone3(cfg.Lab.RetentionDays, time.Now().UTC())
 		_ = store.PruneMilestone4(cfg.Lab.RetentionDays, time.Now().UTC())
 	}
+	if cfg.Automation.RetentionDays > 0 {
+		_ = store.PruneMilestone5(cfg.Automation.RetentionDays, time.Now().UTC())
+	}
 	_, _ = store.RecoverInterruptedLabJobs(time.Now().UTC())
+
+	probeInterval := time.Duration(cfg.Automation.ProbeIntervalSeconds) * time.Second
+	if probeInterval <= 0 {
+		probeInterval = 60 * time.Second
+	}
+	autoTick := time.NewTicker(probeInterval)
+	defer autoTick.Stop()
+	outboxInterval := time.Duration(cfg.N8N.OutboxPollSeconds) * time.Second
+	if outboxInterval <= 0 {
+		outboxInterval = 15 * time.Second
+	}
+	outboxTick := time.NewTicker(outboxInterval)
+	defer outboxTick.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-autoTick.C:
+			if cfg.Automation.Enabled {
+				if _, aerr := orch.RunCycle(ctx); aerr != nil {
+					fmt.Fprintf(os.Stderr, "automation cycle: %v\n", aerr)
+				}
+			}
+		case <-outboxTick.C:
+			if n8nClient != nil && cfg.N8N.Enabled {
+				_, _, _, _ = n8nClient.ProcessOutboxOnce(ctx, 10)
+			}
 		case <-analyzeTick.C:
 			RunAnalysis(store, az, notifier)
 		case <-digestTick.C:
@@ -394,6 +549,9 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			if cfg.Lab.RetentionDays > 0 {
 				_ = store.PruneMilestone3(cfg.Lab.RetentionDays, time.Now().UTC())
 				_ = store.PruneMilestone4(cfg.Lab.RetentionDays, time.Now().UTC())
+			}
+			if cfg.Automation.RetentionDays > 0 {
+				_ = store.PruneMilestone5(cfg.Automation.RetentionDays, time.Now().UTC())
 			}
 		}
 	}
@@ -656,7 +814,11 @@ func enrichAIInputWithMilestone3(store *storage.Store, in *ai.Input) {
 		if len(revs) > 0 {
 			cs.RegistryRevision = revs[0].RevisionID
 		}
+		now := time.Now().UTC()
 		for _, inv := range invs {
+			if inv.ExpiresAt.IsZero() || !now.Before(inv.ExpiresAt) {
+				continue
+			}
 			if inv.ComponentKind == "panel" && inv.Available {
 				cs.PanelAvailable = true
 			}

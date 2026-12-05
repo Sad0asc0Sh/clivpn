@@ -183,6 +183,7 @@ type RunResult struct {
 	RegistryRevision       string                      `json:"registry_revision,omitempty"`
 	RealRuntimeValidated   bool                        `json:"real_runtime_validated"`
 	SyntheticFixturePassed bool                        `json:"synthetic_fixture_passed"`
+	MeasurementClass       benchmark.MeasurementClass  `json:"measurement_class,omitempty"`
 	OperationalEligible    bool                        `json:"operational_eligible"`
 	DeploymentApproved     bool                        `json:"deployment_approved"`
 	ValidationStages       []StageResult               `json:"validation_stages"`

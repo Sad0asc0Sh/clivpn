@@ -4,6 +4,9 @@ package config
 
 import (
 	"fmt"
+	"math"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,10 +21,11 @@ import (
 
 // Default paths (overridable via config or XUI_INSIGHT_CONFIG env).
 const (
-	DefaultConfigPath = "/etc/clivpn/config.yaml"
-	DefaultDBPath     = "/var/lib/clivpn/clivpn.db"
-	DefaultGeoIPDir   = "/var/lib/clivpn/geoip"
-	DefaultListen     = ":8443"
+	DefaultConfigPath     = "/etc/clivpn/config.yaml"
+	DefaultDBPath         = "/var/lib/clivpn/clivpn.db"
+	DefaultGeoIPDir       = "/var/lib/clivpn/geoip"
+	DefaultListen         = ":8443"
+	DefaultPinnedLabImage = "alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
 )
 
 type PanelConfig struct {
@@ -184,6 +188,75 @@ type LabConfig struct {
 	RetentionDays         int    `yaml:"retention_days"`
 }
 
+// AutomationConfig controls Milestone 5 incident detection, policy engine,
+// and bounded recovery automation. Disabled and defaulted to shadow mode.
+type AutomationConfig struct {
+	Enabled                    bool     `yaml:"enabled"`
+	Mode                       string   `yaml:"mode"` // monitor | shadow | approval | controlled_auto
+	ControlledAutoAuthorizedBy string   `yaml:"controlled_auto_authorized_by,omitempty"`
+	ConfirmWindows             int      `yaml:"confirm_windows"`
+	MinIndependentObservations int      `yaml:"min_independent_observations"`
+	MaxEvidenceAgeSeconds      int      `yaml:"max_evidence_age_seconds"`
+	RecoveryCheckWindows       int      `yaml:"recovery_check_windows"`
+	PlanTTLSeconds             int      `yaml:"plan_ttl_seconds"`
+	CooldownSeconds            int      `yaml:"cooldown_seconds"`
+	OscillationWindowSeconds   int      `yaml:"oscillation_window_seconds"`
+	MaxActionsPerWindow        int      `yaml:"max_actions_per_window"`
+	MaxRetriesPerIncident      int      `yaml:"max_retries_per_incident"`
+	MaxConcurrentOperations    int      `yaml:"max_concurrent_operations"`
+	ProbeIntervalSeconds       int      `yaml:"probe_interval_seconds"`
+	RetentionDays              int      `yaml:"retention_days"`
+	AllowlistedActions         []string `yaml:"allowlisted_actions,omitempty"`
+	AllowSubdomainProvisioning bool     `yaml:"allow_subdomain_provisioning"`
+	MaxApprovedAlternates      int      `yaml:"max_approved_alternates"`
+	AllowSubscriptionRewrite   bool     `yaml:"allow_subscription_rewrite"` // always forced false
+	SnapshotKeyPath            string   `yaml:"snapshot_key_path,omitempty"`
+}
+
+// DNSManagerConfig controls Milestone 5 zone-restricted DNS recovery.
+type DNSManagerConfig struct {
+	Enabled                   bool     `yaml:"enabled"`
+	Provider                  string   `yaml:"provider"` // "" | "mock" | "cloudflare" (never assumed)
+	AllowedZones              []string `yaml:"allowed_zones,omitempty"`
+	ManagedRecordOwner        string   `yaml:"managed_record_owner"`
+	APIToken                  string   `yaml:"api_token,omitempty" json:"-"`
+	APITokenEnv               string   `yaml:"api_token_env,omitempty"`
+	APITokenFile              string   `yaml:"api_token_file,omitempty"`
+	APIBaseURL                string   `yaml:"api_base_url,omitempty"`
+	AllowInsecureLoopback     bool     `yaml:"allow_insecure_loopback,omitempty"`
+	DefaultTTL                int      `yaml:"default_ttl"`
+	LockLeaseSeconds          int      `yaml:"lock_lease_seconds"`
+	LockAcquireTimeoutSeconds int      `yaml:"lock_acquire_timeout_seconds"`
+	VerifyTimeoutSeconds      int      `yaml:"verify_timeout_seconds"`
+	AuthoritativeResolvers    []string `yaml:"authoritative_resolvers,omitempty"`
+	AllowWildcardPerms        bool     `yaml:"allow_wildcard_perms"` // always forced false
+}
+
+// N8NConfig controls authenticated communication with a self-hosted n8n instance.
+type N8NConfig struct {
+	Enabled                bool              `yaml:"enabled"`
+	BaseURL                string            `yaml:"base_url,omitempty"`
+	AllowInsecureLoopback  bool              `yaml:"allow_insecure_loopback,omitempty"`
+	SigningSecret          string            `yaml:"signing_secret,omitempty" json:"-"`
+	SigningSecretEnv       string            `yaml:"signing_secret_env,omitempty"`
+	SigningSecretFile      string            `yaml:"signing_secret_file,omitempty"`
+	AuthBearerToken        string            `yaml:"auth_bearer_token,omitempty" json:"-"`
+	AuthBearerTokenEnv     string            `yaml:"auth_bearer_token_env,omitempty"`
+	AllowedWorkflows       []string          `yaml:"allowed_workflows,omitempty"`
+	WorkflowPaths          map[string]string `yaml:"workflow_paths,omitempty"`
+	CallbackListen         string            `yaml:"callback_listen"`
+	CallbackExternalURL    string            `yaml:"callback_external_url,omitempty"`
+	CallbackTLSCert        string            `yaml:"callback_tls_cert,omitempty"`
+	CallbackTLSKey         string            `yaml:"callback_tls_key,omitempty"`
+	CallbackMaxBytes       int               `yaml:"callback_max_bytes"`
+	MaxClockSkewSeconds    int               `yaml:"max_clock_skew_seconds"`
+	RequestTimeoutSeconds  int               `yaml:"request_timeout_seconds"`
+	MaxResponseBytes       int               `yaml:"max_response_bytes"`
+	MaxRetries             int               `yaml:"max_retries"`
+	OutboxPollSeconds      int               `yaml:"outbox_poll_seconds"`
+	RequireSignedCallbacks bool              `yaml:"require_signed_callbacks"` // always forced true
+}
+
 // UpdateConfig controls the GitHub-release self-updater.
 type UpdateConfig struct {
 	Repo      string `yaml:"repo"` // owner/repo, default sad0asc0sh/clivpn
@@ -209,6 +282,9 @@ type Config struct {
 	Benchmark   BenchmarkConfig   `yaml:"benchmark"`
 	Capability  CapabilityConfig  `yaml:"capability"`
 	Lab         LabConfig         `yaml:"lab"`
+	Automation  AutomationConfig  `yaml:"automation"`
+	DNSManager  DNSManagerConfig  `yaml:"dns_manager"`
+	N8N         N8NConfig         `yaml:"n8n"`
 	Update      UpdateConfig      `yaml:"update"`
 }
 
@@ -336,7 +412,7 @@ func Default() *Config {
 			Mode:                  "isolated",
 			AllowProductionAccess: false,
 			Backend:               "auto",
-			ContainerImage:        "alpine:3.21",
+			ContainerImage:        DefaultPinnedLabImage,
 			CPULimit:              "0.5",
 			MemoryLimitMB:         128,
 			PIDsLimit:             64,
@@ -348,6 +424,49 @@ func Default() *Config {
 			MaxDownloadMB:         1,
 			MaxUploadMB:           1,
 			RetentionDays:         14,
+		},
+		Automation: AutomationConfig{
+			Enabled:                    false,
+			Mode:                       "shadow",
+			ConfirmWindows:             2,
+			MinIndependentObservations: 2,
+			MaxEvidenceAgeSeconds:      900,
+			RecoveryCheckWindows:       2,
+			PlanTTLSeconds:             900,
+			CooldownSeconds:            1800,
+			OscillationWindowSeconds:   3600,
+			MaxActionsPerWindow:        2,
+			MaxRetriesPerIncident:      2,
+			MaxConcurrentOperations:    1,
+			ProbeIntervalSeconds:       60,
+			RetentionDays:              30,
+			AllowlistedActions:         []string{"failover_dns_endpoint", "restore_dns_endpoint"},
+			AllowSubdomainProvisioning: false,
+			MaxApprovedAlternates:      2,
+			AllowSubscriptionRewrite:   false,
+			SnapshotKeyPath:            filepath.Join(filepath.Dir(DefaultDBPath), "snapshot.key"),
+		},
+		DNSManager: DNSManagerConfig{
+			Enabled:                   false,
+			Provider:                  "",
+			ManagedRecordOwner:        "clivpn-managed",
+			DefaultTTL:                60,
+			LockLeaseSeconds:          300,
+			LockAcquireTimeoutSeconds: 10,
+			VerifyTimeoutSeconds:      15,
+			AllowWildcardPerms:        false,
+		},
+		N8N: N8NConfig{
+			Enabled:                false,
+			AllowedWorkflows:       []string{"incident_notification", "authorized_dns_recovery", "recovery_verification", "recovery_failure_report"},
+			CallbackListen:         "127.0.0.1:9455",
+			CallbackMaxBytes:       262144,
+			MaxClockSkewSeconds:    120,
+			RequestTimeoutSeconds:  15,
+			MaxResponseBytes:       262144,
+			MaxRetries:             3,
+			OutboxPollSeconds:      10,
+			RequireSignedCallbacks: true,
 		},
 		Update: UpdateConfig{Repo: "sad0asc0sh/clivpn", AutoCheck: true},
 	}
@@ -424,11 +543,9 @@ func Load(path string) (*Config, error) {
 	if strings.TrimSpace(cfg.Remediation.SnapshotKeyPath) == "" {
 		cfg.Remediation.SnapshotKeyPath = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "snapshot.key")
 	}
-	// The AIO evaluation engine is read-only in v1.4.0. These values are
-	// normalized for forward compatibility but can never enable mutation.
-	if cfg.Optimizer.Mode == "" {
-		cfg.Optimizer.Mode = "shadow"
-	}
+	// The AIO evaluation engine is read-only; autonomous production mutation is
+	// permanently disabled and optimizer.mode is forced to "shadow".
+	cfg.Optimizer.Mode = "shadow"
 	cfg.Optimizer.AutoApply = false
 	if cfg.Benchmark.RetentionDays <= 0 {
 		cfg.Benchmark.RetentionDays = 30
@@ -512,16 +629,31 @@ func Load(path string) (*Config, error) {
 		cfg.Lab.Backend = "unavailable"
 	}
 	if strings.TrimSpace(cfg.Lab.ContainerImage) == "" {
-		cfg.Lab.ContainerImage = "alpine:3.21"
+		cfg.Lab.ContainerImage = DefaultPinnedLabImage
+	}
+	if !hasValidPinnedSHA256(cfg.Lab.ContainerImage) {
+		return nil, fmt.Errorf("lab.container_image %q must be pinned by immutable @sha256 digest", cfg.Lab.ContainerImage)
 	}
 	if strings.TrimSpace(cfg.Lab.CPULimit) == "" {
 		cfg.Lab.CPULimit = "0.5"
+	} else {
+		cpuVal, err := strconv.ParseFloat(strings.TrimSpace(cfg.Lab.CPULimit), 64)
+		if err != nil || math.IsNaN(cpuVal) || math.IsInf(cpuVal, 0) || cpuVal <= 0 {
+			return nil, fmt.Errorf("invalid lab.cpu_limit %q", cfg.Lab.CPULimit)
+		}
+		if cpuVal < 0.1 {
+			cfg.Lab.CPULimit = "0.1"
+		} else if cpuVal > 2.0 {
+			cfg.Lab.CPULimit = "2.0"
+		} else {
+			cfg.Lab.CPULimit = strconv.FormatFloat(cpuVal, 'f', -1, 64)
+		}
 	}
 	if cfg.Lab.MemoryLimitMB <= 0 {
 		cfg.Lab.MemoryLimitMB = 128
 	}
-	if cfg.Lab.MemoryLimitMB > 1024 {
-		cfg.Lab.MemoryLimitMB = 1024
+	if cfg.Lab.MemoryLimitMB > 512 {
+		cfg.Lab.MemoryLimitMB = 512
 	}
 	if cfg.Lab.PIDsLimit <= 0 {
 		cfg.Lab.PIDsLimit = 64
@@ -532,14 +664,14 @@ func Load(path string) (*Config, error) {
 	if cfg.Lab.MaxQueuedJobs <= 0 {
 		cfg.Lab.MaxQueuedJobs = 32
 	}
-	if cfg.Lab.MaxQueuedJobs > 128 {
-		cfg.Lab.MaxQueuedJobs = 128
+	if cfg.Lab.MaxQueuedJobs > 64 {
+		cfg.Lab.MaxQueuedJobs = 64
 	}
 	if cfg.Lab.DailyBudgetMB <= 0 {
 		cfg.Lab.DailyBudgetMB = 512
 	}
-	if cfg.Lab.DailyBudgetMB > 4096 {
-		cfg.Lab.DailyBudgetMB = 4096
+	if cfg.Lab.DailyBudgetMB > 2048 {
+		cfg.Lab.DailyBudgetMB = 2048
 	}
 	if cfg.Lab.TimeoutSeconds <= 0 {
 		cfg.Lab.TimeoutSeconds = 15
@@ -580,8 +712,149 @@ func Load(path string) (*Config, error) {
 		}
 		cfg.Lab.WorkDir = filepath.Clean(wd)
 	}
+	for _, bin := range []struct {
+		field, val string
+	}{
+		{"lab.probe_binary_path", cfg.Lab.ProbeBinaryPath},
+		{"capability.xray_binary_path", cfg.Capability.XrayBinaryPath},
+		{"capability.singbox_binary_path", cfg.Capability.SingBoxBinaryPath},
+	} {
+		if strings.TrimSpace(bin.val) != "" {
+			if err := validateSafeLabWorkDir(bin.val, cfg.Storage.DBPath); err != nil {
+				return nil, fmt.Errorf("%s: %w", bin.field, err)
+			}
+		}
+	}
 	cfg.Panel.Listen = normalizeListenAddr(cfg.Panel.Listen)
 	cfg.SubProxy.ListenAddr = normalizeListenAddr(cfg.SubProxy.ListenAddr)
+
+	// Milestone 5 safety invariants & bounded automation configuration.
+	cfg.Automation.AllowSubscriptionRewrite = false
+	cfg.DNSManager.AllowWildcardPerms = false
+	cfg.N8N.RequireSignedCallbacks = true
+
+	cfg.Automation.Mode = strings.ToLower(strings.TrimSpace(cfg.Automation.Mode))
+	if cfg.Automation.Mode == "" {
+		cfg.Automation.Mode = "shadow"
+	}
+	switch cfg.Automation.Mode {
+	case "monitor", "shadow", "approval":
+	case "controlled_auto":
+		if strings.TrimSpace(cfg.Automation.ControlledAutoAuthorizedBy) == "" {
+			return nil, fmt.Errorf("automation.mode=controlled_auto requires automation.controlled_auto_authorized_by")
+		}
+	default:
+		return nil, fmt.Errorf("invalid automation.mode %q (want monitor|shadow|approval|controlled_auto)", cfg.Automation.Mode)
+	}
+	if cfg.Automation.ConfirmWindows <= 0 {
+		cfg.Automation.ConfirmWindows = 2
+	}
+	if cfg.Automation.MinIndependentObservations <= 0 {
+		cfg.Automation.MinIndependentObservations = 2
+	}
+	if cfg.Automation.MaxEvidenceAgeSeconds <= 0 {
+		cfg.Automation.MaxEvidenceAgeSeconds = 900
+	}
+	if cfg.Automation.RecoveryCheckWindows <= 0 {
+		cfg.Automation.RecoveryCheckWindows = 2
+	}
+	if cfg.Automation.PlanTTLSeconds <= 0 {
+		cfg.Automation.PlanTTLSeconds = 900
+	}
+	if cfg.Automation.CooldownSeconds <= 0 {
+		cfg.Automation.CooldownSeconds = 1800
+	}
+	if cfg.Automation.OscillationWindowSeconds <= 0 {
+		cfg.Automation.OscillationWindowSeconds = 3600
+	}
+	if cfg.Automation.MaxActionsPerWindow <= 0 {
+		cfg.Automation.MaxActionsPerWindow = 2
+	}
+	if cfg.Automation.MaxRetriesPerIncident <= 0 {
+		cfg.Automation.MaxRetriesPerIncident = 2
+	}
+	if cfg.Automation.MaxConcurrentOperations <= 0 {
+		cfg.Automation.MaxConcurrentOperations = 1
+	}
+	if cfg.Automation.MaxConcurrentOperations > 4 {
+		cfg.Automation.MaxConcurrentOperations = 4
+	}
+	if cfg.Automation.ProbeIntervalSeconds <= 0 {
+		cfg.Automation.ProbeIntervalSeconds = 60
+	}
+	if cfg.Automation.RetentionDays <= 0 {
+		cfg.Automation.RetentionDays = 30
+	}
+	if cfg.Automation.MaxApprovedAlternates <= 0 {
+		cfg.Automation.MaxApprovedAlternates = 2
+	}
+	if cfg.Automation.MaxApprovedAlternates > 3 {
+		cfg.Automation.MaxApprovedAlternates = 3
+	}
+	if strings.TrimSpace(cfg.Automation.SnapshotKeyPath) == "" {
+		cfg.Automation.SnapshotKeyPath = cfg.Remediation.SnapshotKeyPath
+	}
+
+	cfg.DNSManager.Provider = strings.ToLower(strings.TrimSpace(cfg.DNSManager.Provider))
+	if strings.TrimSpace(cfg.DNSManager.ManagedRecordOwner) == "" {
+		cfg.DNSManager.ManagedRecordOwner = "clivpn-managed"
+	}
+	if cfg.DNSManager.DefaultTTL <= 0 {
+		cfg.DNSManager.DefaultTTL = 60
+	} else if cfg.DNSManager.DefaultTTL < 30 {
+		cfg.DNSManager.DefaultTTL = 30
+	} else if cfg.DNSManager.DefaultTTL > 3600 {
+		cfg.DNSManager.DefaultTTL = 3600
+	}
+	if cfg.DNSManager.LockLeaseSeconds <= 0 {
+		cfg.DNSManager.LockLeaseSeconds = 300
+	}
+	if cfg.DNSManager.LockAcquireTimeoutSeconds <= 0 {
+		cfg.DNSManager.LockAcquireTimeoutSeconds = 10
+	}
+	if cfg.DNSManager.VerifyTimeoutSeconds <= 0 {
+		cfg.DNSManager.VerifyTimeoutSeconds = 15
+	}
+	for i, z := range cfg.DNSManager.AllowedZones {
+		cleanZ := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(z), "."))
+		if strings.Contains(cleanZ, "*") {
+			return nil, fmt.Errorf("wildcard zone %q forbidden in dns_manager.allowed_zones", z)
+		}
+		cfg.DNSManager.AllowedZones[i] = cleanZ
+	}
+	if strings.TrimSpace(cfg.DNSManager.APIBaseURL) != "" {
+		if err := validateExternalServiceURL(cfg.DNSManager.APIBaseURL, cfg.DNSManager.AllowInsecureLoopback); err != nil {
+			return nil, fmt.Errorf("dns_manager.api_base_url: %w", err)
+		}
+	}
+
+	if strings.TrimSpace(cfg.N8N.BaseURL) != "" {
+		if err := validateExternalServiceURL(cfg.N8N.BaseURL, cfg.N8N.AllowInsecureLoopback); err != nil {
+			return nil, fmt.Errorf("n8n.base_url: %w", err)
+		}
+	}
+	if strings.TrimSpace(cfg.N8N.CallbackListen) == "" {
+		cfg.N8N.CallbackListen = "127.0.0.1:9455"
+	}
+	cfg.N8N.CallbackListen = normalizeListenAddr(cfg.N8N.CallbackListen)
+	if cfg.N8N.CallbackMaxBytes <= 0 {
+		cfg.N8N.CallbackMaxBytes = 262144
+	}
+	if cfg.N8N.MaxClockSkewSeconds <= 0 {
+		cfg.N8N.MaxClockSkewSeconds = 120
+	}
+	if cfg.N8N.RequestTimeoutSeconds <= 0 {
+		cfg.N8N.RequestTimeoutSeconds = 15
+	}
+	if cfg.N8N.MaxResponseBytes <= 0 {
+		cfg.N8N.MaxResponseBytes = 262144
+	}
+	if cfg.N8N.MaxRetries <= 0 {
+		cfg.N8N.MaxRetries = 3
+	}
+	if cfg.N8N.OutboxPollSeconds <= 0 {
+		cfg.N8N.OutboxPollSeconds = 10
+	}
 	if len(cfg.Collector.TargetCountries) > 0 {
 		clean := make([]string, 0, len(cfg.Collector.TargetCountries))
 		for _, tc := range cfg.Collector.TargetCountries {
@@ -610,21 +883,90 @@ func Exists(path string) bool {
 	return err == nil
 }
 
-func validateSafeLabWorkDir(workDir, dbPath string) error {
-	clean := filepath.Clean(workDir)
-	norm := strings.ToLower(strings.ReplaceAll(clean, "\\", "/"))
-	if strings.Contains(workDir, "..") || norm == "/" {
-		return fmt.Errorf("unsafe lab.work_dir %q", workDir)
+func validateExternalServiceURL(rawURL string, allowLoopbackHTTP bool) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid url: %w", err)
 	}
-	for _, prod := range []string{"/etc/clivpn", "/var/lib/clivpn", "/etc/x-ui", "/usr/local/x-ui"} {
-		if norm == prod || strings.HasPrefix(norm, prod+"/") {
-			return fmt.Errorf("lab.work_dir %q cannot point into production path %q", workDir, prod)
+	if u.User != nil {
+		return fmt.Errorf("embedded credentials in url are forbidden")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return fmt.Errorf("missing host")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if !allowLoopbackHTTP {
+			return fmt.Errorf("non-https url %q requires allow_insecure_loopback=true", rawURL)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if ip.IsLoopback() {
+				return nil
+			}
+		} else if host == "localhost" {
+			return nil
+		}
+		return fmt.Errorf("allow_insecure_loopback only permits loopback HTTP, got host %q", host)
+	default:
+		return fmt.Errorf("unsupported url scheme %q (want https)", u.Scheme)
+	}
+}
+
+func hasValidPinnedSHA256(imageRef string) bool {
+	trimmed := strings.TrimSpace(imageRef)
+	idx := strings.LastIndex(trimmed, "@sha256:")
+	if idx <= 0 {
+		return false
+	}
+	hexPart := strings.ToLower(strings.TrimSpace(trimmed[idx+len("@sha256:"):]))
+	if len(hexPart) != 64 {
+		return false
+	}
+	for _, ch := range hexPart {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return false
 		}
 	}
-	if dbDir := strings.TrimSpace(filepath.Dir(dbPath)); dbDir != "" && dbDir != "." {
-		dbNorm := strings.ToLower(strings.ReplaceAll(filepath.Clean(dbDir), "\\", "/"))
-		if norm == dbNorm || strings.HasPrefix(norm, dbNorm+"/") {
-			return fmt.Errorf("lab.work_dir %q cannot overlap production storage directory %q", workDir, dbDir)
+	return true
+}
+
+func validateSafeLabWorkDir(workDir, dbPath string) error {
+	clean := filepath.Clean(workDir)
+	if strings.Contains(workDir, "..") {
+		return fmt.Errorf("unsafe lab path %q", workDir)
+	}
+	check := func(p string) error {
+		norm := strings.ToLower(strings.ReplaceAll(filepath.Clean(p), "\\", "/"))
+		if norm == "/" || (len(norm) == 2 && norm[1] == ':') {
+			return fmt.Errorf("unsafe lab path %q", workDir)
+		}
+		forbidden := []string{
+			"/etc/clivpn", "/var/lib/clivpn", "/etc/x-ui", "/usr/local/x-ui",
+			"/etc/nginx", "/etc/systemd", "/var/lib/x-ui", "/opt/3x-ui",
+			"/root/.ssh", "/var/run/docker.sock", "/run/docker.sock",
+		}
+		for _, prod := range forbidden {
+			if norm == prod || strings.HasPrefix(norm, prod+"/") {
+				return fmt.Errorf("lab path %q cannot point into production path %q", workDir, prod)
+			}
+		}
+		if dbDir := strings.TrimSpace(filepath.Dir(dbPath)); dbDir != "" && dbDir != "." {
+			dbNorm := strings.ToLower(strings.ReplaceAll(filepath.Clean(dbDir), "\\", "/"))
+			if norm == dbNorm || strings.HasPrefix(norm, dbNorm+"/") {
+				return fmt.Errorf("lab path %q cannot overlap production storage directory %q", workDir, dbDir)
+			}
+		}
+		return nil
+	}
+	if err := check(clean); err != nil {
+		return err
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		if err := check(resolved); err != nil {
+			return err
 		}
 	}
 	return nil

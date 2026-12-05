@@ -186,9 +186,22 @@ func (b *Bot) m4FieldReadinessView(_ context.Context) (string, *InlineKeyboardMa
 
 	var labSum benchmark.LabRuntimeEvidenceSummary
 	labSum.LabRunCount = len(runs)
+	labSum.MaxLabEvidenceAge = benchmark.DefaultMaxLabEvidenceAge
 	for _, r := range runs {
+		runTS := r.CompletedAt
+		if runTS.IsZero() {
+			runTS = r.StartedAt
+		}
+		fresh := !runTS.IsZero() && !now.Before(runTS) && now.Sub(runTS) <= benchmark.DefaultMaxLabEvidenceAge
 		if r.RealRuntimeValidated {
-			labSum.RealRuntimePassCount++
+			if fresh {
+				labSum.RealRuntimePassCount++
+				if labSum.LatestLabRunAt.IsZero() || runTS.After(labSum.LatestLabRunAt) {
+					labSum.LatestLabRunAt = runTS
+				}
+			} else {
+				labSum.StaleLabRunCount++
+			}
 		} else if r.SyntheticFixturePassed {
 			labSum.SyntheticOnlyCount++
 		} else if r.Status == "FAILED" {

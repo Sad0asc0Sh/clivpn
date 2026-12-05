@@ -131,6 +131,10 @@ type LabRunRecord struct {
 	ConfigDigest           string                     `json:"config_digest"`
 	Status                 string                     `json:"status"`
 	ExecutionKind          string                     `json:"execution_kind"`
+	IsolationBackend       string                     `json:"isolation_backend,omitempty"`
+	RendererVersion        string                     `json:"renderer_version,omitempty"`
+	ServerConfigSHA256     string                     `json:"server_config_sha256,omitempty"`
+	ClientConfigSHA256     string                     `json:"client_config_sha256,omitempty"`
 	CoreFamily             string                     `json:"core_family"`
 	CoreVersion            string                     `json:"core_version,omitempty"`
 	CoreBinarySHA256       string                     `json:"core_binary_sha256,omitempty"`
@@ -140,11 +144,13 @@ type LabRunRecord struct {
 	OperationalEligible    bool                       `json:"operational_eligible"`
 	DeploymentApproved     bool                       `json:"deployment_approved"`
 	CleanupVerified        bool                       `json:"cleanup_verified"`
+	FailureCategory        string                     `json:"failure_category,omitempty"`
 	FailureReason          string                     `json:"failure_reason,omitempty"`
 	Details                string                     `json:"details,omitempty"`
 	StartedAt              time.Time                  `json:"started_at"`
 	CompletedAt            time.Time                  `json:"completed_at"`
 	PayloadJSON            string                     `json:"payload_json"`
+	ProbeJSON              string                     `json:"probe_json,omitempty"`
 	Stages                 []LabValidationStageRecord `json:"stages,omitempty"`
 }
 
@@ -736,15 +742,21 @@ func (s *Store) SaveLabRun(r LabRunRecord) error {
 	if payload == "" {
 		payload = "{}"
 	}
+	probeJSON := strings.TrimSpace(r.ProbeJSON)
+	if probeJSON == "" {
+		probeJSON = "{}"
+	}
 	if _, err := tx.Exec(`INSERT INTO laboratory_runs
 		(lab_run_id,profile_id,profile_revision,config_digest,status,execution_kind,core_family,core_version,
 		 core_binary_sha256,registry_revision,real_runtime_validated,synthetic_fixture_passed,
-		 operational_eligible,deployment_approved,cleanup_verified,failure_reason,details,started_at,completed_at,payload_json)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,?,?)`,
+		 operational_eligible,deployment_approved,cleanup_verified,failure_reason,details,started_at,completed_at,payload_json,
+		 isolation_backend,renderer_version,server_config_sha256,client_config_sha256,failure_category,probe_json)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.LabRunID, r.ProfileID, r.ProfileRevision, r.ConfigDigest, r.Status, r.ExecutionKind, r.CoreFamily,
 		r.CoreVersion, r.CoreBinarySHA256, r.RegistryRevision, boolInt(r.RealRuntimeValidated),
 		boolInt(r.SyntheticFixturePassed), boolInt(r.CleanupVerified), r.FailureReason, r.Details,
-		unixOrZero(r.StartedAt), unixOrZero(r.CompletedAt), payload); err != nil {
+		unixOrZero(r.StartedAt), unixOrZero(r.CompletedAt), payload,
+		r.IsolationBackend, r.RendererVersion, r.ServerConfigSHA256, r.ClientConfigSHA256, r.FailureCategory, probeJSON); err != nil {
 		return err
 	}
 	for _, st := range r.Stages {
@@ -765,11 +777,14 @@ func (s *Store) GetLabRun(labRunID string) (LabRunRecord, error) {
 	var sAt, cAt int64
 	err := s.db.QueryRow(`SELECT lab_run_id,profile_id,profile_revision,config_digest,status,execution_kind,
 		core_family,core_version,core_binary_sha256,registry_revision,real_runtime_validated,synthetic_fixture_passed,
-		operational_eligible,deployment_approved,cleanup_verified,failure_reason,details,started_at,completed_at,payload_json
+		operational_eligible,deployment_approved,cleanup_verified,failure_reason,details,started_at,completed_at,payload_json,
+		COALESCE(isolation_backend,''),COALESCE(renderer_version,''),COALESCE(server_config_sha256,''),
+		COALESCE(client_config_sha256,''),COALESCE(failure_category,''),COALESCE(probe_json,'')
 		FROM laboratory_runs WHERE lab_run_id=?`, labRunID).
 		Scan(&r.LabRunID, &r.ProfileID, &r.ProfileRevision, &r.ConfigDigest, &r.Status, &r.ExecutionKind,
 			&r.CoreFamily, &r.CoreVersion, &r.CoreBinarySHA256, &r.RegistryRevision, &realVal, &synthVal,
-			&opElig, &depApp, &cln, &r.FailureReason, &r.Details, &sAt, &cAt, &r.PayloadJSON)
+			&opElig, &depApp, &cln, &r.FailureReason, &r.Details, &sAt, &cAt, &r.PayloadJSON,
+			&r.IsolationBackend, &r.RendererVersion, &r.ServerConfigSHA256, &r.ClientConfigSHA256, &r.FailureCategory, &r.ProbeJSON)
 	if err != nil {
 		return LabRunRecord{}, err
 	}
@@ -794,7 +809,9 @@ func (s *Store) ListLabRuns(profileID string, limit int) ([]LabRunRecord, error)
 	}
 	q := `SELECT lab_run_id,profile_id,profile_revision,config_digest,status,execution_kind,
 		core_family,core_version,core_binary_sha256,registry_revision,real_runtime_validated,synthetic_fixture_passed,
-		operational_eligible,deployment_approved,cleanup_verified,failure_reason,details,started_at,completed_at,payload_json
+		operational_eligible,deployment_approved,cleanup_verified,failure_reason,details,started_at,completed_at,payload_json,
+		COALESCE(isolation_backend,''),COALESCE(renderer_version,''),COALESCE(server_config_sha256,''),
+		COALESCE(client_config_sha256,''),COALESCE(failure_category,''),COALESCE(probe_json,'')
 		FROM laboratory_runs`
 	var args []any
 	if profileID != "" {
@@ -815,7 +832,8 @@ func (s *Store) ListLabRuns(profileID string, limit int) ([]LabRunRecord, error)
 		var sAt, cAt int64
 		if err := rows.Scan(&r.LabRunID, &r.ProfileID, &r.ProfileRevision, &r.ConfigDigest, &r.Status, &r.ExecutionKind,
 			&r.CoreFamily, &r.CoreVersion, &r.CoreBinarySHA256, &r.RegistryRevision, &realVal, &synthVal,
-			&opElig, &depApp, &cln, &r.FailureReason, &r.Details, &sAt, &cAt, &r.PayloadJSON); err != nil {
+			&opElig, &depApp, &cln, &r.FailureReason, &r.Details, &sAt, &cAt, &r.PayloadJSON,
+			&r.IsolationBackend, &r.RendererVersion, &r.ServerConfigSHA256, &r.ClientConfigSHA256, &r.FailureCategory, &r.ProbeJSON); err != nil {
 			return nil, err
 		}
 		r.RealRuntimeValidated = realVal == 1
@@ -878,6 +896,9 @@ func (s *Store) PruneMilestone3(retentionDays int, now time.Time) error {
 	defer tx.Rollback()
 
 	if _, err := tx.Exec(`DELETE FROM capability_observations WHERE expires_at>0 AND expires_at<?`, nowUnix); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM core_inventory WHERE expires_at>0 AND expires_at<?`, nowUnix); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM laboratory_validation_results WHERE lab_run_id IN (
