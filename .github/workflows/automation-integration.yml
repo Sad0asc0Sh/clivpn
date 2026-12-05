@@ -1,0 +1,45 @@
+name: automation-integration
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  n8n-integration-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+
+      - name: Validate importable n8n workflow templates
+        run: go run ./cmd/clivpn n8n validate --dir deploy/n8n --json
+
+      - name: Pull self-hosted n8n by verified immutable digest
+        run: |
+          IMAGE="docker.n8n.io/n8nio/n8n:1.95.3@sha256:509c9138e88a94bc0a5396f1ce3d3040034206ef74c99b5a72128d95f8101adb"
+          docker pull "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{json .RepoDigests}}' | grep -F "sha256:509c9138e88a94bc0a5396f1ce3d3040034206ef74c99b5a72128d95f8101adb"
+
+      - name: Run real n8n container orchestration and recovery verification
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          go test -race -tags=n8nintegration -count=1 -v ./internal/automation
+          leftover=$(docker ps -a --filter "name=clivpn-n8n-it-" -q)
+          if [ -n "$leftover" ]; then
+            echo "orphan integration test containers left behind: $leftover" >&2
+            exit 1
+          fi
