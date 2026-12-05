@@ -1,6 +1,10 @@
-# Automation Security Model (`v1.8.0`)
+# Automation Security Model (`v1.9.0`)
 
-CLIVPN Milestone 5 is engineered under strict fail-closed and least-privilege constraints so automation cannot amplify outages, exfiltrate secrets, overwrite external operator work, or bypass access controls.
+CLIVPN Milestone 5–6 is engineered under strict fail-closed and least-privilege constraints so automation cannot amplify outages, exfiltrate secrets, overwrite external operator work, or bypass access controls.
+
+- **Emergency Stop & Manual Inbound Protection**: `EngageEmergencyStop` halts `automation`, `dnsmanager`, `orchestration`, `remediate`, and `benchmark/scheduler` together using their existing persistent gates, requires explicit operator acknowledgment to release (restoring prior pause flags), and never blocks read-only monitoring or verified rollback. Protected inbounds (`inbound_protections`) refuse automated mutations in both `remediate` and `automation`.
+- **n8n Security Baseline**: `n8n` `1.95.3` is rejected; minimum reviewed version is `3.4.4`, management container binds to loopback (`127.0.0.1`) with `N8N_PUBLIC_API_DISABLED=true`, and external API mode is read-only.
+- **AI Budgets**: Daily and per-episode AI provider call caps (`ai_request_log`) enforce offline deterministic fallback without granting tool/MCP/command access.
 
 ## 1. Hard-Coded Configuration Invariants
 

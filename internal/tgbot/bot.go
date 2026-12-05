@@ -20,8 +20,8 @@ import (
 	"clivpn/internal/ai"
 	"clivpn/internal/automation"
 	"clivpn/internal/config"
+	"clivpn/internal/dashboard"
 	"clivpn/internal/doctor"
-	"clivpn/internal/geoip"
 	"clivpn/internal/notify"
 	"clivpn/internal/orchestration"
 	"clivpn/internal/remediate"
@@ -33,7 +33,7 @@ const (
 	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
 	MaxMessageBytes   = 4096
 	defaultAPIBase    = "https://api.telegram.org"
-	defaultVersion    = "v1.8.0"
+	defaultVersion    = "v1.9.0"
 	planTTL           = 15 * time.Minute
 	defaultPollSecond = 25
 )
@@ -119,7 +119,7 @@ type Remediator interface {
 	Operation(ref string) (storage.Operation, error)
 }
 
-// AutomationController exposes bounded Milestone 5 automation controls cleanly.
+// AutomationController exposes bounded automation & control-plane actions cleanly.
 type AutomationController interface {
 	Status() (automation.SafetyState, error)
 	CurrentMode() string
@@ -130,6 +130,12 @@ type AutomationController interface {
 	ResumeDNS(actor string) error
 	PauseN8N(actor, reason string) error
 	ResumeN8N(actor string) error
+	EngageEmergencyStop(actor, reason string) error
+	ReleaseEmergencyStop(actor string, acknowledged bool) error
+	EmergencyStopState() (automation.EmergencyStopState, error)
+	ProtectInbound(nodeID string, inboundID int, reason, actor string) error
+	UnprotectInbound(nodeID string, inboundID int, actor string) error
+	ListInboundProtections() ([]storage.InboundProtection, error)
 	FreezeService(serviceID, actor, reason string) error
 	UnfreezeService(serviceID, actor string) error
 	ApprovePlan(ctx context.Context, planID, actor string, executeNow bool) (storage.RecoveryPlanRecord, *storage.AutomationOperationRecord, error)
@@ -144,6 +150,8 @@ type Dependencies struct {
 	Remediation      Remediator
 	Advisor          Advisor
 	AIInput          func() (ai.Input, error)
+	Dashboard        func(ctx context.Context) dashboard.Model
+	Objective        string
 	Doctor           func(ctx context.Context) []doctor.Check
 	KernelCheck      func() tuner.Report
 	Sync             func(ctx context.Context) (string, error)
@@ -157,6 +165,8 @@ type Dependencies struct {
 	DNSConfig        config.DNSManagerConfig
 	N8NConfig        config.N8NConfig
 	N8NHealth        func(ctx context.Context) orchestration.OrchestrationHealth
+	AIConfig         config.AIConfig
+	Notifications    config.OperatorNotificationView
 }
 
 // Client is a minimal standard-library Telegram Bot API client.
@@ -501,15 +511,35 @@ func (b *Bot) handleMessage(ctx context.Context, msg *Message) error {
 		return b.runAI(ctx, chatID)
 	case "/sync":
 		return b.runSync(ctx, chatID, 0)
-	case "/automation", "/incidents", "/dns", "/n8n":
-		text, keyboard, err := b.autoMenuView(ctx)
-		if commandName(msg.Text) == "/incidents" {
-			text, keyboard, err = b.autoIncidentsView(ctx)
-		} else if commandName(msg.Text) == "/dns" {
-			text, keyboard, err = b.autoDNSView(ctx)
-		} else if commandName(msg.Text) == "/n8n" {
-			text, keyboard, err = b.autoN8NView(ctx)
+	case "/autopilot", "/automation", "/incidents", "/dns", "/n8n":
+		switch commandName(msg.Text) {
+		case "/incidents":
+			text, keyboard, err := b.autoIncidentsView(ctx)
+			return b.reply(ctx, chatID, 0, text, keyboard, err)
+		case "/dns":
+			text, keyboard, err := b.autoDNSView(ctx)
+			return b.reply(ctx, chatID, 0, text, keyboard, err)
+		case "/n8n":
+			text, keyboard, err := b.autoN8NView(ctx)
+			return b.reply(ctx, chatID, 0, text, keyboard, err)
+		default:
+			text, keyboard, err := b.uxAutopilotView(ctx)
+			return b.reply(ctx, chatID, 0, text, keyboard, err)
 		}
+	case "/settings":
+		text, keyboard, err := b.uxSettingsView(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/ops":
+		text, keyboard, err := b.uxOpsView(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/isp":
+		text, keyboard, err := b.uxISPView(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/infra":
+		text, keyboard, err := b.uxInfraView(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/emergency", "/stop":
+		text, keyboard, err := b.uxEmergencyConfirmView(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
 	default:
 		text, keyboard, err := b.dashboard(ctx)
@@ -604,6 +634,9 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
 	if strings.HasPrefix(cb.Data, "auto:") {
 		return b.handleMilestone5Callback(ctx, chatID, messageID, cb.Data)
 	}
+	if strings.HasPrefix(cb.Data, "ux:") {
+		return b.handleMilestone6Callback(ctx, chatID, messageID, cb.Data)
+	}
 	return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("unknown callback"))
 }
 
@@ -652,108 +685,30 @@ func (b *Bot) runAI(ctx context.Context, chatID int64) error {
 	}
 	b.aiMu.Lock()
 	defer b.aiMu.Unlock()
-	if b.deps.Advisor == nil {
-		return b.reply(ctx, chatID, status.MessageID, "", nil, fmt.Errorf("AI advisor is unavailable"))
-	}
 	input := ai.Input{GeneratedAt: time.Now()}
 	if b.deps.AIInput != nil {
 		input, err = b.deps.AIInput()
+	} else if b.deps.Store == nil {
+		err = fmt.Errorf("panel store is unavailable")
 	} else {
-		input, err = buildAIInput(b.deps.Store, time.Hour)
+		input = automation.BuildAIInput(b.deps.Store, time.Hour, b.currentObjective())
 	}
 	if err == nil {
+		if b.deps.Advisor == nil {
+			report := ai.DeterministicAnalysisReport(input, b.cfg.Language)
+			return b.edit(ctx, chatID, status.MessageID, b.aiResultView(report), backKeyboard(b.cfg.Language))
+		}
 		analysisCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		var report string
 		report, err = b.deps.Advisor.Analyze(analysisCtx, input)
 		cancel()
-		if err == nil {
+		if err != nil {
+			report = ai.DeterministicAnalysisReport(input, b.cfg.Language) + "\n\n<i>" + html.EscapeString(err.Error()) + "</i>"
 			return b.edit(ctx, chatID, status.MessageID, b.aiResultView(report), backKeyboard(b.cfg.Language))
 		}
+		return b.edit(ctx, chatID, status.MessageID, b.aiResultView(report), backKeyboard(b.cfg.Language))
 	}
 	return b.reply(ctx, chatID, status.MessageID, "", nil, err)
-}
-
-func buildAIInput(store *storage.Store, since time.Duration) (ai.Input, error) {
-	if store == nil {
-		return ai.Input{}, fmt.Errorf("panel store is unavailable")
-	}
-	now := time.Now()
-	in := ai.Input{GeneratedAt: now}
-	inbounds, err := store.Inbounds()
-	if err != nil {
-		return in, err
-	}
-	direct := map[string]bool{}
-	secByKey := map[string]string{}
-	for _, inbound := range inbounds {
-		k := fmt.Sprintf("%s|%d", inbound.NodeID, inbound.ID)
-		secByKey[k] = inbound.Security
-		if inbound.Direct {
-			direct[k] = true
-		}
-	}
-	cells, err := store.Cells(now.Add(-since))
-	if err != nil {
-		return in, err
-	}
-	probes := map[string]int{}
-	summaries, err := store.ProbeSummaries(now.Add(-6 * time.Hour))
-	if err != nil {
-		return in, err
-	}
-	for _, summary := range summaries {
-		probes[fmt.Sprintf("%s|%d", summary.NodeID, summary.InboundID)] = summary.Score
-	}
-	for _, cell := range cells {
-		key := fmt.Sprintf("%s|%d", cell.NodeID, cell.InboundID)
-		if !direct[key] || (cell.Attempts == 0 && cell.DataPkts == 0 && cell.UpDataPkts == 0 && cell.ActiveFlows == 0) {
-			continue
-		}
-		sec := cell.Security
-		if sec == "" {
-			sec = secByKey[key]
-		}
-		success, earlyDrop := 0.0, 0.0
-		if cell.Attempts > 0 {
-			success = float64(cell.OK) / float64(cell.Attempts) * 100
-			earlyDrop = float64(cell.EarlyDrops) / float64(cell.Attempts) * 100
-		}
-		retransPct := 0.0
-		if cell.DataPkts > 0 {
-			retransPct = float64(cell.RetransPkts) / float64(cell.DataPkts) * 100
-		}
-		upRetransPct := 0.0
-		if cell.UpDataPkts > 0 {
-			upRetransPct = float64(cell.UpRetransPkts) / float64(cell.UpDataPkts) * 100
-		}
-		throttlePct := 0.0
-		upThrottlePct := 0.0
-		if cell.ActiveFlows > 0 {
-			throttlePct = float64(cell.ThrottledFlows) / float64(cell.ActiveFlows) * 100
-			upThrottlePct = float64(cell.UpThrottledFlows) / float64(cell.ActiveFlows) * 100
-		}
-		in.Routes = append(in.Routes, ai.RouteSummary{
-			ISP:           geoip.NormalizeISP(cell.ASN, cell.ISP, ""),
-			Province:      geoip.CleanProvince(cell.Province),
-			NodeID:        cell.NodeID,
-			InboundID:     cell.InboundID,
-			Protocol:      cell.Protocol,
-			Transport:     cell.Transport,
-			Security:      sec,
-			Success:       success,
-			P50:           cell.P50,
-			P95:           cell.P95,
-			EarlyDrop:     earlyDrop,
-			RetransPct:    retransPct,
-			ThrottlePct:   throttlePct,
-			GoodputKBps:   cell.GoodputKBps,
-			UpRetransPct:  upRetransPct,
-			UpThrottlePct: upThrottlePct,
-			UpGoodputKBps: cell.UpGoodputKBps,
-			ProbeScore:    probes[key],
-		})
-	}
-	return in, nil
 }
 
 func (b *Bot) runSync(ctx context.Context, chatID int64, messageID int) error {

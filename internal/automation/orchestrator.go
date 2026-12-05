@@ -31,6 +31,8 @@ type CycleResult struct {
 
 // Orchestrator ties unified incident detection, deterministic policy, persistent safety
 // controls, transactional DNS recovery, advisory AI reporting, and self-hosted n8n together.
+// It is the single coordination point of the autopilot control plane: nothing else (AI, n8n,
+// MCP) may initiate a recovery operation, and every cycle runs under one single-writer lease.
 type Orchestrator struct {
 	mu           sync.Mutex
 	cfg          *config.Config
@@ -42,6 +44,11 @@ type Orchestrator struct {
 	prober       ServiceProber
 	nodeProvider func() []NodeStatusSnapshot
 	now          func() time.Time
+
+	hooks         []PauseHook
+	coordinator   string
+	holderOnce    sync.Once
+	defaultHolder string
 }
 
 func NewOrchestrator(
@@ -87,22 +94,64 @@ func (o *Orchestrator) Reconcile(ctx context.Context) error {
 	return o.dns.Reconcile(ctx)
 }
 
+// Status is the read-only unified status of the autopilot control plane.
 func (o *Orchestrator) Status() (SafetyState, error) {
 	st, err := o.safety.State()
 	st.LastEvaluatedAt = o.now().UTC()
+	if o.store == nil {
+		return st, err
+	}
+	if es, eerr := readEmergencyStop(o.store); eerr == nil && es.Engaged {
+		st.EmergencyStop, st.EmergencyStopBy, st.EmergencyStopAt, st.EmergencyStopWhy = true, es.By, es.At, es.Reason
+	} else if eerr != nil {
+		st.EmergencyStop, st.EmergencyStopBy = true, "unreadable stop record"
+	}
+	if holder, expiresAt, found, _ := o.store.GetCoordinationLease(CoordinationLeaseName); found && o.now().UTC().Before(expiresAt) {
+		st.Coordinator = holder
+	}
+	if protections, perr := o.store.ListInboundProtections(); perr == nil {
+		st.ProtectedInbounds = len(protections)
+	}
+	hooks := o.hooksSnapshot()
+	if len(hooks) > 0 {
+		st.ComponentPaused = map[string]bool{}
+		for _, h := range hooks {
+			if h.Paused != nil {
+				st.ComponentPaused[h.Name], _ = h.Paused()
+			}
+		}
+	}
 	return st, err
 }
 
 func (o *Orchestrator) PauseGlobal(actor, reason string) error {
 	return o.safety.PauseGlobal(actor, reason)
 }
-func (o *Orchestrator) ResumeGlobal(actor string) error { return o.safety.ResumeGlobal(actor) }
+
+// ResumeGlobal lifts the global pause. While the emergency stop is engaged the stop is the
+// only way out, so a partially resumed state can never be left behind by accident.
+func (o *Orchestrator) ResumeGlobal(actor string) error {
+	if err := o.assertNotEmergencyStopped(); err != nil {
+		return err
+	}
+	return o.safety.ResumeGlobal(actor)
+}
 func (o *Orchestrator) PauseDNS(actor, reason string) error {
 	return o.safety.PauseDNS(actor, reason)
 }
-func (o *Orchestrator) ResumeDNS(actor string) error        { return o.safety.ResumeDNS(actor) }
+func (o *Orchestrator) ResumeDNS(actor string) error {
+	if err := o.assertNotEmergencyStopped(); err != nil {
+		return err
+	}
+	return o.safety.ResumeDNS(actor)
+}
 func (o *Orchestrator) PauseN8N(actor, reason string) error { return o.safety.PauseN8N(actor, reason) }
-func (o *Orchestrator) ResumeN8N(actor string) error        { return o.safety.ResumeN8N(actor) }
+func (o *Orchestrator) ResumeN8N(actor string) error {
+	if err := o.assertNotEmergencyStopped(); err != nil {
+		return err
+	}
+	return o.safety.ResumeN8N(actor)
+}
 func (o *Orchestrator) FreezeService(serviceID, actor, reason string) error {
 	return o.safety.FreezeService(serviceID, actor, reason)
 }
@@ -114,6 +163,12 @@ func (o *Orchestrator) SetMode(mode, actor string) error {
 	m := normalizeMode(mode)
 	if m == ModeControlledAuto && (o.cfg == nil || strings.TrimSpace(o.cfg.Automation.ControlledAutoAuthorizedBy) == "") {
 		return errors.New("controlled_auto requires non-empty automation.controlled_auto_authorized_by in config")
+	}
+	// Autonomous recovery cannot be re-armed while the emergency stop is engaged.
+	if m == ModeControlledAuto {
+		if err := o.assertNotEmergencyStopped(); err != nil {
+			return err
+		}
 	}
 	o.mu.Lock()
 	if o.cfg != nil {
@@ -146,9 +201,14 @@ func (o *Orchestrator) CurrentMode() string {
 }
 
 // RunCycle observes every registered service endpoint and evaluates incidents/plans safely.
+// It runs under the single-writer coordination lease, so two coordinators (for example the
+// panel daemon and a CLI evaluation) can never act on the same incident at the same time.
 func (o *Orchestrator) RunCycle(ctx context.Context) ([]CycleResult, error) {
 	if o.store == nil {
 		return nil, errors.New("store is required")
+	}
+	if err := o.holdCoordinationLease(); err != nil {
+		return nil, err
 	}
 	eps, err := o.store.ListServiceEndpoints()
 	if err != nil {
@@ -202,19 +262,44 @@ func (o *Orchestrator) EvaluateObservations(
 		FieldReadiness:   fr,
 		Now:              now,
 	})
-	if !det.Detected {
-		return res, nil
+	if o.store != nil {
+		// Superseded plans never linger in the pending-approval list.
+		if err := o.store.ExpireStaleRecoveryPlans(now); err != nil {
+			return res, err
+		}
+		if !det.Detected {
+			return res, o.closeRecoveredEpisodes(ep, det, autoCfg, now)
+		}
 	}
 
 	inc := det.Incident
 	res.Detected = true
 
-	// Build advisory incident brief (strictly non-authorizing; falls back cleanly if AI fails).
+	// Durable episode identity: a fault that persists across probe cycles keeps one incident,
+	// and with it one notification key, one retry budget, and one audit trail.
+	var prev *storage.ServiceIncidentRecord
+	if o.store != nil {
+		if open, found, ferr := o.store.FindOpenServiceIncident(ep.ServiceID, inc.Category); ferr != nil {
+			return res, ferr
+		} else if found {
+			p := open
+			prev = &p
+			inc.IncidentID = open.IncidentID
+			inc.FirstDetectedAt = open.FirstDetectedAt
+			inc.Status = open.Status
+			inc.Quarantined = open.Quarantined
+			inc.QuarantineReason = open.QuarantineReason
+		}
+	}
+
+	// Advisory incident brief (strictly non-authorizing). The AI provider is consulted only
+	// when an episode opens or escalates; a steady episode reuses its last brief so a routine
+	// health check never calls the provider.
 	icmpReach := true
 	if inc.ICMPOnly {
 		icmpReach = false
 	}
-	adv := o.advisor.SummarizeIncident(ctx, ai.IncidentReportInput{
+	input := ai.IncidentReportInput{
 		IncidentID:         inc.IncidentID,
 		ServiceID:          ep.ServiceID,
 		Category:           inc.Category,
@@ -230,21 +315,71 @@ func (o *Orchestrator) EvaluateObservations(
 		AffectedISPs:       det.AffectedISPs,
 		PolicyMode:         autoCfg.Mode,
 		EvidenceAgeSeconds: int64(maxDurationZero(now.Sub(det.LatestObservedAt)).Seconds()),
-	})
-	inc.AISummary = adv.Summary
-	res.AdvisoryReport = &adv
+	}
+	if prev == nil || severityRank(inc.Severity) > severityRank(prev.Severity) {
+		adv := o.advisorReport(ctx, input)
+		inc.AISummary = adv.Summary
+		res.AdvisoryReport = &adv
+		o.audit(storage.AutomationAuditEvent{
+			IncidentID: inc.IncidentID,
+			ServiceID:  ep.ServiceID,
+			Actor:      "ai-supervisor",
+			EventType:  "ai_incident_brief",
+			Summary:    fmt.Sprintf("incident brief source=%s fallback_reason=%s", adv.Source, adv.FallbackReason),
+		})
+	} else {
+		inc.AISummary = prev.AISummary
+		brief := ai.DeterministicFallbackReport(input)
+		brief.FallbackReason = ai.FallbackNotRequested
+		if inc.AISummary != "" {
+			brief.Summary = inc.AISummary
+		}
+		res.AdvisoryReport = &brief
+	}
 
 	if o.store != nil {
 		if err := o.store.UpsertServiceIncident(inc); err != nil {
 			return res, err
 		}
+		if prev == nil {
+			o.audit(storage.AutomationAuditEvent{
+				IncidentID: inc.IncidentID,
+				ServiceID:  ep.ServiceID,
+				Actor:      "autopilot",
+				EventType:  "incident_opened",
+				Summary:    fmt.Sprintf("incident opened: %s (%s) %s", inc.Category, inc.Severity, inc.Summary),
+			})
+		}
 	}
 	res.Incident = &inc
 
-	// Build deterministic recovery plan (ALL 11 required fields).
-	plan := BuildRecoveryPlan(autoCfg, dnsCfg, ep, inc, now)
-	plan.AIReviewNote = adv.Summary
+	// A fresh deterministic plan is built every cycle so current protections are always
+	// reflected (ALL 11 required fields; AI output is never consulted for eligibility).
+	inboundProtected, protectionReason := o.inboundProtectionFor(ep)
+	plan := BuildRecoveryPlanWithProtection(autoCfg, dnsCfg, ep, inc, now, inboundProtected, protectionReason)
+	plan.AIReviewNote = res.AdvisoryReport.Summary
 	if o.store != nil {
+		last, found, perr := o.store.FindLatestRecoveryPlanForIncident(inc.IncidentID)
+		if perr != nil {
+			return res, perr
+		}
+		sameCore := found && samePlanCore(plan, last)
+		switch {
+		case sameCore && last.Status == "rejected":
+			// The operator already declined this exact decision for this episode: it is not re-proposed.
+			plan = last
+		case sameCore && plan.RejectionReason == last.RejectionReason &&
+			reusablePlanStatus(last.Status) && !now.After(last.ExpiresAt):
+			// An equivalent plan keeps its identity and expiry, so the approval queue shows one
+			// decision per episode instead of one new plan per probe cycle. The decision itself,
+			// including a refusal reason, always comes from this cycle's evaluation.
+			plan.PlanID, plan.CreatedAt, plan.ExpiresAt = last.PlanID, last.CreatedAt, last.ExpiresAt
+			plan.ApprovedBy, plan.ApprovedAt = last.ApprovedBy, last.ApprovedAt
+			plan.Status = last.Status
+			if strings.TrimSpace(plan.AIReviewNote) == "" {
+				plan.AIReviewNote = last.AIReviewNote
+			}
+		}
 		if err := o.store.UpsertRecoveryPlan(plan); err != nil {
 			return res, err
 		}
@@ -491,6 +626,8 @@ func (o *Orchestrator) HandleN8NCallback(_ context.Context, cb orchestration.Wor
 	})
 }
 
+// SummarizeIncidentReport answers an explicit operator request for an incident brief. It is
+// not subject to the automatic per-episode cadence limit and stays strictly advisory.
 func (o *Orchestrator) SummarizeIncidentReport(ctx context.Context, incidentID string) (ai.AdvisoryIncidentReport, error) {
 	if o.store == nil {
 		return ai.AdvisoryIncidentReport{}, errors.New("store is required")
@@ -499,7 +636,7 @@ func (o *Orchestrator) SummarizeIncidentReport(ctx context.Context, incidentID s
 	if err != nil {
 		return ai.AdvisoryIncidentReport{}, err
 	}
-	return o.advisor.SummarizeIncident(ctx, ai.IncidentReportInput{
+	return o.advisorReport(ctx, ai.IncidentReportInput{
 		IncidentID:         inc.IncidentID,
 		ServiceID:          inc.ServiceID,
 		Category:           inc.Category,
@@ -512,7 +649,85 @@ func (o *Orchestrator) SummarizeIncidentReport(ctx context.Context, incidentID s
 		TLSCertValid:       inc.Category != CatTLSCertFailure,
 		PolicyMode:         o.CurrentMode(),
 		EvidenceAgeSeconds: int64(maxDurationZero(o.now().UTC().Sub(inc.LastObservedAt)).Seconds()),
-	}), nil
+	}, true), nil
+}
+
+// advisorReport builds an advisory brief, falling back to the deterministic report when no
+// advisor is configured. manual marks an explicit operator request.
+func (o *Orchestrator) advisorReport(ctx context.Context, in ai.IncidentReportInput, manual ...bool) ai.AdvisoryIncidentReport {
+	if o.advisor == nil {
+		return ai.DeterministicFallbackReport(in)
+	}
+	if len(manual) > 0 && manual[0] {
+		return o.advisor.SummarizeIncidentManual(ctx, in)
+	}
+	return o.advisor.SummarizeIncident(ctx, in)
+}
+
+// closeRecoveredEpisodes resolves open incidents of a service only on positive fresh healthy
+// evidence. Missing, stale, or failed probes never resolve anything.
+func (o *Orchestrator) closeRecoveredEpisodes(
+	ep storage.ServiceEndpointRecord,
+	det DetectionResult,
+	cfg config.AutomationConfig,
+	now time.Time,
+) error {
+	if o.store == nil {
+		return nil
+	}
+	maxAge := time.Duration(cfg.MaxEvidenceAgeSeconds) * time.Second
+	if maxAge <= 0 {
+		maxAge = 5 * time.Minute
+	}
+	if det.ObservationsCount == 0 || det.LatestObservedAt.IsZero() || now.Sub(det.LatestObservedAt) > maxAge {
+		return nil
+	}
+	resolved, err := o.store.ResolveServiceIncidents(ep.ServiceID, now, "")
+	if err != nil {
+		return err
+	}
+	if resolved > 0 {
+		o.audit(storage.AutomationAuditEvent{
+			ServiceID: ep.ServiceID,
+			Actor:     "autopilot",
+			EventType: "incident_resolved",
+			Summary:   fmt.Sprintf("%d open incident(s) resolved: service observed healthy again", resolved),
+		})
+	}
+	return nil
+}
+
+func severityRank(severity string) int {
+	switch severity {
+	case "critical":
+		return 2
+	case "warning":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// samePlanCore reports whether two plans concern the same root cause and propose the same
+// action, target, risk, and eligibility.
+func samePlanCore(a, b storage.RecoveryPlanRecord) bool {
+	return a.RootCause == b.RootCause &&
+		a.ProposedAction == b.ProposedAction &&
+		a.TargetDestination == b.TargetDestination &&
+		a.TargetHostname == b.TargetHostname &&
+		a.RiskLevel == b.RiskLevel &&
+		a.PolicyEligible == b.PolicyEligible &&
+		a.AutomationMode == b.AutomationMode
+}
+
+// reusablePlanStatus lists the plan states that may carry their identity into a later cycle.
+func reusablePlanStatus(status string) bool {
+	switch status {
+	case "proposed", "awaiting_approval", "approved":
+		return true
+	default:
+		return false
+	}
 }
 
 func maxDurationZero(d time.Duration) time.Duration {

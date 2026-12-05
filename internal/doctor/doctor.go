@@ -11,11 +11,13 @@ import (
 	"strings"
 	"time"
 
+	"clivpn/internal/automation"
 	"clivpn/internal/collector"
 	"clivpn/internal/config"
 	"clivpn/internal/geoip"
 	"clivpn/internal/mcp"
 	"clivpn/internal/notify"
+	"clivpn/internal/orchestration"
 	"clivpn/internal/storage"
 	"clivpn/internal/tuner"
 	"clivpn/internal/xui"
@@ -223,7 +225,115 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 		}
 		add("Node Heartbeats", st, fmt.Sprintf("%d online / %d registered", online, len(nodes)))
 	}
+
+	checks = append(checks, ControlPlaneChecks(ctx, cfg, store)...)
 	return checks
+}
+
+// ControlPlaneChecks evaluates Milestone 5 & 6 invariants, autopilot state, DNS recovery,
+// zero-touch n8n integration, and advisory AI budget without mutating any state.
+func ControlPlaneChecks(ctx context.Context, cfg *config.Config, store *storage.Store) []Check {
+	var out []Check
+	if cfg == nil {
+		return out
+	}
+
+	// Safety invariants (static fail-closed guardrails).
+	var violations []string
+	if cfg.Optimizer.Mode != "shadow" || cfg.Optimizer.AutoApply {
+		violations = append(violations, fmt.Sprintf("optimizer=%s/auto_apply=%v", cfg.Optimizer.Mode, cfg.Optimizer.AutoApply))
+	}
+	if cfg.Remediation.AutoApply {
+		violations = append(violations, "remediation.auto_apply=true")
+	}
+	if cfg.Lab.Mode != "isolated" || cfg.Lab.AllowProductionAccess {
+		violations = append(violations, fmt.Sprintf("lab=%s/prod=%v", cfg.Lab.Mode, cfg.Lab.AllowProductionAccess))
+	}
+	if !cfg.N8N.RequireSignedCallbacks {
+		violations = append(violations, "n8n.require_signed_callbacks=false")
+	}
+	if len(violations) > 0 {
+		out = append(out, Check{Name: "Safety Invariants", Status: Fail, Detail: "violation: " + strings.Join(violations, ", ")})
+	} else {
+		out = append(out, Check{Name: "Safety Invariants", Status: Pass, Detail: "shadow/auto_apply=false/isolated-lab/signed-callbacks verified"})
+	}
+
+	var rt *automation.Runtime
+	if store != nil {
+		if built, err := automation.NewRuntime(cfg, store); err == nil {
+			rt = built
+			defer rt.Close()
+		}
+	}
+
+	// Autopilot control plane + emergency stop + manual protections.
+	if !cfg.Automation.Enabled {
+		out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("disabled (mode=%s, objective=%s)", cfg.Automation.Mode, cfg.Objective())})
+	} else if rt != nil && rt.Orchestrator != nil {
+		st, err := rt.Orchestrator.Status()
+		switch {
+		case err != nil:
+			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: "status unreadable: " + err.Error()})
+		case st.EmergencyStop:
+			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("EMERGENCY STOP engaged by %s (%d protected, %d frozen)", st.EmergencyStopBy, st.ProtectedInbounds, len(st.FrozenServices))})
+		case st.GlobalPaused:
+			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("paused (mode=%s, pending=%d, protected=%d)", rt.Orchestrator.CurrentMode(), st.PendingPlans, st.ProtectedInbounds)})
+		default:
+			out = append(out, Check{Name: "Autopilot", Status: Pass, Detail: fmt.Sprintf("mode=%s objective=%s pending=%d frozen=%d protected=%d", rt.Orchestrator.CurrentMode(), cfg.Objective(), st.PendingPlans, len(st.FrozenServices), st.ProtectedInbounds)})
+		}
+	} else {
+		out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("enabled (mode=%s) but state store unavailable", cfg.Automation.Mode)})
+	}
+
+	// Managed DNS recovery readiness.
+	if !cfg.DNSManager.Enabled {
+		out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: "disabled"})
+	} else {
+		eps := 0
+		if store != nil {
+			if list, err := store.ListServiceEndpoints(); err == nil {
+				eps = len(list)
+			}
+		}
+		out = append(out, Check{Name: "Managed DNS", Status: Pass, Detail: fmt.Sprintf("provider=%s endpoints=%d zones=%v", cfg.DNSManager.Provider, eps, cfg.DNSManager.AllowedZones)})
+	}
+
+	// Zero-touch n8n integration (strictly read-only review).
+	if !cfg.N8N.Enabled {
+		out = append(out, Check{Name: "Zero-Touch n8n", Status: Warn, Detail: "disabled (local deterministic automation unaffected)"})
+	} else {
+		reports, tplErr := orchestration.ValidateWorkflowTemplates(cfg.N8N.TemplateDir)
+		if tplErr != nil {
+			out = append(out, Check{Name: "Zero-Touch n8n", Status: Fail, Detail: "bundled workflow validation failed: " + tplErr.Error()})
+		} else {
+			mgr, _ := orchestration.NewWorkflowManager(cfg.N8N, nil)
+			rep := orchestration.RunSetup(ctx, cfg.N8N, store, mgr, orchestration.SetupOptions{})
+			detail := fmt.Sprintf("mode=%s base=%s version=%s templates=%d", rep.Mode, rep.BaseURL, rep.Version, len(reports))
+			if rep.Mode == "none" {
+				out = append(out, Check{Name: "Zero-Touch n8n", Status: Warn, Detail: "enabled with management=none; run 'clivpn n8n setup' for guided integration"})
+			} else if rep.OK {
+				out = append(out, Check{Name: "Zero-Touch n8n", Status: Pass, Detail: detail})
+			} else {
+				out = append(out, Check{Name: "Zero-Touch n8n", Status: Warn, Detail: detail + " (action needed: run 'clivpn n8n setup')"})
+			}
+		}
+	}
+
+	// AI supervisor (advisory-only + bounded budget + deterministic offline fallback).
+	if !cfg.AI.Enabled || strings.TrimSpace(cfg.AI.APIBaseURL) == "" {
+		out = append(out, Check{Name: "AI Supervisor", Status: Warn, Detail: "disabled — deterministic offline fallback active (advisory-only)"})
+	} else if rt != nil && rt.Advisor != nil {
+		bs := rt.Advisor.BudgetStatus()
+		st := Pass
+		if bs.MaxRequestsPerDay > 0 && bs.UsedToday >= bs.MaxRequestsPerDay {
+			st = Warn
+		}
+		out = append(out, Check{Name: "AI Supervisor", Status: st, Detail: fmt.Sprintf("model=%s budget=%d/%d per day (advisory-only)", cfg.AI.Model, bs.UsedToday, bs.MaxRequestsPerDay)})
+	} else {
+		out = append(out, Check{Name: "AI Supervisor", Status: Pass, Detail: fmt.Sprintf("model=%s max_per_day=%d (advisory-only)", cfg.AI.Model, cfg.AI.MaxRequestsPerDay)})
+	}
+
+	return out
 }
 
 // capCheck inspects /proc/self/status CapEff for CAP_NET_RAW (bit 13).
@@ -262,5 +372,9 @@ func DemoChecks() []Check {
 		{"Smart Sub Proxy", Pass, "listening :8080, upstream HTTP 200"},
 		{"Alert Channels", Pass, "telegram=true bale=false lang=fa"},
 		{"Node Heartbeats", Warn, "1 online / 2 registered"},
+		{"Safety Invariants", Pass, "shadow/auto_apply=false/isolated-lab/signed-callbacks verified"},
+		{"Autopilot", Pass, "mode=approval objective=balanced pending=0 frozen=0 protected=0"},
+		{"Zero-Touch n8n", Pass, "mode=docker version=3.4.4 templates=4"},
+		{"AI Supervisor", Warn, "disabled — deterministic offline fallback active (advisory-only)"},
 	}
 }

@@ -5,8 +5,9 @@
 - Baseline of Milestone 3: `main` @ `7a657f1a7f2b6f555c3c0a1e3e9ce498f779ca70` (`v1.5.0`).
 - Baseline of Milestone 4: `main` @ `e34fe1078028038d1e6f74b4394615ca99700abb` (`v1.6.0`).
 - Baseline of Milestone 5: `main` @ `37703c349657c222dc24b934e840dc1fe6ded0eb` (`v1.7.0`).
+- Baseline of Milestone 6: `main` @ `029685b820c2a069ad9a929776dc70d560bd5adb` (`v1.8.0`).
 
-Milestone 5 (`v1.8.0`) resolves confirmed Milestone 4 verification/isolation regressions and transforms CLIVPN into a controlled service reliability platform with unified incident classification, deterministic recovery policies, transactional zone-restricted DNS failover, self-hosted n8n workflow orchestration, advisory-only AI incident triage, persistent pause/freeze/quarantine controls, and a Persian Telegram Automation Center — while keeping autonomous inbound optimization, unrestricted DNS mutation, and subscription rewriting strictly disabled.
+Milestone 6 (`v1.9.0`) consolidates the existing 18 subsystems under one unified zero-touch autopilot control plane (`automation.NewRuntime`), upgrades and automates `n8n:3.4.4` lifecycle (`clivpn n8n setup`), adds budgeted advisory AI with deterministic Persian fallback, exposes 10 simplified operator settings (`clivpn settings`), adds unified `clivpn init`/`dashboard`/`status`/`doctor`, enforces manual inbound protection and cross-subsystem emergency stop, and radically simplifies the Telegram control panel to 6 primary sections (depth <= 2) + persistent emergency stop.
 
 Live Iranian ISP operational performance (`TCI / مخابرات`, `Irancell / ایرانسل`, `MCI / همراه اول`, `Shatel / شاتل`) remains honestly separated as `INSUFFICIENT_EVIDENCE` whenever authorized agents on those carrier networks are absent; laboratory and mock-provider checks never promote ISP field status.
 
@@ -19,7 +20,8 @@ Live Iranian ISP operational performance (`TCI / مخابرات`, `Irancell / ا
 | Phase 3: measurement & shadow mode + HMAC path corroboration | IMPLEMENTED in v1.5.0–v1.7.0, trust-tier & smoke isolation hardened in v1.8.0 | `internal/benchmark/`, `cmd/clivpn-bench-agent/`, `docs/measurement-provenance.md` |
 | Phase 4A: capability registry, immutable profiles & isolated lab | IMPLEMENTED in v1.6.0, TTL expiry & traversal proofs hardened in v1.8.0 | `internal/capability/`, `internal/profile/`, `internal/lab/` |
 | Phase 4B: real runtime validation (`Xray v26.11.9`, `sing-box v1.14.7`, digest-pinned `alpine:3.21`) | IMPLEMENTED & VERIFIED in v1.7.0–v1.8.0 | `internal/lab/`, `docs/aio-milestone-4.md`, `docs/lab-runtime-validation.md` |
-| Milestone 5: Unified incident detection, deterministic policy, transactional DNS recovery & self-hosted n8n orchestration | IMPLEMENTED & VERIFIED (unit, race, mock/Cloudflare HTTP mock, and live Docker `n8n:1.95.3` integration gate) | `internal/dnsmanager/`, `internal/orchestration/`, `internal/automation/`, `docs/aio-milestone-5.md` |
+| Milestone 5: Unified incident detection, deterministic policy, transactional DNS recovery & self-hosted n8n orchestration | IMPLEMENTED in v1.8.0; superseded & hardened in v1.9.0 (`n8n:3.4.4`) | `internal/dnsmanager/`, `internal/orchestration/`, `internal/automation/`, `docs/aio-milestone-5.md` |
+| Milestone 6: Unified zero-touch autopilot, zero-touch `n8n:3.4.4`, AI budget/fallback, unified dashboard, `init`/`settings`, & 6-section Telegram UX | IMPLEMENTED & VERIFIED | `internal/dashboard/`, `internal/config/operator.go`, `internal/orchestration/setup.go`, `internal/tgbot/milestone6_views.go`, `docs/aio-milestone-6.md` |
 | Live Iranian ISP field agents & real production Cloudflare account mutation | NOT TESTED IN CI (`INSUFFICIENT_EVIDENCE` preserved cleanly) | Requires operator carrier agents & production zone credentials |
 
 ## Mandatory Non-Mutation & Safety Invariants Enforced at `config.Load`

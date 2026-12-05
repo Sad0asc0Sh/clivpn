@@ -17,13 +17,11 @@ import (
 	"clivpn/internal/ai"
 	"clivpn/internal/analyzer"
 	"clivpn/internal/automation"
-	"clivpn/internal/benchmark"
-	"clivpn/internal/benchmark/aggregate"
 	"clivpn/internal/benchmark/evidence"
 	"clivpn/internal/benchmark/scheduler"
 	"clivpn/internal/collector"
 	"clivpn/internal/config"
-	"clivpn/internal/dnsmanager"
+	"clivpn/internal/dashboard"
 	"clivpn/internal/doctor"
 	"clivpn/internal/geoip"
 	"clivpn/internal/mcp"
@@ -148,7 +146,7 @@ func PanelExternalURL(cfg *config.Config) string {
 // RunPanel runs the master-panel daemon. The optional version is displayed in
 // the Telegram dashboard and defaults to the current release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.8.0"
+	panelVersion := "v1.9.0"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}
@@ -177,7 +175,9 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	// Interrupted or ambiguous remediation operations are resolved against the
 	// live remote state before any new mutation can be prepared. An unresolved
 	// mutation is never replayed automatically.
-	recoveryEngine := remediate.New(store, mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil), cfg.Remediation)
+	// One MCP client per process: the remediation engine and the status probe share it.
+	mcpClient := mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
+	recoveryEngine := remediate.New(store, mcpClient, cfg.Remediation)
 	if reconciled, rerr := recoveryEngine.Reconcile(ctx); rerr != nil {
 		fmt.Fprintf(os.Stderr, "remediation startup reconciliation: %v\n", rerr)
 	} else if len(reconciled) > 0 {
@@ -294,110 +294,30 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		fmt.Println("smart sub proxy listening on", cfg.SubProxy.ListenAddr)
 	}
 
-	advisor := ai.New(ai.Config{
-		Enabled: cfg.AI.Enabled, APIBaseURL: cfg.AI.APIBaseURL, APIKey: cfg.AI.APIKey,
-		Model: cfg.AI.Model, Language: cfg.AI.Language, ProxyURL: cfg.AI.ProxyURL,
-	}, nil)
-
-	// --- Milestone 5: intelligent service recovery, scoped DNS failover & self-hosted n8n ---
-	var (
-		dnsEng    *dnsmanager.Engine
-		n8nClient *orchestration.Client
-	)
-	if cfg.DNSManager.Enabled {
-		var dnsProv dnsmanager.Provider
-		switch strings.ToLower(strings.TrimSpace(cfg.DNSManager.Provider)) {
-		case "mock":
-			mp := dnsmanager.NewMockProvider(cfg.DNSManager.AllowedZones)
-			if recs, rerr := store.ListManagedDNSRecords(); rerr == nil {
-				for _, r := range recs {
-					mp.SeedRecord(dnsmanager.DNSRecord{
-						ID: r.ProviderRecordID, Zone: r.Zone, Name: r.Name, Type: r.RecordType,
-						Content: r.Content, TTL: r.TTL, Proxied: r.Proxied, OwnerTag: r.OwnerTag,
-					})
-				}
-			}
-			dnsProv = mp
-		case "cloudflare":
-			cf, cerr := dnsmanager.NewCloudflareProvider(dnsmanager.CloudflareConfig{
-				BaseURL:               cfg.DNSManager.APIBaseURL,
-				APIToken:              cfg.DNSManager.APIToken,
-				APITokenEnv:           cfg.DNSManager.APITokenEnv,
-				APITokenFile:          cfg.DNSManager.APITokenFile,
-				AllowedZones:          cfg.DNSManager.AllowedZones,
-				OwnerTag:              cfg.DNSManager.ManagedRecordOwner,
-				AllowInsecureLoopback: cfg.DNSManager.AllowInsecureLoopback,
-				Timeout:               time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
-			})
-			if cerr != nil {
-				fmt.Fprintf(os.Stderr, "warning: dnsmanager cloudflare init failed (healthy services unaffected): %v\n", cerr)
-			} else {
-				dnsProv = cf
-			}
-		}
-		if dnsProv != nil {
-			var authVer dnsmanager.AuthoritativeVerifier
-			if len(cfg.DNSManager.AuthoritativeResolvers) > 0 || cfg.DNSManager.Provider == "cloudflare" {
-				authVer = &dnsmanager.NetAuthoritativeVerifier{Resolvers: cfg.DNSManager.AuthoritativeResolvers}
-			}
-			snapKey := cfg.Automation.SnapshotKeyPath
-			if snapKey == "" {
-				snapKey = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "dns_snapshot.key")
-			}
-			dnsEng = dnsmanager.NewEngine(store, dnsProv, authVer,
-				&dnsmanager.HTTPServiceHealthChecker{Timeout: time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second, UseTLS: true},
-				func() (bool, string, error) {
-					p1, _ := store.Setting(automation.SettingAutomationPaused)
-					p2, _ := store.Setting(automation.SettingDNSPaused)
-					if p1 == "true" || p2 == "true" {
-						return true, "paused via persistent operator control", nil
-					}
-					return false, "", nil
-				},
-				dnsmanager.EngineConfig{
-					Enabled:                    cfg.DNSManager.Enabled,
-					AllowedZones:               cfg.DNSManager.AllowedZones,
-					ManagedRecordOwner:         cfg.DNSManager.ManagedRecordOwner,
-					SnapshotKeyPath:            snapKey,
-					LockLeaseDuration:          time.Duration(cfg.DNSManager.LockLeaseSeconds) * time.Second,
-					LockAcquireTimeout:         time.Duration(cfg.DNSManager.LockAcquireTimeoutSeconds) * time.Second,
-					VerifyTimeout:              time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
-					AllowSubdomainProvisioning: cfg.Automation.AllowSubdomainProvisioning,
-				}, nil)
-		}
+	// --- Milestone 5/6: unified autopilot control plane ---
+	// One shared assembly: one DNS engine, one n8n client, one advisor, one pause reader.
+	rt, rtErr := automation.NewRuntime(cfg, store)
+	if rtErr != nil {
+		return rtErr
 	}
-
-	if cfg.N8N.Enabled {
-		c, nerr := orchestration.NewClient(cfg.N8N, store, nil)
-		if nerr != nil {
-			fmt.Fprintf(os.Stderr, "warning: n8n client init failed (healthy services unaffected): %v\n", nerr)
-		} else {
-			n8nClient = c
-		}
+	defer func() { _ = rt.Close() }()
+	for _, w := range rt.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}
+	advisor := rt.Advisor
+	orch := rt.Orchestrator
 
-	orch := automation.NewOrchestrator(cfg, store, dnsEng, n8nClient, advisor, nil, nil)
-	orch.SetNodeStatusProvider(func() []automation.NodeStatusSnapshot {
-		nodes, _ := store.Nodes()
-		out := make([]automation.NodeStatusSnapshot, 0, len(nodes))
-		for _, n := range nodes {
-			out = append(out, automation.NodeStatusSnapshot{
-				NodeID:   n.ID,
-				Online:   n.Online,
-				Degraded: !n.Online,
-			})
-		}
-		return out
-	})
+	// NewRuntime attaches the shared remediation and benchmark pause hooks to orch.
 
-	if cfg.Automation.Enabled && dnsEng != nil {
+	// Startup reconciliation only runs while the operator keeps DNS management enabled.
+	if cfg.Automation.Enabled && cfg.DNSManager.Enabled && rt.DNS != nil {
 		if rerr := orch.Reconcile(ctx); rerr != nil {
 			fmt.Fprintf(os.Stderr, "warning: automation startup reconciliation: %v\n", rerr)
 		}
 	}
 
-	if n8nClient != nil && cfg.N8N.Enabled && strings.TrimSpace(cfg.N8N.CallbackListen) != "" {
-		cbHandler := orchestration.NewCallbackHandler(cfg.N8N, store, n8nClient, orch.HandleN8NCallback, nil)
+	if rt.N8N != nil && cfg.N8N.Enabled && strings.TrimSpace(cfg.N8N.CallbackListen) != "" {
+		cbHandler := orchestration.NewCallbackHandler(cfg.N8N, store, rt.N8N, orch.HandleN8NCallback, nil)
 		if cbSrv, hasTLS, cerr := orchestration.NewCallbackHTTPServer(cfg.N8N, cbHandler); cerr != nil {
 			fmt.Fprintf(os.Stderr, "warning: n8n callback listener disabled (%v)\n", cerr)
 		} else {
@@ -425,6 +345,8 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			Remediation:      recoveryEngine,
 			Advisor:          advisor,
 			AIInput:          func() (ai.Input, error) { return BuildAIInput(store, time.Hour), nil },
+			Dashboard:        func(ctx context.Context) dashboard.Model { return rt.BuildDashboard(ctx, panelVersion) },
+			Objective:        cfg.Objective(),
 			BenchmarkConfig:  cfg.Benchmark,
 			BenchmarkStop:    benchSched.StopActiveJobs,
 			CapabilityConfig: cfg.Capability,
@@ -433,17 +355,13 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			AutomationConfig: cfg.Automation,
 			DNSConfig:        cfg.DNSManager,
 			N8NConfig:        cfg.N8N,
-			N8NHealth: func(cctx context.Context) orchestration.OrchestrationHealth {
-				if n8nClient == nil {
-					return orchestration.OrchestrationHealth{Enabled: cfg.N8N.Enabled}
-				}
-				return n8nClient.HealthCheck(cctx)
-			},
-			Doctor: func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
-			Sync:   syncNow,
+			N8NHealth:        rt.N8NHealth,
+			AIConfig:         cfg.AI,
+			Notifications:    cfg.OperatorSettings().Notifications,
+			Doctor:           func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
+			Sync:             syncNow,
 			MCPStatus: func(ctx context.Context) string {
-				statusClient := mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
-				if _, err := statusClient.Initialize(ctx); err != nil {
+				if _, err := mcpClient.Initialize(ctx); err != nil {
 					return "disabled"
 				}
 				return "enabled"
@@ -517,14 +435,14 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 				}
 			}
 		case <-outboxTick.C:
-			if n8nClient != nil && cfg.N8N.Enabled {
-				_, _, _, _ = n8nClient.ProcessOutboxOnce(ctx, 10)
+			if rt.N8N != nil && cfg.N8N.Enabled {
+				_, _, _, _ = rt.N8N.ProcessOutboxOnce(ctx, 10)
 			}
 		case <-analyzeTick.C:
 			RunAnalysis(store, az, notifier)
 		case <-digestTick.C:
 			if cfg.AI.Enabled && cfg.AI.DailyDigest {
-				RunAIDigest(ctx, cfg, store, notifier)
+				RunAIDigest(ctx, advisor, store, notifier)
 			}
 		case <-updateTick.C:
 			if cfg.Update.AutoCheck {
@@ -675,201 +593,17 @@ func toStorageEvents(es []collector.ProbeEvent) []storage.ProbeEvent {
 }
 
 // BuildAIInput assembles the anonymized aggregated snapshot for the AI advisor
-// from the health matrix, probing watchlist and Direct rankings.
+// using the unified automation snapshot builder.
 func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
-	now := time.Now()
-	in := ai.Input{GeneratedAt: now}
-	cells, _ := store.Cells(now.Add(-since))
-	secByKey := map[string]string{}
-	if inbs, err := store.Inbounds(); err == nil {
-		for _, ib := range inbs {
-			secByKey[fmt.Sprintf("%s|%d", ib.NodeID, ib.ID)] = ib.Security
-		}
-	}
-	probes := map[string]int{}
-	if sums, err := store.ProbeSummaries(now.Add(-6 * time.Hour)); err == nil {
-		for _, s := range sums {
-			probes[fmt.Sprintf("%s|%d", s.NodeID, s.InboundID)] = s.Score
-		}
-	}
-	for _, c := range cells {
-		if c.Attempts == 0 && c.DataPkts == 0 && c.UpDataPkts == 0 && c.ActiveFlows == 0 {
-			continue
-		}
-		key := fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)
-		sec := c.Security
-		if sec == "" {
-			sec = secByKey[key]
-		}
-		success := 0.0
-		earlyDrop := 0.0
-		if c.Attempts > 0 {
-			success = float64(c.OK) / float64(c.Attempts) * 100
-			earlyDrop = float64(c.EarlyDrops) / float64(c.Attempts) * 100
-		}
-		retransPct := 0.0
-		if c.DataPkts > 0 {
-			retransPct = float64(c.RetransPkts) / float64(c.DataPkts) * 100
-		}
-		upRetransPct := 0.0
-		if c.UpDataPkts > 0 {
-			upRetransPct = float64(c.UpRetransPkts) / float64(c.UpDataPkts) * 100
-		}
-		throttlePct := 0.0
-		upThrottlePct := 0.0
-		if c.ActiveFlows > 0 {
-			throttlePct = float64(c.ThrottledFlows) / float64(c.ActiveFlows) * 100
-			upThrottlePct = float64(c.UpThrottledFlows) / float64(c.ActiveFlows) * 100
-		}
-		in.Routes = append(in.Routes, ai.RouteSummary{
-			ISP:           geoip.NormalizeISP(c.ASN, c.ISP, ""),
-			Province:      geoip.CleanProvince(c.Province),
-			NodeID:        c.NodeID,
-			InboundID:     c.InboundID,
-			Protocol:      c.Protocol,
-			Transport:     c.Transport,
-			Security:      sec,
-			Success:       success,
-			P50:           c.P50,
-			P95:           c.P95,
-			EarlyDrop:     earlyDrop,
-			RetransPct:    retransPct,
-			ThrottlePct:   throttlePct,
-			GoodputKBps:   c.GoodputKBps,
-			UpRetransPct:  upRetransPct,
-			UpThrottlePct: upThrottlePct,
-			UpGoodputKBps: c.UpGoodputKBps,
-			ProbeScore:    probes[key],
-		})
-	}
-	enrichAIInputWithBenchmarks(store, &in, now.UTC())
-	enrichAIInputWithMilestone3(store, &in)
-	return in
+	return automation.BuildAIInput(store, since, "")
 }
 
-func enrichAIInputWithBenchmarks(store *storage.Store, in *ai.Input, now time.Time) {
-	if store == nil || in == nil {
+// RunAIDigest queries the shared advisor and delivers the analysis to alert channels. The
+// advisor's request budget applies; an exhausted or failing provider only skips the digest.
+func RunAIDigest(ctx context.Context, advisor *ai.Advisor, store *storage.Store, notifier *notify.Notifier) {
+	if advisor == nil {
 		return
 	}
-	aggs, err := evidence.LoadAggregates(store, storage.BenchmarkAggregateFilter{
-		EvidenceSource: string(benchmark.SourceActiveBenchmark),
-	}, now)
-	if err != nil {
-		return
-	}
-	covs := aggregate.BuildISPCoverage(aggs, now)
-	for _, c := range covs {
-		in.ISPCoverage = append(in.ISPCoverage, ai.ISPCoverageSummary{
-			ISPFamily:          c.ISPFamily,
-			DisplayCode:        c.DisplayCode,
-			CoverageStatus:     string(c.CoverageStatus),
-			VerifiedAgents:     c.VerifiedAgents,
-			IndependentWindows: c.IndependentWindows,
-			LastMeasuredAt:     c.LastMeasuredAt,
-			Caveats:            c.Caveats,
-		})
-	}
-	for _, a := range aggs {
-		if !a.Key.EvidenceSource.IsOperationalEligible() {
-			continue
-		}
-		sr := 0.0
-		if a.AuthoritativeSuccessRate.Usable() {
-			sr = a.AuthoritativeSuccessRate.Value
-		}
-		in.BenchmarkEvidence = append(in.BenchmarkEvidence, ai.BenchmarkEvidenceSummary{
-			ISPFamily:            a.Key.ISPFamily,
-			ASN:                  a.Key.ASN,
-			EvidenceSource:       string(a.Key.EvidenceSource),
-			CoverageStatus:       string(a.CoverageStatus),
-			EvidenceQuality:      a.EvidenceQuality,
-			OperationalEligible:  a.OperationalEligible,
-			VerifiedAgents:       a.IndependentAgents,
-			IndependentWindows:   a.IndependentWindows,
-			CompletedWorkloads:   a.CompletedWorkloads,
-			Attempts:             a.TotalAttempts,
-			SuccessRate:          sr,
-			DownloadMedianMbps:   a.DownloadMbps.Median,
-			UploadMedianMbps:     a.UploadMbps.Median,
-			RTTP50Ms:             a.RTTP50Ms.Median,
-			RTTP95Ms:             a.RTTP95Ms.Median,
-			JitterMs:             a.JitterMs.Median,
-			JitterState:          string(a.JitterMs.State),
-			PacketLossState:      string(a.PacketLossRate.State),
-			LastMeasuredAt:       a.LastMeasuredAt,
-			DeploymentAuthorized: false,
-		})
-	}
-}
-
-func enrichAIInputWithMilestone3(store *storage.Store, in *ai.Input) {
-	if store == nil || in == nil {
-		return
-	}
-	revs, _ := store.ListCapabilityRegistryRevisions(1)
-	invs, _ := store.ListCoreInventory()
-	defs, _ := store.ListCapabilityDefinitions()
-	if len(revs) > 0 || len(invs) > 0 || len(defs) > 0 {
-		cs := &ai.CapabilitySummary{DeploymentAuthorized: false}
-		if len(revs) > 0 {
-			cs.RegistryRevision = revs[0].RevisionID
-		}
-		now := time.Now().UTC()
-		for _, inv := range invs {
-			if inv.ExpiresAt.IsZero() || !now.Before(inv.ExpiresAt) {
-				continue
-			}
-			if inv.ComponentKind == "panel" && inv.Available {
-				cs.PanelAvailable = true
-			}
-			if inv.ComponentKind == "core_binary" && inv.Available {
-				cs.KnownCores = append(cs.KnownCores, fmt.Sprintf("%s:%s", inv.CoreFamily, inv.Version))
-			}
-		}
-		for _, d := range defs {
-			switch d.SpecState {
-			case "UNKNOWN":
-				cs.UnknownCount++
-			case "CONFLICTING_EVIDENCE":
-				cs.ConflictingCount++
-			}
-		}
-		in.Capability = cs
-	}
-	knByRun := map[string]storage.LabKnowledgeRecord{}
-	if knList, err := store.ListLabKnowledge("", false, 20); err == nil {
-		for _, k := range knList {
-			knByRun[k.LabRunID] = k
-		}
-	}
-	runs, _ := store.ListLabRuns("", 5)
-	for _, r := range runs {
-		k := knByRun[r.LabRunID]
-		in.LabValidations = append(in.LabValidations, ai.LabValidationSummary{
-			LabRunID:               r.LabRunID,
-			ProfileID:              r.ProfileID,
-			ProfileRevision:        r.ProfileRevision,
-			Status:                 r.Status,
-			ExecutionKind:          r.ExecutionKind,
-			IsolationBackend:       k.IsolationBackend,
-			MTUVerdict:             k.MTUVerdict,
-			DLGoodputMbps:          k.DLGoodputMbps,
-			ULGoodputMbps:          k.ULGoodputMbps,
-			RTTP50Ms:               k.RTTP50Ms,
-			RealRuntimeValidated:   r.RealRuntimeValidated,
-			SyntheticFixturePassed: r.SyntheticFixturePassed,
-			OperationalEligible:    false,
-			DeploymentAuthorized:   false,
-		})
-	}
-}
-
-// RunAIDigest queries the advisor and delivers the analysis to alert channels.
-func RunAIDigest(ctx context.Context, cfg *config.Config, store *storage.Store, notifier *notify.Notifier) {
-	advisor := ai.New(ai.Config{
-		Enabled: cfg.AI.Enabled, APIBaseURL: cfg.AI.APIBaseURL, APIKey: cfg.AI.APIKey,
-		Model: cfg.AI.Model, Language: cfg.AI.Language, ProxyURL: cfg.AI.ProxyURL,
-	}, nil)
 	text, err := advisor.Analyze(ctx, BuildAIInput(store, time.Hour))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ai digest: %v\n", err)

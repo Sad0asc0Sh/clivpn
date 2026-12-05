@@ -128,11 +128,8 @@ func setupOrchestratorFixture(t *testing.T, mode string) (*storage.Store, *dnsma
 			return []string{rec.Content}, nil
 		},
 	}
-	dnsEng := dnsmanager.NewEngine(st, mp, av, hc, func() (bool, string, error) {
-		p1, _ := st.Setting(SettingAutomationPaused)
-		p2, _ := st.Setting(SettingDNSPaused)
-		return p1 == "true" || p2 == "true", "paused", nil
-	}, dnsmanager.EngineConfig{
+	// The fixture wires the DNS engine exactly like the shared runtime: one pause reader.
+	dnsEng := dnsmanager.NewEngine(st, mp, av, hc, DNSEnginePauseCheck(st), dnsmanager.EngineConfig{
 		Enabled:            true,
 		AllowedZones:       []string{"example.com"},
 		ManagedRecordOwner: "clivpn-managed",

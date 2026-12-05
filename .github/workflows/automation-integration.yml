@@ -29,15 +29,19 @@ jobs:
 
       - name: Pull self-hosted n8n by verified immutable digest
         run: |
-          IMAGE="docker.n8n.io/n8nio/n8n:1.95.3@sha256:509c9138e88a94bc0a5396f1ce3d3040034206ef74c99b5a72128d95f8101adb"
+          IMAGE="docker.n8n.io/n8nio/n8n:3.4.4@sha256:239af82b5092901ccf086942e1312a535faf6e329053ba653dad310eba119d19"
           docker pull "$IMAGE"
-          docker image inspect "$IMAGE" --format '{{json .RepoDigests}}' | grep -F "sha256:509c9138e88a94bc0a5396f1ce3d3040034206ef74c99b5a72128d95f8101adb"
+          docker image inspect "$IMAGE" --format '{{json .RepoDigests}}' | grep -F "sha256:239af82b5092901ccf086942e1312a535faf6e329053ba653dad310eba119d19"
 
-      - name: Run real n8n container orchestration and recovery verification
+      # Boots the reviewed release and drives it through the production zero-touch manager:
+      # install, idempotent re-install, workflow-code environment isolation, signed dispatch and
+      # real signed callbacks across failover and verified rollback, drift detection and
+      # explicit replacement.
+      - name: Run real n8n zero-touch setup, orchestration and recovery verification
         env:
           CGO_ENABLED: '1'
         run: |
-          go test -race -tags=n8nintegration -count=1 -v ./internal/automation
+          go test -race -tags=n8nintegration -count=1 -v -timeout 15m ./internal/automation
           leftover=$(docker ps -a --filter "name=clivpn-n8n-it-" -q)
           if [ -n "$leftover" ]; then
             echo "orphan integration test containers left behind: $leftover" >&2

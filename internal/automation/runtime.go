@@ -1,0 +1,277 @@
+package automation
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"clivpn/internal/ai"
+	"clivpn/internal/config"
+	"clivpn/internal/dashboard"
+	"clivpn/internal/dnsmanager"
+	"clivpn/internal/orchestration"
+	"clivpn/internal/storage"
+)
+
+// Runtime is the one shared assembly of the autopilot control plane. The panel daemon and the
+// CLI both build it, so each process has exactly one DNS engine, one n8n client, one advisor,
+// and one pause reader instead of a separately wired copy per entry point.
+type Runtime struct {
+	cfg *config.Config
+
+	Store        *storage.Store
+	DNS          *dnsmanager.Engine
+	N8N          *orchestration.Client
+	Advisor      *ai.Advisor
+	Orchestrator *Orchestrator
+
+	// Warnings lists non-fatal assembly problems; healthy services are never affected by them.
+	Warnings []string
+}
+
+// NewRuntime assembles the control plane from the loaded configuration.
+func NewRuntime(cfg *config.Config, store *storage.Store) (*Runtime, error) {
+	if cfg == nil {
+		return nil, errors.New("config is required")
+	}
+	if store == nil {
+		return nil, errors.New("store is required")
+	}
+	rt := &Runtime{cfg: cfg, Store: store}
+	rt.DNS = rt.buildDNSEngine(cfg, store)
+
+	n8n, err := orchestration.NewClient(cfg.N8N, store, nil)
+	if err != nil {
+		rt.warn("n8n client init failed (healthy services unaffected): %v", err)
+	}
+	rt.N8N = n8n
+
+	rt.Advisor = ai.New(ai.Config{
+		Enabled:                      cfg.AI.Enabled,
+		APIBaseURL:                   cfg.AI.APIBaseURL,
+		APIKey:                       cfg.AI.APIKey,
+		Model:                        cfg.AI.Model,
+		Language:                     cfg.AI.Language,
+		DailyDigest:                  cfg.AI.DailyDigest,
+		ProxyURL:                     cfg.AI.ProxyURL,
+		MaxRequestsPerDay:            cfg.AI.MaxRequestsPerDay,
+		MaxIncidentReportsPerEpisode: cfg.AI.MaxIncidentReportsPerEpisode,
+	}, nil)
+	rt.Advisor.SetLedger(store)
+
+	rt.Orchestrator = NewOrchestrator(cfg, store, rt.DNS, rt.N8N, rt.Advisor, nil, nil)
+	AttachDefaultPauseHooks(rt.Orchestrator, store)
+	rt.Orchestrator.SetNodeStatusProvider(func() []NodeStatusSnapshot {
+		nodes, _ := store.Nodes()
+		out := make([]NodeStatusSnapshot, 0, len(nodes))
+		for _, n := range nodes {
+			out = append(out, NodeStatusSnapshot{NodeID: n.ID, Online: n.Online, Degraded: !n.Online})
+		}
+		return out
+	})
+	return rt, nil
+}
+
+func (rt *Runtime) warn(format string, args ...any) {
+	rt.Warnings = append(rt.Warnings, strings.TrimSpace(fmt.Sprintf(format, args...)))
+}
+
+// buildDNSEngine assembles the transactional DNS recovery engine with the one shared pause
+// reader. It returns nil when no provider is configured or the provider cannot be initialized;
+// the engine is also governed by dns_manager.enabled in its own configuration.
+func (rt *Runtime) buildDNSEngine(cfg *config.Config, store *storage.Store) *dnsmanager.Engine {
+	var provider dnsmanager.Provider
+	switch strings.ToLower(strings.TrimSpace(cfg.DNSManager.Provider)) {
+	case "mock":
+		mp := dnsmanager.NewMockProvider(cfg.DNSManager.AllowedZones)
+		// Hydrate seeded records from the local registry so CLI and panel mock state agree.
+		if recs, err := store.ListManagedDNSRecords(); err == nil {
+			for _, r := range recs {
+				mp.SeedRecord(dnsmanager.DNSRecord{
+					ID: r.ProviderRecordID, Zone: r.Zone, Name: r.Name, Type: r.RecordType,
+					Content: r.Content, TTL: r.TTL, Proxied: r.Proxied, OwnerTag: r.OwnerTag,
+				})
+			}
+		}
+		provider = mp
+	case "cloudflare":
+		cf, err := dnsmanager.NewCloudflareProvider(dnsmanager.CloudflareConfig{
+			BaseURL:               cfg.DNSManager.APIBaseURL,
+			APIToken:              cfg.DNSManager.APIToken,
+			APITokenEnv:           cfg.DNSManager.APITokenEnv,
+			APITokenFile:          cfg.DNSManager.APITokenFile,
+			AllowedZones:          cfg.DNSManager.AllowedZones,
+			OwnerTag:              cfg.DNSManager.ManagedRecordOwner,
+			AllowInsecureLoopback: cfg.DNSManager.AllowInsecureLoopback,
+			Timeout:               time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
+		})
+		if err != nil {
+			rt.warn("dnsmanager cloudflare init failed (healthy services unaffected): %v", err)
+			return nil
+		}
+		provider = cf
+	default:
+		return nil
+	}
+
+	var authVer dnsmanager.AuthoritativeVerifier
+	if len(cfg.DNSManager.AuthoritativeResolvers) > 0 || cfg.DNSManager.Provider == "cloudflare" {
+		authVer = &dnsmanager.NetAuthoritativeVerifier{Resolvers: cfg.DNSManager.AuthoritativeResolvers}
+	}
+	snapKey := cfg.Automation.SnapshotKeyPath
+	if snapKey == "" {
+		snapKey = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "dns_snapshot.key")
+	}
+	return dnsmanager.NewEngine(store, provider, authVer,
+		&dnsmanager.HTTPServiceHealthChecker{
+			Timeout: time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
+			UseTLS:  true,
+		},
+		DNSEnginePauseCheck(store),
+		dnsmanager.EngineConfig{
+			Enabled:                    cfg.DNSManager.Enabled,
+			AllowedZones:               cfg.DNSManager.AllowedZones,
+			ManagedRecordOwner:         cfg.DNSManager.ManagedRecordOwner,
+			SnapshotKeyPath:            snapKey,
+			LockLeaseDuration:          time.Duration(cfg.DNSManager.LockLeaseSeconds) * time.Second,
+			LockAcquireTimeout:         time.Duration(cfg.DNSManager.LockAcquireTimeoutSeconds) * time.Second,
+			VerifyTimeout:              time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
+			AllowSubdomainProvisioning: cfg.Automation.AllowSubdomainProvisioning,
+		}, nil)
+}
+
+// N8NHealth reports orchestration health without failing when n8n is not configured.
+func (rt *Runtime) N8NHealth(ctx context.Context) orchestration.OrchestrationHealth {
+	if rt == nil || rt.N8N == nil {
+		return orchestration.OrchestrationHealth{Enabled: rt != nil && rt.cfg.N8N.Enabled}
+	}
+	return rt.N8N.HealthCheck(ctx)
+}
+
+// BuildDashboard constructs the unified operational picture from the shared control plane.
+func (rt *Runtime) BuildDashboard(ctx context.Context, version string) dashboard.Model {
+	if rt == nil || rt.cfg == nil {
+		return dashboard.Build(ctx, dashboard.Sources{Version: version})
+	}
+	objective := rt.cfg.Objective()
+	mode := rt.cfg.Automation.Mode
+	var autoFacts dashboard.AutopilotFacts
+	autoFacts.Enabled = rt.cfg.Automation.Enabled
+	autoFacts.Mode = mode
+	if rt.cfg.Automation.ProbeIntervalSeconds > 0 {
+		autoFacts.ProbeInterval = time.Duration(rt.cfg.Automation.ProbeIntervalSeconds) * time.Second
+	}
+	if rt.Orchestrator != nil {
+		mode = rt.Orchestrator.CurrentMode()
+		autoFacts.Mode = mode
+		if st, err := rt.Orchestrator.Status(); err == nil {
+			autoFacts.Loaded = true
+			autoFacts.GlobalPaused = st.GlobalPaused
+			autoFacts.DNSPaused = st.DNSPaused
+			autoFacts.N8NPaused = st.N8NPaused
+			autoFacts.EmergencyStop = st.EmergencyStop
+			autoFacts.EmergencyStopBy = st.EmergencyStopBy
+			autoFacts.EmergencyStopWhy = st.EmergencyStopWhy
+			autoFacts.EmergencyStopAt = st.EmergencyStopAt
+			autoFacts.Coordinator = st.Coordinator
+			autoFacts.LastEvaluatedAt = st.LastEvaluatedAt
+			autoFacts.FrozenServices = append([]string(nil), st.FrozenServices...)
+			autoFacts.ProtectedInbounds = st.ProtectedInbounds
+			autoFacts.ComponentPaused = st.ComponentPaused
+			autoFacts.PendingPlans = st.PendingPlans
+			autoFacts.ActiveOperations = st.ActiveOperations
+		}
+	}
+
+	var dnsFacts dashboard.DNSFacts
+	dnsFacts.Enabled = rt.cfg.DNSManager.Enabled
+	dnsFacts.Provider = rt.cfg.DNSManager.Provider
+	if rt.Store != nil {
+		if eps, err := rt.Store.ListServiceEndpoints(); err == nil {
+			dnsFacts.Endpoints = len(eps)
+			for _, ep := range eps {
+				if ep.Frozen {
+					dnsFacts.Frozen++
+				}
+				hs := strings.ToLower(strings.TrimSpace(ep.HealthStatus))
+				if hs != "" && hs != "unknown" {
+					dnsFacts.HealthKnown++
+					if hs == "healthy" || hs == "ok" {
+						dnsFacts.Healthy++
+					}
+				}
+			}
+		}
+	}
+
+	n8nHealth := rt.N8NHealth(ctx)
+	n8nFacts := dashboard.N8NFacts{
+		Enabled:          rt.cfg.N8N.Enabled,
+		Paused:           n8nHealth.Paused,
+		Reachable:        n8nHealth.Reachable,
+		Mode:             firstNonEmpty(rt.cfg.N8N.Management, "none"),
+		BaseURL:          firstNonEmpty(n8nHealth.BaseURL, rt.cfg.N8N.BaseURL),
+		Version:          rt.cfg.N8N.ServerVersion,
+		Error:            n8nHealth.Error,
+		CheckedAt:        n8nHealth.CheckedAt,
+		OutboxQueued:     n8nHealth.OutboxQueued,
+		OutboxDeadLetter: n8nHealth.OutboxDeadLetter,
+	}
+	if rt.Store != nil {
+		if workflows, err := rt.Store.ListN8NInstalledWorkflows(); err == nil && len(workflows) > 0 {
+			templates, _ := orchestration.LoadWorkflowTemplates(rt.cfg.N8N.TemplateDir)
+			sums := make(map[string]string, len(templates))
+			for _, t := range templates {
+				sums[t.Name] = t.Checksum
+			}
+			for _, wf := range workflows {
+				state := orchestration.WorkflowStateCurrent
+				if wantSum, ok := sums[wf.Name]; ok && wantSum != "" && wf.Checksum != wantSum {
+					state = orchestration.WorkflowStateUpdate
+				}
+				n8nFacts.Workflows = append(n8nFacts.Workflows, dashboard.Workflow{
+					Name:           wf.Name,
+					State:          state,
+					Published:      wf.Published,
+					Registered:     wf.RemoteID != "",
+					LastVerifiedAt: wf.LastVerifiedAt,
+				})
+			}
+		}
+	}
+
+	var aiFacts dashboard.AIFacts
+	aiFacts.Provider = rt.cfg.AI.APIBaseURL
+	if rt.Advisor != nil {
+		bs := rt.Advisor.BudgetStatus()
+		lastOK, lastAt := rt.Advisor.LastProviderStatus()
+		aiFacts.Enabled = bs.Enabled
+		aiFacts.UsedToday = bs.UsedToday
+		aiFacts.MaxPerDay = bs.MaxRequestsPerDay
+		aiFacts.LastProviderOK = lastOK
+		aiFacts.LastProviderAt = lastAt
+		aiFacts.OfflineFallback = !bs.Enabled || (bs.MaxRequestsPerDay > 0 && bs.UsedToday >= bs.MaxRequestsPerDay) || (!lastAt.IsZero() && !lastOK)
+	}
+
+	return dashboard.Build(ctx, dashboard.Sources{
+		Version:   version,
+		Mode:      mode,
+		Objective: objective,
+		Store:     rt.Store,
+		Autopilot: autoFacts,
+		N8N:       n8nFacts,
+		AI:        aiFacts,
+		DNS:       dnsFacts,
+	})
+}
+
+// Close releases the coordination lease. The daemon calls it on shutdown.
+func (rt *Runtime) Close() error {
+	if rt == nil || rt.Orchestrator == nil {
+		return nil
+	}
+	return rt.Orchestrator.ReleaseCoordination()
+}

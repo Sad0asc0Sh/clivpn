@@ -377,6 +377,9 @@ func (e *Engine) Prepare(ctx context.Context, p Plan, actor string) (*storage.Op
 	if err != nil {
 		return nil, err
 	}
+	if err := e.assertInboundNotProtected(p.NodeID, p.InboundID); err != nil {
+		return nil, err
+	}
 	if err := e.assertInboundAvailable(p.NodeID, p.InboundID); err != nil {
 		return nil, err
 	}
@@ -510,6 +513,25 @@ func (e *Engine) assertInboundAvailable(nodeID string, inboundID int) error {
 	return e.assertNoInFlightOperation(nodeID, inboundID)
 }
 
+// CodeInboundProtected is the reason code of a mutation refused by a manual protection.
+const CodeInboundProtected = "inbound_protected"
+
+// assertInboundNotProtected denies a new mutation of an inbound that an operator protected
+// manually. A manual protection is never overridden by automation and is lifted only by an
+// explicit operator action. Protective rollback and reconciliation stay available.
+func (e *Engine) assertInboundNotProtected(nodeID string, inboundID int) error {
+	protected, err := e.store.IsInboundProtected(nodeID, inboundID)
+	if err != nil {
+		return snapshotErr(CodeInboundProtected, "inspect inbound protections: %v", err)
+	}
+	if protected {
+		return snapshotErr(CodeInboundProtected,
+			"inbound %s/%d is protected by a manual operator lock; lift the protection before mutating",
+			nodeID, inboundID)
+	}
+	return nil
+}
+
 // PauseState is the persistent operator kill-switch state.
 type PauseState struct {
 	Paused bool      `json:"paused"`
@@ -570,8 +592,8 @@ func (e *Engine) Resume(ctx context.Context, actor string) error {
 	return e.store.SetSetting(SettingPausedAt, strconv.FormatInt(e.clock().Unix(), 10))
 }
 
-// assertNotPaused denies a new mutation when remediation is paused or when the
-// pause state cannot be read reliably.
+// assertNotPaused denies a new mutation when remediation or the global emergency stop
+// is active, or when either pause state cannot be read reliably.
 func (e *Engine) assertNotPaused(ctx context.Context) error {
 	st, err := e.PauseState(ctx)
 	if err != nil {
@@ -580,20 +602,37 @@ func (e *Engine) assertNotPaused(ctx context.Context) error {
 	if st.Paused {
 		return snapshotErr(CodePaused, "remediation is paused (by %s); run 'clivpn remediate resume' to allow new mutations", st.By)
 	}
+	rawStop, err := e.store.Setting("autopilot_emergency_stop")
+	if err != nil {
+		return snapshotErr(CodePauseUnreadable, "read emergency stop: %v", err)
+	}
+	if strings.TrimSpace(rawStop) != "" {
+		var stop struct {
+			Engaged bool   `json:"engaged"`
+			By      string `json:"by"`
+		}
+		if err := json.Unmarshal([]byte(rawStop), &stop); err != nil {
+			return snapshotErr(CodePauseUnreadable, "unreadable emergency stop: %v", err)
+		}
+		if stop.Engaged {
+			return snapshotErr(CodePaused, "emergency stop is engaged (by %s); release emergency stop before allowing new mutations", stop.By)
+		}
+	}
 	return nil
 }
 
 // Status is a read-only operational summary.
 type Status struct {
-	Pause           PauseState
-	AutoApply       bool
-	ActiveLocks     []storage.Lock
-	Unfinished      []storage.Operation
-	Blocking        []storage.Operation
-	SnapshotKeyID   string
-	SnapshotKeyPath string
-	SupportedProtos []string
-	SnapshotSchema  int
+	Pause             PauseState
+	AutoApply         bool
+	ActiveLocks       []storage.Lock
+	Unfinished        []storage.Operation
+	Blocking          []storage.Operation
+	ProtectedInbounds []storage.InboundProtection
+	SnapshotKeyID     string
+	SnapshotKeyPath   string
+	SupportedProtos   []string
+	SnapshotSchema    int
 }
 
 // Status returns a read-only view of the remediation subsystem.
@@ -610,6 +649,9 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	}
 	if unfinished, err := e.store.UnfinishedOperations(); err == nil {
 		st.Unfinished = unfinished
+	}
+	if protections, err := e.store.ListInboundProtections(); err == nil {
+		st.ProtectedInbounds = protections
 	}
 	st.SupportedProtos = SupportedProtocols()
 	st.SnapshotSchema = storage.SnapshotSchemaVersion

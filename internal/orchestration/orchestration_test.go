@@ -31,6 +31,7 @@ func openTestStore(t *testing.T) *storage.Store {
 }
 
 func TestValidateWorkflowTemplatesRealRepo(t *testing.T) {
+	// The files on disk and the copy embedded in the binary must be the same reviewed set.
 	reports, err := ValidateWorkflowTemplates(filepath.Join("..", "..", "deploy", "n8n"))
 	if err != nil {
 		t.Fatalf("expected all deploy/n8n templates to validate cleanly, got %v (%+v)", err, reports)
@@ -38,13 +39,50 @@ func TestValidateWorkflowTemplatesRealRepo(t *testing.T) {
 	if len(reports) != 4 {
 		t.Fatalf("expected 4 workflow reports, got %d", len(reports))
 	}
-	for _, r := range reports {
+	embedded, err := ValidateWorkflowTemplates("")
+	if err != nil || len(embedded) != len(reports) {
+		t.Fatalf("embedded templates must validate and match the on-disk set: %v (%d)", err, len(embedded))
+	}
+	for i, r := range reports {
 		if r.Active {
 			t.Fatalf("workflow %s must have active=false by default", r.File)
 		}
 		if !r.Valid {
 			t.Fatalf("workflow %s invalid: %v", r.File, r.Issues)
 		}
+		// Deterministic ids are what make repeated imports idempotent on n8n.
+		if err := ValidateRemoteWorkflowID(r.ID); err != nil {
+			t.Fatalf("workflow %s: %v", r.File, err)
+		}
+		if r.WebhookPath == "" {
+			t.Fatalf("workflow %s must declare its webhook path", r.File)
+		}
+		if embedded[i].ID != r.ID || embedded[i].WebhookPath != r.WebhookPath {
+			t.Fatalf("embedded template %s differs from the on-disk copy", r.File)
+		}
+	}
+}
+
+func TestValidateWorkflowTemplatesRejectsWebhookWithoutWebhookID(t *testing.T) {
+	dir := t.TempDir()
+	// Verified against n8n 3.4.4: this definition imports and publishes cleanly, but the
+	// production webhook is never registered because the node carries no webhookId.
+	bad := `{
+		"id": "ClivpnProbe00001",
+		"name": "Probe",
+		"active": false,
+		"nodes": [
+			{"id":"1","name":"W","type":"n8n-nodes-base.webhook","typeVersion":2,"parameters":{"path":"x"}}
+		],
+		"connections": {},
+		"settings": {"executionOrder":"v1"}
+	}`
+	for _, fn := range templateFiles() {
+		_ = os.WriteFile(filepath.Join(dir, fn), []byte(bad), 0o600)
+	}
+	_, err := ValidateWorkflowTemplates(dir)
+	if err == nil {
+		t.Fatal("expected the validator to reject a webhook node without webhookId")
 	}
 }
 
@@ -61,7 +99,7 @@ func TestValidateWorkflowTemplatesRejectsActiveOrDangerousNode(t *testing.T) {
 		"connections": {"W":{"main":[[{"node":"S","type":"main","index":0}]]}},
 		"settings": {"executionOrder":"v1"}
 	}`
-	for _, fn := range expectedWorkflowFiles {
+	for _, fn := range templateFiles() {
 		_ = os.WriteFile(filepath.Join(dir, fn), []byte(bad), 0o600)
 	}
 	_, err := ValidateWorkflowTemplates(dir)

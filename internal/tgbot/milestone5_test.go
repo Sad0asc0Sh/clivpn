@@ -66,7 +66,7 @@ func TestMilestone5TelegramAutomationCenterAdminAndSafety(t *testing.T) {
 
 	bot, err := New(Config{
 		Token: "TEST_TOKEN", APIBaseURL: mock.srv.URL, AdminChatIDs: []int64{42},
-		Language: "fa", Version: "v1.8.0",
+		Language: "fa", Version: "v1.9.0",
 	}, Dependencies{
 		Store:            st,
 		Automation:       orch,

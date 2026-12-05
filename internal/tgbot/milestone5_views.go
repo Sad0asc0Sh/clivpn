@@ -238,7 +238,7 @@ func (b *Bot) autoMenuView(_ context.Context) (string, *InlineKeyboardMarkup, er
 	}
 
 	var sb strings.Builder
-	sb.WriteString("<b>🤖 مرکز اتوماسیون، بازیابی سرویس و DNS (v1.8.0)</b>\n\n")
+	sb.WriteString("<b>🤖 مرکز اتوماسیون، بازیابی سرویس و DNS (v1.9.0)</b>\n\n")
 	fmt.Fprintf(&sb, "• حالت سیاست: <code>%s</code> | ارائه‌دهنده DNS: <code>%s</code>\n",
 		html.EscapeString(mode), html.EscapeString(nonEmptyStr(b.deps.DNSConfig.Provider, "disabled")))
 	fmt.Fprintf(&sb, "• توقف سراسری: <code>%v</code> | توقف DNS: <code>%v</code> | توقف n8n: <code>%v</code>\n",

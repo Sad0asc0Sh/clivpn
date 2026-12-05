@@ -402,3 +402,98 @@ n8n:
 		t.Fatalf("expected valid templates report: %s", out.String())
 	}
 }
+
+func TestMilestone6CLISettingsEmergencyStopProtectInboundDashboardAndInit(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "m6-cli.db")
+	cfgPath := filepath.Join(tmp, "config.yaml")
+
+	cfgYAML := fmt.Sprintf(`mode: panel
+storage:
+  db_path: %s
+custom_legacy_section:
+  keep_me: true
+automation:
+  enabled: true
+  mode: shadow
+dns_manager:
+  enabled: true
+  provider: mock
+  allowed_zones:
+    - example.com
+n8n:
+  enabled: false
+`, dbPath)
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Settings set updates operator surface while preserving custom_legacy_section.
+	var out bytes.Buffer
+	if err := runSettingsCLI(&out, []string{
+		"set", "--config", cfgPath,
+		"--mode", "approval", "--objective", "gaming",
+		"--authorized-servers", "node-a,node-b",
+		"--ai-daily-budget", "25", "--json",
+	}); err != nil {
+		t.Fatalf("settings set: %v", err)
+	}
+	savedRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(savedRaw), "custom_legacy_section:") || !strings.Contains(string(savedRaw), "keep_me: true") {
+		t.Fatalf("settings set must preserve unknown legacy config keys:\n%s", string(savedRaw))
+	}
+	if !strings.Contains(out.String(), `"performance_objective": "gaming"`) || !strings.Contains(out.String(), `"automation_mode": "approval"`) {
+		t.Fatalf("unexpected settings JSON: %s", out.String())
+	}
+
+	// 2. Manual inbound protection & emergency stop CLI roundtrip.
+	out.Reset()
+	if err := runAutomationCLI(&out, []string{
+		"protect-inbound", "protect", "--config", cfgPath,
+		"--node", "node-a", "--inbound", "443", "--reason", "manual lock", "--json",
+	}); err != nil {
+		t.Fatalf("protect-inbound protect: %v", err)
+	}
+	out.Reset()
+	if err := runAutomationCLI(&out, []string{"emergency-stop", "engage", "--config", cfgPath, "--reason", "drill", "--json"}); err != nil {
+		t.Fatalf("emergency-stop engage: %v", err)
+	}
+	if err := runAutomationCLI(&bytes.Buffer{}, []string{"emergency-stop", "release", "--config", cfgPath}); err == nil {
+		t.Fatal("emergency-stop release without --ack must fail")
+	}
+
+	// 3. Dashboard & unified status surface real emergency stop + locks without health %.
+	out.Reset()
+	if err := runDashboardCLI(&out, []string{"--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("dashboard --json: %v", err)
+	}
+	if !strings.Contains(out.String(), `"version": "`+version+`"`) || !strings.Contains(out.String(), `"EmergencyStop": true`) {
+		t.Fatalf("unexpected dashboard JSON: %s", out.String())
+	}
+	out.Reset()
+	if err := runUnifiedStatusCLI(&out, []string{"--config", cfgPath}); err != nil {
+		t.Fatalf("unified status: %v", err)
+	}
+	if !strings.Contains(out.String(), "CLIVPN Unified Dashboard ("+version) {
+		t.Fatalf("unified status missing dashboard section:\n%s", out.String())
+	}
+
+	// 4. n8n setup read-only + non-interactive init.
+	out.Reset()
+	if err := runN8NCLI(&out, []string{"setup", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatalf("n8n setup: %v", err)
+	}
+	if !strings.Contains(out.String(), `"setup":`) {
+		t.Fatalf("expected setup report in n8n setup JSON: %s", out.String())
+	}
+	out.Reset()
+	if err := runInitCLI(&out, nil, []string{"--config", cfgPath, "--non-interactive", "--json"}); err != nil {
+		t.Fatalf("init --non-interactive: %v", err)
+	}
+	if !strings.Contains(out.String(), `"Safety Invariants"`) {
+		t.Fatalf("init report missing doctor checks: %s", out.String())
+	}
+}

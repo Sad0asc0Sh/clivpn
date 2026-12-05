@@ -72,27 +72,28 @@ func ispFilterKeyboard(language, view, active string) *InlineKeyboardMarkup {
 }
 
 func mainKeyboard(language string) *InlineKeyboardMarkup {
-	if language == "en" {
-		return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
-			{button("📊 Health matrix", "matrix"), button("⚡ Protocol speed", "speed")},
-			{button("📍 Compare locations", "locations"), button("⬆️⬇️ Upload & Download", "updown")},
-			{button("🛡️ Probing", "probes"), button("🖥️ Nodes", "nodes")},
-			{button("⚙️ Kernel (BBR)", "kernel"), button("🩺 Health check", "doctor")},
-			{button("🤖 AI analysis", "ai"), button("🔧 Anti-DPI (MCP)", "plan")},
-			{button("🧪 AIO Benchmarks", "bench:menu"), button("🛡️ Automation & Recovery", "auto:menu")},
-			{button("🔔 Alerts", "alerts"), button("🔄 Sync 3x-ui", "sync")},
-			{button("♻️ Refresh", "refresh")},
-		}}
+	return mainKeyboardWithStop(language, false)
+}
+
+func mainKeyboardWithStop(language string, emergencyStopped bool) *InlineKeyboardMarkup {
+	stopBtn := button(localized(language, "🛑 توقف اضطراری", "🛑 Emergency Stop"), "ux:estop:confirm")
+	if emergencyStopped {
+		stopBtn = button(localized(language, "▶️ خروج از توقف اضطراری", "▶️ Release Emergency Stop"), "ux:estop:release_confirm")
 	}
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
-		{button("📊 ماتریس سلامت", "matrix"), button("⚡ سرعت پروتکل‌ها", "speed")},
-		{button("📍 مقایسه لوکیشن‌ها", "locations"), button("⬆️⬇️ آپلود و دانلود", "updown")},
-		{button("🛡️ Probing", "probes"), button("🖥️ وضعیت نودها", "nodes")},
-		{button("⚙️ وضعیت کرنل (BBR)", "kernel"), button("🩺 چک سلامت", "doctor")},
-		{button("🤖 تحلیل هوش مصنوعی", "ai"), button("🔧 ضد-DPI (MCP)", "plan")},
-		{button("🧪 اندازه‌گیری AIO", "bench:menu"), button("🤖 اتوماسیون و بازیابی", "auto:menu")},
-		{button("🔔 هشدارها", "alerts"), button("🔄 سینک 3x-ui", "sync")},
-		{button("♻️ بروزرسانی", "refresh")},
+		{
+			button(localized(language, "📊 داشبورد", "📊 Dashboard"), "ux:dash"),
+			button(localized(language, "🤖 اتوپایلت هوشمند", "🤖 Smart Autopilot"), "ux:autopilot"),
+		},
+		{
+			button(localized(language, "🖥️ اینباندها و سرورها", "🖥️ Inbounds & Servers"), "ux:infra"),
+			button(localized(language, "📡 کیفیت اپراتورها", "📡 ISP Quality"), "ux:isp"),
+		},
+		{
+			button(localized(language, "📜 گزارش عملیات", "📜 Operations Log"), "ux:ops"),
+			button(localized(language, "⚙️ تنظیمات", "⚙️ Settings"), "ux:settings"),
+		},
+		{stopBtn},
 	}}
 }
 
@@ -477,23 +478,8 @@ func (b *Bot) dashboard(ctx context.Context) (string, *InlineKeyboardMarkup, err
 	}
 	recent, base, _, probeScores, _ := b.loadTelemetryContext(time.Hour)
 	verdict := b.executiveVerdict(recent, base, inbounds, probeScores)
-	var text string
-	if b.cfg.Language == "en" {
-		text = fmt.Sprintf("<b>clivpn %s — Admin Panel</b>\n", html.EscapeString(b.cfg.Version))
-		if verdict != "" {
-			text += verdict + "\n"
-		}
-		text += fmt.Sprintf("\n🟢 Nodes online: <b>%d/%d</b>\n📡 Direct inbounds: <b>%d</b>\n🔧 MCP: <b>%s</b>\n🔔 Alerts (24h): <b>%d</b>",
-			online, len(nodes), direct, html.EscapeString(mcpStatus), alerts)
-	} else {
-		text = fmt.Sprintf("<b>clivpn %s — پنل مدیریت</b>\n", html.EscapeString(b.cfg.Version))
-		if verdict != "" {
-			text += verdict + "\n"
-		}
-		text += fmt.Sprintf("\n🟢 نودهای آنلاین: <b>%d/%d</b>\n📡 اینباند Direct: <b>%d</b>\n🔧 وضعیت MCP: <b>%s</b>\n🔔 هشدارهای ۲۴ ساعت: <b>%d</b>",
-			online, len(nodes), direct, html.EscapeString(mcpStatus), alerts)
-	}
-	return text, mainKeyboard(b.cfg.Language), nil
+	model := b.buildDashboardModel(ctx)
+	return b.renderUnifiedDashboardText(ctx, model, verdict, online, len(nodes), direct, mcpStatus, alerts), mainKeyboardWithStop(b.cfg.Language, model.AutopilotFacts.EmergencyStop), nil
 }
 
 func (b *Bot) matrix(ctx context.Context) (string, *InlineKeyboardMarkup, error) {

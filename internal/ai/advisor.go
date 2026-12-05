@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"clivpn/internal/geoip"
@@ -27,6 +28,11 @@ type Config struct {
 	Language    string `yaml:"language"` // fa | en
 	DailyDigest bool   `yaml:"daily_digest"`
 	ProxyURL    string `yaml:"proxy_url,omitempty"`
+	// MaxRequestsPerDay bounds every provider request (incident briefs and analyses).
+	MaxRequestsPerDay int `yaml:"max_requests_per_day"`
+	// MaxIncidentReportsPerEpisode bounds automatic briefs per incident episode per day.
+	// An explicit operator request is not subject to this cadence limit.
+	MaxIncidentReportsPerEpisode int `yaml:"max_incident_reports_per_episode"`
 }
 
 // RouteSummary is one anonymized aggregated route row. It deliberately has no
@@ -119,14 +125,58 @@ type LabValidationSummary struct {
 	DeploymentAuthorized   bool    `json:"deployment_authorized"` // always false
 }
 
+// ServiceHealthSummary captures anonymized service/server availability counts.
+type ServiceHealthSummary struct {
+	TotalServers      int      `json:"total_servers"`
+	OnlineServers     int      `json:"online_servers"`
+	Endpoints         int      `json:"endpoints"`
+	Healthy           int      `json:"healthy"`
+	FrozenServices    int      `json:"frozen_services"`
+	ProtectedInbounds int      `json:"protected_inbounds"`
+	DegradedReasons   []string `json:"degraded_reasons,omitempty"`
+}
+
+// IncidentDigest summarizes one open or recurring incident without exposing secrets.
+type IncidentDigest struct {
+	IncidentID    string `json:"incident_id"`
+	ServiceID     string `json:"service_id"`
+	Category      string `json:"category"`
+	Severity      string `json:"severity"`
+	Occurrences   int    `json:"occurrences"`
+	EvidenceStale bool   `json:"evidence_stale,omitempty"`
+}
+
+// RecurringFaultSummary captures repeated operational fault categories per service.
+type RecurringFaultSummary struct {
+	Category  string    `json:"category"`
+	ServiceID string    `json:"service_id"`
+	Count     int       `json:"count"`
+	LatestAt  time.Time `json:"latest_at,omitempty"`
+}
+
+// RecoveryOutcomeSummary summarizes one recent recovery action outcome.
+type RecoveryOutcomeSummary struct {
+	OperationID      string `json:"operation_id"`
+	ServiceID        string `json:"service_id"`
+	Action           string `json:"action"`
+	Status           string `json:"status"`
+	RollbackVerified bool   `json:"rollback_verified,omitempty"`
+}
+
 // Input is the full anonymized snapshot handed to the model.
 type Input struct {
 	GeneratedAt       time.Time                  `json:"generated_at"`
+	Objective         string                     `json:"objective,omitempty"`
 	Routes            []RouteSummary             `json:"routes"`
 	BenchmarkEvidence []BenchmarkEvidenceSummary `json:"benchmark_evidence,omitempty"`
 	ISPCoverage       []ISPCoverageSummary       `json:"isp_coverage,omitempty"`
 	Capability        *CapabilitySummary         `json:"capability,omitempty"`
 	LabValidations    []LabValidationSummary     `json:"lab_validations,omitempty"`
+	ServiceHealth     *ServiceHealthSummary      `json:"service_health,omitempty"`
+	OpenIncidents     []IncidentDigest           `json:"open_incidents,omitempty"`
+	RecurringFaults   []RecurringFaultSummary    `json:"recurring_faults,omitempty"`
+	Recoveries        []RecoveryOutcomeSummary   `json:"recovery_outcomes,omitempty"`
+	MissingEvidence   []string                   `json:"missing_evidence,omitempty"`
 }
 
 var (
@@ -151,6 +201,7 @@ func redact(s string) string {
 func Sanitize(in Input) Input {
 	out := Input{
 		GeneratedAt: in.GeneratedAt,
+		Objective:   redact(in.Objective),
 		Routes:      make([]RouteSummary, len(in.Routes)),
 	}
 	for i, r := range in.Routes {
@@ -219,6 +270,51 @@ func Sanitize(in Input) Input {
 			out.ISPCoverage[i] = c
 		}
 	}
+	if in.ServiceHealth != nil {
+		sh := *in.ServiceHealth
+		if len(sh.DegradedReasons) > 0 {
+			reasons := make([]string, len(sh.DegradedReasons))
+			for i, r := range sh.DegradedReasons {
+				reasons[i] = redact(r)
+			}
+			sh.DegradedReasons = reasons
+		}
+		out.ServiceHealth = &sh
+	}
+	if len(in.OpenIncidents) > 0 {
+		out.OpenIncidents = make([]IncidentDigest, len(in.OpenIncidents))
+		for i, inc := range in.OpenIncidents {
+			inc.IncidentID = redact(inc.IncidentID)
+			inc.ServiceID = redact(inc.ServiceID)
+			inc.Category = redact(inc.Category)
+			inc.Severity = redact(inc.Severity)
+			out.OpenIncidents[i] = inc
+		}
+	}
+	if len(in.RecurringFaults) > 0 {
+		out.RecurringFaults = make([]RecurringFaultSummary, len(in.RecurringFaults))
+		for i, rf := range in.RecurringFaults {
+			rf.Category = redact(rf.Category)
+			rf.ServiceID = redact(rf.ServiceID)
+			out.RecurringFaults[i] = rf
+		}
+	}
+	if len(in.Recoveries) > 0 {
+		out.Recoveries = make([]RecoveryOutcomeSummary, len(in.Recoveries))
+		for i, rv := range in.Recoveries {
+			rv.OperationID = redact(rv.OperationID)
+			rv.ServiceID = redact(rv.ServiceID)
+			rv.Action = redact(rv.Action)
+			rv.Status = redact(rv.Status)
+			out.Recoveries[i] = rv
+		}
+	}
+	if len(in.MissingEvidence) > 0 {
+		out.MissingEvidence = make([]string, len(in.MissingEvidence))
+		for i, me := range in.MissingEvidence {
+			out.MissingEvidence[i] = redact(me)
+		}
+	}
 	return out
 }
 
@@ -228,9 +324,74 @@ func BuildPayload(in Input) ([]byte, error) {
 }
 
 // Advisor queries an OpenAI-compatible chat-completions endpoint.
+//
+// The advisor is advisory-only by construction: it sends sanitized aggregate structs to a
+// chat-completions endpoint and has no tool, function-calling, command, or MCP capability.
 type Advisor struct {
-	cfg Config
-	hc  *http.Client
+	cfg   Config
+	hc    *http.Client
+	clock func() time.Time
+
+	// mu serializes budget checks with request reservation.
+	mu          sync.Mutex
+	ledger      RequestLedger
+	memDay      string
+	memByKind   map[string]int
+	memEpisodes map[string]int
+
+	// lastProviderOK and lastProviderAt remember the latest provider outcome for the dashboard.
+	lastProviderOK bool
+	lastProviderAt time.Time
+}
+
+// noteProvider records the outcome of one provider call (operator visibility only).
+func (a *Advisor) noteProvider(ok bool) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.lastProviderOK, a.lastProviderAt = ok, a.now()
+	a.mu.Unlock()
+}
+
+// LastProviderStatus reports the outcome and time of the most recent provider call.
+func (a *Advisor) LastProviderStatus() (ok bool, at time.Time) {
+	if a == nil {
+		return false, time.Time{}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastProviderOK, a.lastProviderAt
+}
+
+// providerPost sends one chat completion and records the provider outcome.
+func (a *Advisor) providerPost(ctx context.Context, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if a.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
+	}
+	resp, err := a.hc.Do(req)
+	if err != nil {
+		a.noteProvider(false)
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		a.noteProvider(false)
+		return nil, fmt.Errorf("ai endpoint: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		a.noteProvider(false)
+		return nil, err
+	}
+	a.noteProvider(true)
+	return raw, nil
 }
 
 // New builds an advisor. A nil httpClient uses a 60s-timeout default.
@@ -241,6 +402,12 @@ func New(cfg Config, httpClient *http.Client) *Advisor {
 	if cfg.Model == "" {
 		cfg.Model = "gpt-4o-mini"
 	}
+	budget := Budget{
+		MaxRequestsPerDay:            cfg.MaxRequestsPerDay,
+		MaxIncidentReportsPerEpisode: cfg.MaxIncidentReportsPerEpisode,
+	}.normalized()
+	cfg.MaxRequestsPerDay = budget.MaxRequestsPerDay
+	cfg.MaxIncidentReportsPerEpisode = budget.MaxIncidentReportsPerEpisode
 	if httpClient == nil {
 		tr := &http.Transport{}
 		if cfg.ProxyURL != "" {
@@ -250,7 +417,17 @@ func New(cfg Config, httpClient *http.Client) *Advisor {
 		}
 		httpClient = &http.Client{Timeout: 60 * time.Second, Transport: tr}
 	}
-	return &Advisor{cfg: cfg, hc: httpClient}
+	return &Advisor{cfg: cfg, hc: httpClient, memByKind: map[string]int{}, memEpisodes: map[string]int{}}
+}
+
+// SetClock overrides the budget window clock (tests).
+func (a *Advisor) SetClock(fn func() time.Time) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.mu.Lock()
+	a.clock = fn
+	a.mu.Unlock()
 }
 
 func (a *Advisor) endpoint() string {
@@ -263,20 +440,19 @@ func (a *Advisor) endpoint() string {
 
 func systemPrompt(lang string) string {
 	if lang == "en" {
-		return "You are a network anti-DPI advisor for a 3x-ui proxy panel serving Iranian ISPs. " +
+		return "You are a read-only SRE and anti-DPI advisor for a 3x-ui proxy panel serving Iranian ISPs. " +
 			"Given anonymized aggregated route metrics (ISP/province, protocol/transport/security [reality/tls/none], " +
 			"success%, p50/p95 RTT, early-drop%, retrans_pct, throttle_pct, goodput_kbps, up_retrans_pct, up_throttle_pct, up_goodput_kbps, probe_score) " +
-			"plus optional sanitized benchmark_evidence, isp_coverage, capability, and isolated lab_validations summaries, " +
-			"produce a concise actionable analysis: identify which exact Direct protocol+transport+security stack performs best per ISP for both Download and Upload, " +
+			"plus optional sanitized benchmark_evidence, isp_coverage, capability, isolated lab_validations, service_health, open_incidents, recurring_faults, recovery_outcomes, missing_evidence, and performance objective summaries, " +
+			"produce a concise actionable analysis: summarize service health trends and authorized recovery outcomes, identify recurring faults and missing/stale evidence gaps (INSUFFICIENT_EVIDENCE, capability UNKNOWN/CONFLICTING), " +
+			"identify which exact Direct protocol+transport+security stack performs best per ISP for both Download and Upload, " +
 			"pinpoint routes suffering mid-stream DPI packet loss (retrans_pct/up_retrans_pct >= 8%) or burst-then-throttle capping (throttle_pct/up_throttle_pct >= 30% or low goodput_kbps/up_goodput_kbps) even if handshake success is 100%, " +
-			"highlight inbounds with probing risk (probe_score >= 40), highlight missing ISP coverage (INSUFFICIENT_EVIDENCE) and capability UNKNOWN/CONFLICTING states, and suggest concrete review candidates " +
-			"(port rotation, REALITY target/SNI swap, transport switch e.g. tcp -> xhttp/ws). Treat lab_validations (both real containerized real_runtime_validated and synthetic fixtures) strictly as local isolated checks—NEVER as Iranian ISP field evidence. Your role is strictly advisory: deterministic policy gates remain authoritative; never authorize deployment, never output auto-apply commands, and never invent raw IPs, measurements, or credentials. Be brief."
+			"highlight probing risk (probe_score >= 40), and suggest operator-reviewed comparison candidates. Treat lab_validations strictly as local isolated checks—NEVER as Iranian ISP field evidence. Your role is strictly advisory: deterministic policy gates remain authoritative; never authorize deployment or infrastructure mutation, never output commands/MCP actions, and never invent raw IPs, measurements, or credentials. Be brief."
 	}
-	return "شما مشاور ضد-DPI شبکه برای پنل 3x-ui و ISPهای ایران هستید. " +
-		"با دریافت متریک‌های تجمیعی و ناشناس مسیرها (ISP/استان، پروتکل/ترنسپورت/امنیت [reality/tls/none]، درصد موفقیت هندشیک، RTT p50/p95، افت زودهنگام، retrans_pct، throttle_pct، goodput_kbps، متریک‌های آپلود up_retrans_pct/up_throttle_pct/up_goodput_kbps و امتیاز probing) و خلاصه شواهد اندازه‌گیری (benchmark_evidence، isp_coverage، capability و lab_validations)، " +
-		"یک تحلیل کوتاه و مشورتی ارائه دهید: مشخص کنید کدام ترکیب پروتکل+ترنسپورت+امنیت Direct برای هر ISP بهترین سرعت واقعی دانلود و آپلود را دارد، " +
-		"کدام مسیرها با وجود موفقیت ۱۰۰٪ هندشیک دچار افت بسته بین مسیر (retrans_pct/up_retrans_pct >= 8%) یا تروتل دانلود/آپلود (throttle_pct/up_throttle_pct >= 30%) شده‌اند، " +
-		"کدام اینباندها ریسک probing دارند (امتیاز >= 40)، کمبود پوشش اپراتورها (INSUFFICIENT_EVIDENCE) و وضعیت‌های UNKNOWN قابلیت‌ها را صریح بیان کنید. نتایج lab_validations (حتی real_runtime_validated در کانتینر ایزوله) را هرگز به عنوان شواهد واقعی ISPهای ایران تلقی نکنید. نقش شما فقط مشورتی است؛ موتور قطعی سیاست مرجع نهایی است؛ هرگز مجوز اعمال خودکار ندهید و IP خام، اندازه\u200cگیری یا اعتبارنامه جعل نکنید. مختصر باشید."
+	return "شما مشاور فقط-خواندنی SRE و ضد-DPI برای پنل 3x-ui و ISPهای ایران هستید. " +
+		"با دریافت متریک‌های تجمیعی و ناشناس مسیرها (ISP/استان، پروتکل/ترنسپورت/امنیت [reality/tls/none]، درصد موفقیت هندشیک، RTT p50/p95، افت زودهنگام، retrans_pct، throttle_pct، goodput_kbps، متریک‌های آپلود up_retrans_pct/up_throttle_pct/up_goodput_kbps و امتیاز probing) و خلاصه شواهد (benchmark_evidence، isp_coverage، capability، lab_validations، service_health، open_incidents، recurring_faults، recovery_outcomes و missing_evidence)، " +
+		"یک تحلیل کوتاه و مشورتی به فارسی ارائه دهید: روند سلامت سرویس و نتایج بازیابی‌های مجاز را خلاصه کنید، خطاهای تکراری و خلأهای شواهد (INSUFFICIENT_EVIDENCE و وضعیت‌های UNKNOWN قابلیت‌ها) را مشخص کنید، مشخص کنید کدام ترکیب پروتکل+ترنسپورت+امنیت Direct برای هر ISP بهترین سرعت دانلود و آپلود را دارد، " +
+		"مسیرهای دچار افت بسته بین مسیر (retrans_pct/up_retrans_pct >= 8%) یا تروتل دانلود/آپلود (throttle_pct/up_throttle_pct >= 30%) و اینباندهای دارای ریسک probing (امتیاز >= 40) را نشان دهید. نتایج lab_validations را هرگز به عنوان شواهد واقعی ISPهای ایران تلقی نکنید. نقش شما صرفاً مشورتی است؛ موتور قطعی سیاست مرجع نهایی است؛ هرگز مجوز تغییر زیرساخت یا دستور اجرایی صادر نکنید و IP خام، اندازه‌گیری یا اعتبارنامه جعل نکنید. مختصر باشید."
 }
 
 // Analyze sends the anonymized snapshot and returns the model's analysis text.
@@ -286,6 +462,9 @@ func (a *Advisor) Analyze(ctx context.Context, in Input) (string, error) {
 	}
 	if a.cfg.APIBaseURL == "" {
 		return "", fmt.Errorf("ai.api_base_url is not configured")
+	}
+	if err := a.reserve(RequestKindRouteAnalysis, ""); err != nil {
+		return "", err
 	}
 	payload, err := BuildPayload(in)
 	if err != nil {
@@ -303,22 +482,9 @@ func (a *Advisor) Analyze(ctx context.Context, in Input) (string, error) {
 		},
 		"temperature": 0.2,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint(), bytes.NewReader(body))
+	raw, err := a.providerPost(ctx, body)
 	if err != nil {
 		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if a.cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
-	}
-	resp, err := a.hc.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("ai endpoint: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var out struct {
 		Choices []struct {
@@ -340,6 +506,6 @@ func (a *Advisor) Analyze(ctx context.Context, in Input) (string, error) {
 func DemoAnalysis() string {
 	return `تحلیل مسیرها (نمونه):
 • برای MCI (همراه اول) — Tehran بهترین عملکرد: vless+xhttp+reality روی master/44 (موفقیت 100%، Retrans 0.4%، Throttle 0%، Goodput 480 KB/s، RTT 42ms).
-• برای Irancell (ایرانسل) — Tehran: vless+tcp+reality روی master/1 با وجود موفقیت 100% دچار تروتل DPI است (Retrans 11.2%، Throttle 50%، Goodput 24 KB/s) → انتقال کاربران به vless+xhttp+reality یا vless+ws+tls توصیه می‌شود.
-• ریسک probing: master/1 امتیاز 60 (>=40) → چرخش پورت به 2087 و تعویض هدف REALITY به www.cloudflare.com:443 توصیه می‌شود.`
+• برای Irancell (ایرانسل) — Tehran: vless+tcp+reality روی master/1 با وجود موفقیت 100% دچار تروتل DPI است (Retrans 11.2%، Throttle 50%، Goodput 24 KB/s) → مقایسه‌ی اپراتوری با vless+xhttp+reality یا vless+ws+tls پیشنهاد می‌شود.
+• ریسک probing: master/1 امتیاز 60 (>=40) → بازبینی دستی اینباند از طریق مسیر تأیید اپراتور پیشنهاد می‌شود.`
 }

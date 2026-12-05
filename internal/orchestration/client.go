@@ -18,8 +18,6 @@ import (
 	"clivpn/internal/storage"
 )
 
-const SettingN8NPaused = "n8n_paused"
-
 // Client dispatches authenticated, idempotent, allowlisted workflow triggers to self-hosted n8n.
 type Client struct {
 	cfg        config.N8NConfig
@@ -135,21 +133,25 @@ func (c *Client) WorkflowPath(name string) (string, error) {
 	return "", fmt.Errorf("%w: no path mapped for %q", ErrWorkflowNotAllowlisted, w)
 }
 
-func (c *Client) ResolveSigningSecret() string {
-	if c.cfg.SigningSecretEnv != "" {
-		if v := strings.TrimSpace(os.Getenv(c.cfg.SigningSecretEnv)); v != "" {
+// ResolveSigningSecret resolves the shared HMAC secret from the environment variable named by
+// signing_secret_env, the signing_secret_file, or the inline value, in that order.
+func ResolveSigningSecret(cfg config.N8NConfig) string {
+	if cfg.SigningSecretEnv != "" {
+		if v := strings.TrimSpace(os.Getenv(cfg.SigningSecretEnv)); v != "" {
 			return v
 		}
 	}
-	if c.cfg.SigningSecretFile != "" {
-		if b, err := os.ReadFile(c.cfg.SigningSecretFile); err == nil {
+	if cfg.SigningSecretFile != "" {
+		if b, err := os.ReadFile(cfg.SigningSecretFile); err == nil {
 			if v := strings.TrimSpace(string(b)); v != "" {
 				return v
 			}
 		}
 	}
-	return strings.TrimSpace(c.cfg.SigningSecret)
+	return strings.TrimSpace(cfg.SigningSecret)
 }
+
+func (c *Client) ResolveSigningSecret() string { return ResolveSigningSecret(c.cfg) }
 
 func (c *Client) ResolveBearerToken() string {
 	if c.cfg.AuthBearerTokenEnv != "" {
@@ -161,34 +163,13 @@ func (c *Client) ResolveBearerToken() string {
 }
 
 func (c *Client) IsPaused() bool {
-	if c.store == nil {
-		return false
-	}
-	if v, _ := c.store.Setting(SettingN8NPaused); strings.EqualFold(strings.TrimSpace(v), "true") {
-		return true
-	}
-	return false
+	return ReadPauseFlags(c.store).N8N
 }
 
 // IsPausedForWorkflow reports whether dispatch for the named workflow is currently paused.
-// n8n_paused pauses all workflows; automation_paused or dns_paused pauses DNS recovery
-// orchestration while preserving incident notification, verification, and failure reports.
+// The rule lives in PauseFlags.PausesWorkflow and is shared by every component.
 func (c *Client) IsPausedForWorkflow(workflowName string) bool {
-	if c.IsPaused() {
-		return true
-	}
-	if c.store == nil {
-		return false
-	}
-	if strings.TrimSpace(workflowName) == WorkflowAuthorizedDNSRecovery {
-		if v, _ := c.store.Setting("automation_paused"); strings.EqualFold(strings.TrimSpace(v), "true") {
-			return true
-		}
-		if v, _ := c.store.Setting("dns_paused"); strings.EqualFold(strings.TrimSpace(v), "true") {
-			return true
-		}
-	}
-	return false
+	return ReadPauseFlags(c.store).PausesWorkflow(workflowName)
 }
 
 func (c *Client) String() string {
