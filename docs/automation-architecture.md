@@ -1,22 +1,22 @@
-# CLIVPN Milestone 5 Automation Architecture
+# CLIVPN Milestone 5–6 Unified Autopilot Architecture (`v1.9.0`)
 
-## End-to-End Reliability Loop
+## Unified Control Plane Loop (`automation.NewRuntime`)
 
 ```
-ServiceProber / Node Health ──▶ Unified Incident Detector (12 categories)
-                                        │
+ServiceProber / Telemetry ──▶ Unified Incident Detector (durable episode ID, 12 categories)
+                                        │ (single-writer CoordinationLease)
                                         ▼
-                            Advisory AI Incident Brief (CanAuthorizeMutation=false)
+                            Advisory AI Supervisor (Sanitize + daily/episode budget + offline fallback; CanAuthorizeMutation=false)
                                         │
                                         ▼
                      Deterministic Policy Engine (monitor|shadow|approval|controlled_auto)
                                         │
-                     [Safety Controller: pause / freeze / cooldown / oscillation / freshness]
+                     [Safety Controller: emergency stop / pause / freeze / protected inbounds / cooldown / freshness]
                                         │
                ┌────────────────────────┴────────────────────────┐
                ▼                                                 ▼
-   n8n Notification / Audit                          Transactional DNS Recovery Engine
-   (durable outbox + HMAC)                           (snapshot + lock + write + readback + TLS health)
+   Zero-Touch n8n 3.4.4                              Transactional DNS Recovery Engine
+   (setup + outbox + HMAC)                           (snapshot + lock + write + readback + TLS health)
 ```
 
 ## Incident Categories (12 Canonical Classes)

@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"clivpn/internal/ai"
+	"clivpn/internal/automation"
 	"clivpn/internal/config"
-	"clivpn/internal/daemon"
 	"clivpn/internal/doctor"
 	"clivpn/internal/mcp"
 	"clivpn/internal/remediate"
@@ -35,18 +35,20 @@ func aiAnalyze(out io.Writer, cfgPath string, demo bool) error {
 		return err
 	}
 	defer store.Close()
-	advisor := ai.New(ai.Config{
-		Enabled: cfg.AI.Enabled, APIBaseURL: cfg.AI.APIBaseURL, APIKey: cfg.AI.APIKey,
-		Model: cfg.AI.Model, Language: cfg.AI.Language, ProxyURL: cfg.AI.ProxyURL,
-	}, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	text, err := advisor.Analyze(ctx, daemon.BuildAIInput(store, time.Hour))
+	rt, err := buildAutomationRuntime(cfg, store)
 	if err != nil {
 		return err
 	}
+	defer rt.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	res := rt.Advisor.AnalyzeOrFallback(ctx, automation.BuildAIInput(store, time.Hour, cfg.Objective()))
 	fmt.Fprintln(out, tui.Bold+"AI Route & Anti-DPI Analysis"+tui.Reset)
-	fmt.Fprintln(out, text)
+	if res.Source != "ai" {
+		fmt.Fprintf(out, "(source=%s reason=%s advisory_only=%v can_authorize_mutation=%v)\n",
+			res.Source, res.FallbackReason, res.AdvisoryOnly, res.CanAuthorizeMutation)
+	}
+	fmt.Fprintln(out, res.Text)
 	return nil
 }
 

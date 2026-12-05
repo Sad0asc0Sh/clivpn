@@ -11,7 +11,7 @@ import (
 
 func TestRenderDoctor(t *testing.T) {
 	out := RenderDoctor(doctor.DemoChecks())
-	for _, want := range []string{"[PASS]", "[WARN]", "OS & Kernel", "BPF Filter Self-Test", "Kernel Tuning (BBR/Upload)", "3x-ui MCP", "Summary:"} {
+	for _, want := range []string{"[PASS]", "[WARN]", "OS & Kernel", "BPF Filter Self-Test", "Kernel Tuning (BBR/Upload)", "3x-ui MCP", "Autopilot", "Zero-Touch n8n", "Summary:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("doctor output missing %q", want)
 		}
@@ -19,8 +19,8 @@ func TestRenderDoctor(t *testing.T) {
 	if !strings.Contains(out, Green) || !strings.Contains(out, Yellow) {
 		t.Error("doctor output missing ANSI colors")
 	}
-	// 10 pass, 1 warn, 0 fail in the fixture.
-	if !strings.Contains(out, "10 pass, 1 warn, 0 fail") {
+	// 13 pass, 2 warn, 0 fail in the unified Milestone 6 fixture.
+	if !strings.Contains(out, "13 pass, 2 warn, 0 fail") {
 		t.Errorf("summary counts wrong: %s", out)
 	}
 }

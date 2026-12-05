@@ -5,100 +5,28 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"clivpn/internal/ai"
 	"clivpn/internal/automation"
 	"clivpn/internal/config"
-	"clivpn/internal/dnsmanager"
 	"clivpn/internal/orchestration"
 	"clivpn/internal/storage"
 )
 
-func buildMilestone5Runtime(cfg *config.Config, st *storage.Store) (*dnsmanager.Engine, *orchestration.Client, *automation.Orchestrator, error) {
-	var provider dnsmanager.Provider
-	switch strings.ToLower(strings.TrimSpace(cfg.DNSManager.Provider)) {
-	case "mock":
-		mp := dnsmanager.NewMockProvider(cfg.DNSManager.AllowedZones)
-		// Hydrate seeded records from local registry so CLI/test mock state is consistent.
-		if recs, err := st.ListManagedDNSRecords(); err == nil {
-			for _, r := range recs {
-				mp.SeedRecord(dnsmanager.DNSRecord{
-					ID: r.ProviderRecordID, Zone: r.Zone, Name: r.Name, Type: r.RecordType,
-					Content: r.Content, TTL: r.TTL, Proxied: r.Proxied, OwnerTag: r.OwnerTag,
-				})
-			}
-		}
-		provider = mp
-	case "cloudflare":
-		cf, err := dnsmanager.NewCloudflareProvider(dnsmanager.CloudflareConfig{
-			BaseURL:               cfg.DNSManager.APIBaseURL,
-			APIToken:              cfg.DNSManager.APIToken,
-			APITokenEnv:           cfg.DNSManager.APITokenEnv,
-			APITokenFile:          cfg.DNSManager.APITokenFile,
-			AllowedZones:          cfg.DNSManager.AllowedZones,
-			OwnerTag:              cfg.DNSManager.ManagedRecordOwner,
-			AllowInsecureLoopback: cfg.DNSManager.AllowInsecureLoopback,
-			Timeout:               time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		provider = cf
-	}
-
-	var dnsEng *dnsmanager.Engine
-	if provider != nil {
-		var authVer dnsmanager.AuthoritativeVerifier
-		if len(cfg.DNSManager.AuthoritativeResolvers) > 0 || cfg.DNSManager.Provider == "cloudflare" {
-			authVer = &dnsmanager.NetAuthoritativeVerifier{Resolvers: cfg.DNSManager.AuthoritativeResolvers}
-		}
-		hc := &dnsmanager.HTTPServiceHealthChecker{
-			Timeout: time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
-			UseTLS:  true,
-		}
-		pauseCheck := func() (bool, string, error) {
-			p1, _ := st.Setting(automation.SettingAutomationPaused)
-			p2, _ := st.Setting(automation.SettingDNSPaused)
-			if p1 == "true" || p2 == "true" {
-				return true, "paused via persistent operator control", nil
-			}
-			return false, "", nil
-		}
-		snapKey := cfg.Automation.SnapshotKeyPath
-		if snapKey == "" {
-			snapKey = filepath.Join(filepath.Dir(cfg.Storage.DBPath), "dns_snapshot.key")
-		}
-		dnsEng = dnsmanager.NewEngine(st, provider, authVer, hc, pauseCheck, dnsmanager.EngineConfig{
-			Enabled:                    cfg.DNSManager.Enabled,
-			AllowedZones:               cfg.DNSManager.AllowedZones,
-			ManagedRecordOwner:         cfg.DNSManager.ManagedRecordOwner,
-			SnapshotKeyPath:            snapKey,
-			LockLeaseDuration:          time.Duration(cfg.DNSManager.LockLeaseSeconds) * time.Second,
-			LockAcquireTimeout:         time.Duration(cfg.DNSManager.LockAcquireTimeoutSeconds) * time.Second,
-			VerifyTimeout:              time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
-			AllowSubdomainProvisioning: cfg.Automation.AllowSubdomainProvisioning,
-		}, nil)
-	}
-
-	n8nClient, err := orchestration.NewClient(cfg.N8N, st, nil)
+// buildAutomationRuntime assembles the same shared control plane the panel daemon uses.
+// The CLI never wires its own DNS engine, n8n client, advisor, or pause reader.
+func buildAutomationRuntime(cfg *config.Config, st *storage.Store) (*automation.Runtime, error) {
+	rt, err := automation.NewRuntime(cfg, st)
 	if err != nil {
-		n8nClient = nil
+		return nil, err
 	}
-	advisor := ai.New(ai.Config{
-		Enabled:     cfg.AI.Enabled,
-		APIBaseURL:  cfg.AI.APIBaseURL,
-		APIKey:      cfg.AI.APIKey,
-		Model:       cfg.AI.Model,
-		Language:    cfg.AI.Language,
-		DailyDigest: cfg.AI.DailyDigest,
-		ProxyURL:    cfg.AI.ProxyURL,
-	}, nil)
-
-	orch := automation.NewOrchestrator(cfg, st, dnsEng, n8nClient, advisor, nil, nil)
-	return dnsEng, n8nClient, orch, nil
+	for _, w := range rt.Warnings {
+		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
+	return rt, nil
 }
 
 func runAutomationCLI(out io.Writer, args []string) error {
@@ -120,10 +48,14 @@ func runAutomationCLI(out io.Writer, args []string) error {
 	opID := fs.String("op", "", "operation ID")
 	modeArg := fs.String("mode", "", "automation mode: monitor|shadow|approval|controlled_auto")
 	execNow := fs.Bool("execute", false, "execute immediately after approve")
+	ack := fs.Bool("ack", false, "acknowledge emergency stop release")
+	nodeArg := fs.String("node", "master", "node ID for inbound protection")
+	inboundArg := fs.Int("inbound", 0, "inbound ID for inbound protection")
 
 	reordered := reorderFlagsAndPositional(rest, map[string]bool{
 		"config": true, "scope": true, "actor": true, "reason": true,
 		"service": true, "plan": true, "op": true, "mode": true,
+		"node": true, "inbound": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		return err
@@ -135,10 +67,11 @@ func runAutomationCLI(out io.Writer, args []string) error {
 		return err
 	}
 	defer st.Close()
-	_, _, orch, err := buildMilestone5Runtime(cfg, st)
+	rt, err := buildAutomationRuntime(cfg, st)
 	if err != nil {
 		return err
 	}
+	orch := rt.Orchestrator
 
 	switch sub {
 	case "status":
@@ -322,6 +255,10 @@ func runAutomationCLI(out io.Writer, args []string) error {
 
 	case "eval":
 		results, err := orch.RunCycle(context.Background())
+		// A one-shot CLI evaluation never keeps the single-writer lease from the daemon.
+		if rerr := orch.ReleaseCoordination(); rerr != nil && err == nil {
+			err = rerr
+		}
 		if err != nil {
 			return err
 		}
@@ -330,6 +267,94 @@ func runAutomationCLI(out io.Writer, args []string) error {
 		}
 		fmt.Fprintf(out, "evaluated %d service endpoint(s)\n", len(results))
 		return nil
+
+	case "emergency-stop":
+		action := "status"
+		if len(pos) > 0 {
+			action = strings.ToLower(strings.TrimSpace(pos[0]))
+		}
+		switch action {
+		case "status":
+			es, err := orch.EmergencyStopState()
+			if err != nil {
+				return err
+			}
+			if *jsonOut {
+				return writeJSONOut(out, es)
+			}
+			fmt.Fprintf(out, "EmergencyStop=%v By=%q At=%s Reason=%q\n", es.Engaged, es.By, es.At.Format(time.RFC3339), es.Reason)
+			return nil
+		case "engage":
+			if err := orch.EngageEmergencyStop(*actor, *reason); err != nil {
+				return err
+			}
+			if *jsonOut {
+				return writeJSONOut(out, map[string]any{"engaged": true, "actor": *actor, "reason": *reason})
+			}
+			fmt.Fprintf(out, "emergency stop engaged by %s (%s)\n", *actor, *reason)
+			return nil
+		case "release":
+			if err := orch.ReleaseEmergencyStop(*actor, *ack); err != nil {
+				return err
+			}
+			if *jsonOut {
+				return writeJSONOut(out, map[string]any{"engaged": false, "actor": *actor})
+			}
+			fmt.Fprintf(out, "emergency stop released by %s (prior pauses restored)\n", *actor)
+			return nil
+		default:
+			return fmt.Errorf("usage: automation emergency-stop <status|engage|release> [--ack] [--reason R]")
+		}
+
+	case "protect-inbound":
+		action := "list"
+		if len(pos) > 0 {
+			action = strings.ToLower(strings.TrimSpace(pos[0]))
+		}
+		switch action {
+		case "list":
+			list, err := orch.ListInboundProtections()
+			if err != nil {
+				return err
+			}
+			if *jsonOut {
+				return writeJSONOut(out, list)
+			}
+			if len(list) == 0 {
+				fmt.Fprintln(out, "no manual inbound protections")
+				return nil
+			}
+			for _, p := range list {
+				fmt.Fprintf(out, "%s/%d | actor=%s | reason=%s\n", p.NodeID, p.InboundID, p.Actor, p.Reason)
+			}
+			return nil
+		case "protect", "add":
+			if *inboundArg <= 0 {
+				return fmt.Errorf("--inbound N (positive integer) is required")
+			}
+			if err := orch.ProtectInbound(*nodeArg, *inboundArg, *reason, *actor); err != nil {
+				return err
+			}
+			if *jsonOut {
+				return writeJSONOut(out, map[string]any{"protected": true, "node_id": *nodeArg, "inbound_id": *inboundArg, "actor": *actor})
+			}
+			fmt.Fprintf(out, "inbound %s/%d protected\n", *nodeArg, *inboundArg)
+			return nil
+		case "unprotect", "remove":
+			if *inboundArg <= 0 {
+				return fmt.Errorf("--inbound N (positive integer) is required")
+			}
+			if err := orch.UnprotectInbound(*nodeArg, *inboundArg, *actor); err != nil {
+				return err
+			}
+			if *jsonOut {
+				return writeJSONOut(out, map[string]any{"protected": false, "node_id": *nodeArg, "inbound_id": *inboundArg, "actor": *actor})
+			}
+			fmt.Fprintf(out, "inbound %s/%d protection lifted\n", *nodeArg, *inboundArg)
+			return nil
+		default:
+			return fmt.Errorf("usage: automation protect-inbound <list|protect|unprotect> --node N --inbound ID [--reason R]")
+		}
 
 	default:
 		return fmt.Errorf("unknown automation subcommand %q", sub)
@@ -360,10 +385,11 @@ func runIncidentsCLI(out io.Writer, args []string) error {
 		return err
 	}
 	defer st.Close()
-	_, _, orch, err := buildMilestone5Runtime(cfg, st)
+	rt, err := buildAutomationRuntime(cfg, st)
 	if err != nil {
 		return err
 	}
+	orch := rt.Orchestrator
 
 	switch sub {
 	case "list":
@@ -503,10 +529,11 @@ func runDNSCLI(out io.Writer, args []string) error {
 		return nil
 
 	case "verify":
-		dnsEng, _, _, derr := buildMilestone5Runtime(cfg, st)
+		rt, derr := buildAutomationRuntime(cfg, st)
 		if derr != nil {
 			return derr
 		}
+		dnsEng := rt.DNS
 		eps, _ := st.ListServiceEndpoints()
 		type verifyRow struct {
 			ServiceID    string `json:"service_id"`
@@ -591,8 +618,17 @@ func runN8NCLI(out io.Writer, args []string) error {
 	fs.SetOutput(out)
 	cfgFlag := fs.String("config", "", "config path")
 	dirFlag := fs.String("dir", filepath.Join("deploy", "n8n"), "n8n workflow templates dir")
+	deployFlag := fs.Bool("deploy", false, "deploy or start dedicated n8n container with operator confirmation")
+	installFlag := fs.Bool("install", false, "install/converge bundled workflows onto configured n8n instance")
+	overwriteDrift := fs.Bool("overwrite-drift", false, "overwrite drifted CLIVPN-managed workflows")
+	containerFlag := fs.String("container", "", "dedicated n8n container name override")
+	baseURLFlag := fs.String("base-url", "", "n8n base URL override")
+	actorFlag := fs.String("actor", "cli-operator", "operator identity")
+	yesFlag := fs.Bool("yes", false, "approve container deployment without prompt")
 	jsonOut := fs.Bool("json", false, "output JSON")
-	reordered := reorderFlagsAndPositional(rest, map[string]bool{"config": true, "dir": true})
+	reordered := reorderFlagsAndPositional(rest, map[string]bool{
+		"config": true, "dir": true, "container": true, "base-url": true, "actor": true,
+	})
 	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
@@ -612,19 +648,24 @@ func runN8NCLI(out io.Writer, args []string) error {
 		return nil
 	}
 
-	cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
+	cfgPath := config.Path(*cfgFlag)
+	cfg, st, err := loadAIOConfigAndStore(cfgPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	n8nClient, err := orchestration.NewClient(cfg.N8N, st, nil)
-	if err != nil && sub != "workflows" && sub != "outbox" {
+	rt, err := buildAutomationRuntime(cfg, st)
+	if err != nil {
 		return err
 	}
+	defer rt.Close()
 
 	switch sub {
+	case "setup":
+		return runN8NSetupCLI(out, cfg, cfgPath, st, *dirFlag, *containerFlag, *baseURLFlag, *actorFlag, *deployFlag, *installFlag, *overwriteDrift, *yesFlag, *jsonOut)
+
 	case "status":
-		h := n8nClient.HealthCheck(context.Background())
+		h := rt.N8NHealth(context.Background())
 		if *jsonOut {
 			return writeJSONOut(out, h)
 		}
@@ -661,6 +702,104 @@ func runN8NCLI(out io.Writer, args []string) error {
 	default:
 		return fmt.Errorf("unknown n8n subcommand %q", sub)
 	}
+}
+
+func runN8NSetupCLI(
+	out io.Writer,
+	cfg *config.Config,
+	cfgPath string,
+	st *storage.Store,
+	dir, containerOverride, baseURLOverride, actor string,
+	deploy, install, overwriteDrift, yes, jsonOut bool,
+) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	nCfg := cfg.N8N
+	if strings.TrimSpace(containerOverride) != "" {
+		nCfg.ContainerName = strings.TrimSpace(containerOverride)
+	}
+	if strings.TrimSpace(baseURLOverride) != "" {
+		nCfg.BaseURL = strings.TrimSpace(baseURLOverride)
+	}
+	detectedContainer, detectedRunning := orchestration.DetectDedicatedN8NContainer(ctx, nil, nCfg.ContainerName)
+	if nCfg.Management == "" || nCfg.Management == "none" {
+		if detectedRunning {
+			nCfg.Management = "docker"
+			nCfg.ContainerName = detectedContainer
+		}
+	}
+
+	var deployRes *orchestration.DeployResult
+	if deploy {
+		if !yes {
+			return fmt.Errorf("deploying dedicated n8n container requires --yes (operator approval)")
+		}
+		if strings.TrimSpace(nCfg.BaseURL) == "" {
+			nCfg.BaseURL = orchestration.DefaultDedicatedBaseURL
+		}
+		nCfg.Enabled = true
+		nCfg.Management = "docker"
+		if strings.TrimSpace(nCfg.ContainerName) == "" {
+			nCfg.ContainerName = "clivpn-n8n"
+		}
+		d, err := orchestration.DeployDedicated(ctx, nCfg, orchestration.DeployOptions{Dir: dir, Actor: actor})
+		if err != nil {
+			return err
+		}
+		deployRes = &d
+		if d.SigningSecret != "" {
+			secretPath := filepath.Join(filepath.Dir(cfgPath), "n8n_signing.secret")
+			if err := os.WriteFile(secretPath, []byte(d.SigningSecret+"\n"), 0o600); err != nil {
+				return fmt.Errorf("save n8n signing secret: %w", err)
+			}
+			nCfg.SigningSecretFile = secretPath
+		}
+		nCfg.BaseURL = d.BaseURL
+		cfg.N8N = nCfg
+		trueVal := true
+		cfg.Operator.N8N = &config.OperatorN8NConfig{Enabled: &trueVal, URL: d.BaseURL}
+		if err := config.Save(cfgPath, cfg); err != nil {
+			return fmt.Errorf("save config after deploy: %w", err)
+		}
+		install = true
+	}
+
+	mgr, merr := orchestration.NewWorkflowManager(nCfg, nil)
+	if merr != nil && install {
+		return fmt.Errorf("n8n workflow manager required for --install: %w", merr)
+	}
+	rep := orchestration.RunSetup(ctx, nCfg, st, mgr, orchestration.SetupOptions{
+		Install:        install,
+		OverwriteDrift: overwriteDrift,
+		Actor:          actor,
+	})
+	if jsonOut {
+		return writeJSONOut(out, map[string]any{
+			"detected_container": detectedContainer,
+			"detected_running":   detectedRunning,
+			"deploy":             deployRes,
+			"setup":              rep,
+		})
+	}
+
+	fmt.Fprintf(out, "n8n Zero-Touch Setup (mode=%s min_version=%s detected_container=%q running=%v ok=%v)\n",
+		rep.Mode, rep.MinSupportedVersion, detectedContainer, detectedRunning, rep.OK)
+	if deployRes != nil {
+		fmt.Fprintf(out, "Deploy: dir=%s base_url=%s started=%v compose_written=%v key_generated=%v\n",
+			deployRes.Dir, deployRes.BaseURL, deployRes.Started, deployRes.ComposeFileWritten, deployRes.EncryptionKeyGenerated)
+	}
+	for _, s := range rep.Steps {
+		fmt.Fprintf(out, "  [%s] %s: %s\n", strings.ToUpper(s.Status), s.Title, s.Detail)
+	}
+	for _, f := range rep.Findings {
+		fmt.Fprintf(out, "  FINDING (%s/%s): %s\n", f.Severity, f.Code, f.Message)
+	}
+	for _, w := range rep.Workflows {
+		fmt.Fprintf(out, "  WORKFLOW %-28s state=%-16s published=%v registered=%v %s\n",
+			w.Name, w.State, w.Published, w.Registered, w.Detail)
+	}
+	return nil
 }
 
 func splitCommaNonEmpty(raw string) []string {

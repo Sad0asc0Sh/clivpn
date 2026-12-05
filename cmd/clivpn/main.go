@@ -32,7 +32,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.8.0"
+var version = "v1.9.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -41,6 +41,18 @@ func main() {
 	}
 	cmd := os.Args[1]
 	switch cmd {
+	case "init":
+		exitOnErr(runInitCLI(os.Stdout, os.Stdin, os.Args[2:]))
+		return
+	case "settings":
+		exitOnErr(runSettingsCLI(os.Stdout, os.Args[2:]))
+		return
+	case "dashboard":
+		exitOnErr(runDashboardCLI(os.Stdout, os.Args[2:]))
+		return
+	case "status":
+		exitOnErr(runUnifiedStatusCLI(os.Stdout, os.Args[2:]))
+		return
 	case "lab-probe":
 		exitOnErr(runLabProbeCLI(os.Stdout, os.Args[2:]))
 		return
@@ -194,53 +206,27 @@ func main() {
 }
 
 func usage() {
-	fmt.Print(`clivpn — passive network telemetry for 3x-ui (Linux)
+	fmt.Print(`clivpn ` + version + ` — Unified Zero-Touch Autopilot & Service Reliability for 3x-ui
 
 Usage:
-  clivpn                 interactive terminal dashboard
-  clivpn menu [--demo]   dashboard (or render demo fixture)
-  clivpn matrix          Live Health Matrix
-  clivpn probes          Active Probing watchlist
-  clivpn speed           Direct Speed/RTT ranking
-  clivpn nodes           Connected nodes status
-  clivpn alerts [--limit N]   Recent alerts history
-  clivpn ai-analyze           AI Direct-route & anti-DPI analysis (opt-in)
-  clivpn remediate plan       Dry-run anti-DPI remediation plans
-  clivpn remediate apply <#> [--yes]   Apply a plan via 3x-ui MCP (confirm)
-  clivpn remediate rollback <id>       Restore a verified before-snapshot via MCP
-  clivpn remediate history [--limit N] Remediation operation ledger
-  clivpn remediate inspect <id>        Structured audit report for one operation
-  clivpn remediate pause | resume      Persistent mutation kill-switch
-  clivpn remediate status              Read-only remediation safety status
-  clivpn remediate reconcile           Resolve interrupted/ambiguous operations
-  clivpn remediate clear-block <id>    Lift a manual-reconciliation block
-  clivpn aio eval-demo [--json]        Offline AIO evaluation demo (read-only, synthetic)
-  clivpn aio status|coverage|evidence  Read-only benchmark coverage and ISP evidence views
-  clivpn aio purpose-preview           Offline Speed/Gaming preview (never mutates subscriptions)
-  clivpn aio benchmark <subcmd>        Controlled jobs: run|history|inspect|pause|resume|stop-active
-  clivpn aio agent <subcmd>            Benchmark agents: register|list|rotate|revoke
-  clivpn aio endpoint <subcmd>         Benchmark endpoints: add|list|serve
-  clivpn aio experiment <subcmd>       Controlled A/B trials: create|evaluate|list
-  clivpn automation <subcmd>           Recovery automation: status|mode|pause|resume|freeze|unfreeze|approve|reject|rollback|reconcile
-  clivpn incidents <subcmd>            Unified incidents: list|show|report [--json]
-  clivpn dns <subcmd>                  Managed DNS recovery: status|endpoints|records|verify|register-endpoint
-  clivpn n8n <subcmd>                  Self-hosted n8n: status|validate|workflows|outbox
-  clivpn tune check                    Check kernel BBR/fq/Upload-buffer tuning
-  clivpn tune apply [--yes]            Apply safe Direct & Upload sysctl tuning
-  clivpn tune rollback                 Restore pre-clivpn sysctl backup
-  clivpn doctor               Pre-flight diagnostics (pass/warn/fail)
-  clivpn update [--check] [--version vX.Y.Z] [--repo owner/repo] [--proxy URL] [--yes]
-  clivpn uninstall [--purge] [--yes]   Clean removal (never touches 3x-ui/Xray)
-  clivpn subtest --asn ASN [--province P] [--sample-uri-file F]
-  clivpn test-alert      Send a test notification (Telegram/Bale)
-  clivpn sync            Pair/Sync with 3x-ui now
-  clivpn status          Service/config status
-  clivpn daemon [--mode=panel|node]
-  clivpn geoip-update [--license-key K | --asn-url U --city-url U]
-  clivpn db-prune-unknown    Remove polluted unknown-ISP rows from SQLite
-  clivpn join --panel-url U --node-id ID --token T [--pin SHA256]
+  clivpn init [--non-interactive] [--deploy-n8n] [--json]
+  clivpn dashboard [--json]                Unified service, autopilot, ISP & evidence dashboard
+  clivpn status [--json]                   Unified system status summary
+  clivpn settings [show|set] [flags]       Simplified 10-item operator settings & locks
+  clivpn doctor                            Unified pre-flight & control-plane diagnostics
+  clivpn automation <subcmd>               status|mode|pause|resume|emergency-stop|protect-inbound|freeze|unfreeze|approve|reject|rollback|reconcile|eval
+  clivpn n8n <subcmd>                      setup [--deploy --yes|--install]|status|validate|workflows|outbox
+  clivpn incidents <subcmd>                list|show|report [--json]
+  clivpn dns <subcmd>                      status|endpoints|records|verify|register-endpoint
+  clivpn ai-analyze                        Advisory AI review with offline deterministic fallback
+  clivpn remediate <subcmd>                plan|apply|rollback|history|pause|resume|status|reconcile
+  clivpn aio <subcmd>                      eval-demo|status|coverage|evidence|benchmark|agent|endpoint|experiment|purpose-preview
+  clivpn menu [--demo]                     Interactive terminal menu
+  clivpn matrix|probes|speed|nodes|alerts  Detailed telemetry views
+  clivpn tune check|apply|rollback         Kernel BBR/fq/Upload-buffer tuning
+  clivpn sync | test-alert | daemon | update | uninstall | subtest | geoip-update | join
 
-Flags: --config PATH  --demo  --since 1h
+Flags: --config PATH  --demo  --since 1h  --json
 `)
 }
 
