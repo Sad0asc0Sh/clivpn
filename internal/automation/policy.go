@@ -32,6 +32,20 @@ func BuildRecoveryPlan(
 	inc storage.ServiceIncidentRecord,
 	now time.Time,
 ) storage.RecoveryPlanRecord {
+	return BuildRecoveryPlanWithProtection(cfg, dnsCfg, ep, inc, now, false, "")
+}
+
+// BuildRecoveryPlanWithProtection evaluates policy with the endpoint's current manual
+// inbound protection status so protected inbounds are never proposed for mutation.
+func BuildRecoveryPlanWithProtection(
+	cfg config.AutomationConfig,
+	dnsCfg config.DNSManagerConfig,
+	ep storage.ServiceEndpointRecord,
+	inc storage.ServiceIncidentRecord,
+	now time.Time,
+	inboundProtected bool,
+	protectionReason string,
+) storage.RecoveryPlanRecord {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -86,6 +100,13 @@ func BuildRecoveryPlan(
 	if !ep.OwnershipVerified || !ep.Authorized {
 		return deny("service endpoint lacks verified ownership and explicit automation authorization")
 	}
+	// Operator-approved resources only: the lists narrow recovery and never widen it.
+	if len(cfg.AuthorizedServers) > 0 && !inList(cfg.AuthorizedServers, ep.NodeID) {
+		return deny(fmt.Sprintf("server %q is not in the operator's authorized servers", ep.NodeID))
+	}
+	if len(cfg.AuthorizedServices) > 0 && !inList(cfg.AuthorizedServices, ep.ServiceID) {
+		return deny(fmt.Sprintf("service %q is not in the operator's authorized services", ep.ServiceID))
+	}
 	if !zoneInList(ep.DNSZone, dnsCfg.AllowedZones) {
 		return deny(fmt.Sprintf("DNS zone %q is not in dns_manager.allowed_zones", ep.DNSZone))
 	}
@@ -94,6 +115,13 @@ func BuildRecoveryPlan(
 	}
 	if ep.Frozen {
 		return deny(fmt.Sprintf("service is frozen (%s)", ep.FrozenReason))
+	}
+	if inboundProtected {
+		msg := fmt.Sprintf("inbound %s/%d is under manual operator protection", ep.NodeID, ep.InboundID)
+		if reason := strings.TrimSpace(protectionReason); reason != "" {
+			msg += " (" + reason + ")"
+		}
+		return deny(msg)
 	}
 	if inc.Quarantined {
 		return deny(fmt.Sprintf("incident is quarantined (%s)", inc.QuarantineReason))
@@ -200,8 +228,13 @@ func isActionAllowlisted(list []string, action string) bool {
 		// Default safe allowlist when operator leaves slice empty.
 		return action == ActionFailoverDNS || action == ActionRestoreDNS || action == ActionDiagnosticOnly
 	}
+	return inList(list, action)
+}
+
+func inList(list []string, value string) bool {
+	v := strings.TrimSpace(value)
 	for _, item := range list {
-		if strings.TrimSpace(item) == action {
+		if strings.TrimSpace(item) == v {
 			return true
 		}
 	}

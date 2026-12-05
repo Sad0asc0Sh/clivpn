@@ -87,6 +87,19 @@ func NewEngine(
 // Provider returns the active DNS provider (may be nil when disabled).
 func (e *Engine) Provider() Provider { return e.provider }
 
+// Paused reports whether the engine currently refuses recovery mutations through the shared
+// pause reader: the persistent operator pause controls or the emergency stop.
+func (e *Engine) Paused() (bool, string) {
+	if e.pauseCheck == nil {
+		return false, ""
+	}
+	paused, reason, err := e.pauseCheck()
+	if err != nil {
+		return true, err.Error()
+	}
+	return paused, reason
+}
+
 func (e *Engine) keyRing() (*remediate.KeyRing, error) {
 	e.krMu.Lock()
 	defer e.krMu.Unlock()

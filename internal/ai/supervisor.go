@@ -1,12 +1,10 @@
 package ai
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"time"
 )
@@ -46,10 +44,19 @@ type AdvisoryIncidentReport struct {
 	RecommendedOperatorActions []string  `json:"recommended_operator_actions"`
 	ManualVerificationSteps    []string  `json:"manual_verification_steps"`
 	SafetyDisclaimer           string    `json:"safety_disclaimer"`
-	AdvisoryOnly               bool      `json:"advisory_only"`          // always true
-	CanAuthorizeMutation       bool      `json:"can_authorize_mutation"` // always false
-	Source                     string    `json:"source"`                 // "ai" | "deterministic_fallback"
+	AdvisoryOnly               bool      `json:"advisory_only"`             // always true
+	CanAuthorizeMutation       bool      `json:"can_authorize_mutation"`    // always false
+	Source                     string    `json:"source"`                    // "ai" | "deterministic_fallback"
+	FallbackReason             string    `json:"fallback_reason,omitempty"` // why the provider was not used
 	GeneratedAt                time.Time `json:"generated_at"`
+}
+
+// withFallbackReason marks a deterministic brief with why the provider was not used, so
+// dashboards can distinguish real AI output from the offline fallback. Reasons:
+// ai_disabled, episode_report_limit, budget_exhausted, budget_unreadable, provider_unavailable.
+func withFallbackReason(rep AdvisoryIncidentReport, reason string) AdvisoryIncidentReport {
+	rep.FallbackReason = reason
+	return rep
 }
 
 // SanitizeIncidentInput strips any leaked IPs, UUIDs, tokens, or secrets and permanently
@@ -192,18 +199,39 @@ func fallbackExplanationFA(in IncidentReportInput) string {
 	}
 }
 
-// SummarizeIncident requests an advisory summary from the configured AI endpoint using
-// strictly sanitized metadata, always falling back safely to DeterministicFallbackReport on
-// disabled/offline/malformed responses and always forcing AdvisoryOnly=true, CanAuthorizeMutation=false.
+// SummarizeIncident is the automatic advisory brief used by the autopilot control plane. It is
+// cadence-limited per incident episode and bounded by the daily request budget, and it always
+// falls back to DeterministicFallbackReport and forces AdvisoryOnly=true, CanAuthorizeMutation=false.
 func (a *Advisor) SummarizeIncident(ctx context.Context, in IncidentReportInput) AdvisoryIncidentReport {
+	return a.summarizeIncident(ctx, in, false)
+}
+
+func (a *Advisor) summarizeIncident(ctx context.Context, in IncidentReportInput, manual bool) AdvisoryIncidentReport {
 	clean := SanitizeIncidentInput(in)
 	if a != nil && clean.Language == "" && a.cfg.Language != "" {
 		clean.Language = a.cfg.Language
 	}
 	fb := DeterministicFallbackReport(clean)
 	if a == nil || !a.cfg.Enabled || strings.TrimSpace(a.cfg.APIBaseURL) == "" {
-		return fb
+		return withFallbackReason(fb, FallbackDisabled)
 	}
+	if !manual {
+		used, err := a.IncidentReportsUsed(clean.IncidentID)
+		if err != nil {
+			return withFallbackReason(fb, FallbackBudgetUnreadable)
+		}
+		if limit := a.budget().MaxIncidentReportsPerEpisode; used >= limit {
+			return withFallbackReason(fb, FallbackEpisodeLimit)
+		}
+	}
+	if err := a.reserve(RequestKindIncidentReport, clean.IncidentID); err != nil {
+		if errors.Is(err, ErrBudgetExhausted) {
+			return withFallbackReason(fb, FallbackBudgetExhausted)
+		}
+		return withFallbackReason(fb, FallbackBudgetUnreadable)
+	}
+	// Past this point every failure is a provider-side failure and yields the deterministic brief.
+	fb.FallbackReason = FallbackProviderFailed
 
 	payload, err := json.Marshal(clean)
 	if err != nil {
@@ -224,24 +252,7 @@ func (a *Advisor) SummarizeIncident(ctx context.Context, in IncidentReportInput)
 		},
 		"temperature": 0.1,
 	})
-	req, err := http.NewRequestWithContext(cctx, http.MethodPost, a.endpoint(), bytes.NewReader(reqBody))
-	if err != nil {
-		return fb
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if a.cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+a.cfg.APIKey)
-	}
-	resp, err := a.hc.Do(req)
-	if err != nil {
-		return fb
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return fb
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	raw, err := a.providerPost(cctx, reqBody)
 	if err != nil {
 		return fb
 	}
@@ -283,6 +294,7 @@ func (a *Advisor) SummarizeIncident(ctx context.Context, in IncidentReportInput)
 		rep.AdvisoryOnly = true
 		rep.CanAuthorizeMutation = false
 		rep.Source = "ai"
+		rep.FallbackReason = ""
 		return rep
 	}
 
@@ -291,6 +303,7 @@ func (a *Advisor) SummarizeIncident(ctx context.Context, in IncidentReportInput)
 	rep.AdvisoryOnly = true
 	rep.CanAuthorizeMutation = false
 	rep.Source = "ai"
+	rep.FallbackReason = ""
 	return rep
 }
 
@@ -302,4 +315,185 @@ func sanitizeSlice(xs []string) []string {
 		}
 	}
 	return out
+}
+
+// AnalysisResult carries either an AI provider analysis or its deterministic offline fallback.
+type AnalysisResult struct {
+	Text                 string    `json:"text"`
+	Source               string    `json:"source"` // "ai" | "deterministic_fallback"
+	FallbackReason       string    `json:"fallback_reason,omitempty"`
+	AdvisoryOnly         bool      `json:"advisory_only"`          // always true
+	CanAuthorizeMutation bool      `json:"can_authorize_mutation"` // always false
+	GeneratedAt          time.Time `json:"generated_at"`
+}
+
+// AnalyzeOrFallback requests an advisory AI analysis when enabled and within budget, and
+// degrades cleanly to DeterministicAnalysisReport when disabled, budgeted out, or unreachable.
+func (a *Advisor) AnalyzeOrFallback(ctx context.Context, in Input) AnalysisResult {
+	now := time.Now().UTC()
+	lang := "fa"
+	if a != nil {
+		now = a.now()
+		if a.cfg.Language != "" {
+			lang = a.cfg.Language
+		}
+	}
+	res := AnalysisResult{
+		AdvisoryOnly:         true,
+		CanAuthorizeMutation: false,
+		GeneratedAt:          now,
+	}
+	if a == nil || !a.cfg.Enabled || strings.TrimSpace(a.cfg.APIBaseURL) == "" {
+		res.Source = "deterministic_fallback"
+		res.FallbackReason = FallbackDisabled
+		res.Text = DeterministicAnalysisReport(in, lang)
+		return res
+	}
+	text, err := a.Analyze(ctx, in)
+	if err == nil {
+		res.Source = "ai"
+		res.Text = redact(text)
+		return res
+	}
+	res.Source = "deterministic_fallback"
+	switch {
+	case errors.Is(err, ErrBudgetExhausted):
+		res.FallbackReason = FallbackBudgetExhausted
+	case strings.Contains(err.Error(), "budget"):
+		res.FallbackReason = FallbackBudgetUnreadable
+	default:
+		res.FallbackReason = FallbackProviderFailed
+	}
+	res.Text = DeterministicAnalysisReport(in, lang)
+	return res
+}
+
+// DeterministicAnalysisReport explains service health, open/recurring faults, missing evidence,
+// performance degradation, and recovery outcomes in Persian or English without any AI API call.
+func DeterministicAnalysisReport(in Input, lang string) string {
+	clean := Sanitize(in)
+	var b strings.Builder
+	isEN := strings.EqualFold(strings.TrimSpace(lang), "en")
+	if isEN {
+		b.WriteString("Deterministic Advisory Operational Review (offline fallback — strictly non-authoritative):\n")
+		if clean.Objective != "" {
+			fmt.Fprintf(&b, "- Active performance objective: %s\n", clean.Objective)
+		}
+		if sh := clean.ServiceHealth; sh != nil {
+			fmt.Fprintf(&b, "- Service health: %d/%d servers online, %d/%d endpoints healthy, %d frozen, %d protected inbounds\n",
+				sh.OnlineServers, sh.TotalServers, sh.Healthy, sh.Endpoints, sh.FrozenServices, sh.ProtectedInbounds)
+			if len(sh.DegradedReasons) > 0 {
+				fmt.Fprintf(&b, "  Degradation notes: %s\n", strings.Join(sh.DegradedReasons, "; "))
+			}
+		}
+		if len(clean.OpenIncidents) > 0 {
+			parts := make([]string, 0, len(clean.OpenIncidents))
+			for _, inc := range clean.OpenIncidents {
+				parts = append(parts, fmt.Sprintf("%s [%s/%s x%d]", inc.ServiceID, inc.Category, inc.Severity, inc.Occurrences))
+			}
+			fmt.Fprintf(&b, "- Open incidents (%d): %s\n", len(clean.OpenIncidents), strings.Join(parts, ", "))
+		} else {
+			b.WriteString("- Open incidents: none\n")
+		}
+		if len(clean.RecurringFaults) > 0 {
+			parts := make([]string, 0, len(clean.RecurringFaults))
+			for _, rf := range clean.RecurringFaults {
+				parts = append(parts, fmt.Sprintf("%s/%s (%d episodes)", rf.ServiceID, rf.Category, rf.Count))
+			}
+			fmt.Fprintf(&b, "- Recurring faults: %s\n", strings.Join(parts, ", "))
+		}
+		if len(clean.Recoveries) > 0 {
+			latest := clean.Recoveries[0]
+			fmt.Fprintf(&b, "- Latest recovery outcome: %s (%s) status=%s rollback_verified=%v\n",
+				latest.OperationID, latest.Action, latest.Status, latest.RollbackVerified)
+		}
+		var degraded []string
+		for _, r := range clean.Routes {
+			if r.RetransPct >= 8 || r.UpRetransPct >= 8 || r.ThrottlePct >= 30 || r.UpThrottlePct >= 30 || r.ProbeScore >= 40 {
+				degraded = append(degraded, fmt.Sprintf("%s %s/%d (%s+%s retrans=%.1f%%/up=%.1f%% throttle=%.1f%%/up=%.1f%% probe=%d)",
+					r.ISP, r.NodeID, r.InboundID, r.Protocol, r.Transport, r.RetransPct, r.UpRetransPct, r.ThrottlePct, r.UpThrottlePct, r.ProbeScore))
+			}
+		}
+		if len(degraded) > 0 {
+			if len(degraded) > 4 {
+				degraded = degraded[:4]
+			}
+			fmt.Fprintf(&b, "- Degraded / throttled / probing-risk routes: %s\n", strings.Join(degraded, "; "))
+		}
+		var gaps []string
+		gaps = append(gaps, clean.MissingEvidence...)
+		for _, c := range clean.ISPCoverage {
+			if c.CoverageStatus == "INSUFFICIENT_EVIDENCE" || c.VerifiedAgents == 0 {
+				gaps = append(gaps, c.ISPFamily+" ("+c.CoverageStatus+")")
+			}
+		}
+		if len(gaps) > 0 {
+			fmt.Fprintf(&b, "- Missing / insufficient evidence: %s\n", strings.Join(gaps, ", "))
+		}
+		if len(clean.LabValidations) > 0 {
+			fmt.Fprintf(&b, "- Isolated lab validations: %d recorded (non-production only; not Iranian ISP evidence)\n", len(clean.LabValidations))
+		}
+		return strings.TrimSpace(b.String())
+	}
+
+	b.WriteString("گزارش مشورتی قطعی وضعیت سرویس (پشتیبان آفلاین — بدون مجوز تغییر زیرساخت):\n")
+	if clean.Objective != "" {
+		fmt.Fprintf(&b, "• هدف عملکردی فعال: %s\n", clean.Objective)
+	}
+	if sh := clean.ServiceHealth; sh != nil {
+		fmt.Fprintf(&b, "• وضعیت سلامت: %d از %d سرور آنلاین، %d از %d سرویس سالم، %d سرویس قفل‌شده، %d اینباند محافظت‌شده\n",
+			sh.OnlineServers, sh.TotalServers, sh.Healthy, sh.Endpoints, sh.FrozenServices, sh.ProtectedInbounds)
+		if len(sh.DegradedReasons) > 0 {
+			fmt.Fprintf(&b, "  نشانه‌های افت کیفیت: %s\n", strings.Join(sh.DegradedReasons, "؛ "))
+		}
+	}
+	if len(clean.OpenIncidents) > 0 {
+		parts := make([]string, 0, len(clean.OpenIncidents))
+		for _, inc := range clean.OpenIncidents {
+			parts = append(parts, fmt.Sprintf("%s (%s/%s، تکرار %d)", inc.ServiceID, inc.Category, inc.Severity, inc.Occurrences))
+		}
+		fmt.Fprintf(&b, "• حوادث باز (%d): %s\n", len(clean.OpenIncidents), strings.Join(parts, "، "))
+	} else {
+		b.WriteString("• حوادث باز: موردی ثبت نشده است\n")
+	}
+	if len(clean.RecurringFaults) > 0 {
+		parts := make([]string, 0, len(clean.RecurringFaults))
+		for _, rf := range clean.RecurringFaults {
+			parts = append(parts, fmt.Sprintf("%s/%s (%d بار)", rf.ServiceID, rf.Category, rf.Count))
+		}
+		fmt.Fprintf(&b, "• خطاهای تکراری: %s\n", strings.Join(parts, "، "))
+	}
+	if len(clean.Recoveries) > 0 {
+		latest := clean.Recoveries[0]
+		fmt.Fprintf(&b, "• آخرین نتیجه بازیابی مجاز: %s (%s) وضعیت=%s رولبک_تاییدشده=%v\n",
+			latest.OperationID, latest.Action, latest.Status, latest.RollbackVerified)
+	}
+	var degraded []string
+	for _, r := range clean.Routes {
+		if r.RetransPct >= 8 || r.UpRetransPct >= 8 || r.ThrottlePct >= 30 || r.UpThrottlePct >= 30 || r.ProbeScore >= 40 {
+			degraded = append(degraded, fmt.Sprintf("%s %s/%d (%s+%s افت=%.1f%%/آپلود=%.1f%% تروتل=%.1f%%/آپلود=%.1f%% پروب=%d)",
+				r.ISP, r.NodeID, r.InboundID, r.Protocol, r.Transport, r.RetransPct, r.UpRetransPct, r.ThrottlePct, r.UpThrottlePct, r.ProbeScore))
+		}
+	}
+	if len(degraded) > 0 {
+		if len(degraded) > 4 {
+			degraded = degraded[:4]
+		}
+		fmt.Fprintf(&b, "• مسیرهای دچار افت کیفیت یا ریسک DPI/Probing: %s\n", strings.Join(degraded, "؛ "))
+	}
+	var gaps []string
+	gaps = append(gaps, clean.MissingEvidence...)
+	for _, c := range clean.ISPCoverage {
+		if c.CoverageStatus == "INSUFFICIENT_EVIDENCE" || c.VerifiedAgents == 0 {
+			gaps = append(gaps, c.ISPFamily+" ("+c.CoverageStatus+")")
+		}
+	}
+	if len(gaps) > 0 {
+		fmt.Fprintf(&b, "• کمبود یا نبود شواهد معتبر: %s\n", strings.Join(gaps, "، "))
+	}
+	if len(clean.LabValidations) > 0 {
+		fmt.Fprintf(&b, "• تست‌های آزمایشگاه ایزوله: %d مورد (فقط آزمایشگاهی و غیرقابل تعمیم به اپراتورهای واقعی)\n", len(clean.LabValidations))
+	}
+	b.WriteString("• توجه: خروجی صرفاً مشورتی است؛ اعمال هرگونه تغییر فقط پس از تأیید گیت‌های قطعی سیاست و اپراتور انجام می‌شود.")
+	return strings.TrimSpace(b.String())
 }

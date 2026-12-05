@@ -78,6 +78,10 @@ type AIConfig struct {
 	Language    string `yaml:"language"` // fa | en
 	DailyDigest bool   `yaml:"daily_digest"`
 	ProxyURL    string `yaml:"proxy_url,omitempty"`
+	// MaxRequestsPerDay bounds every advisory provider request per UTC day (default 50).
+	MaxRequestsPerDay int `yaml:"max_requests_per_day"`
+	// MaxIncidentReportsPerEpisode bounds automatic incident briefs per episode per day (default 3).
+	MaxIncidentReportsPerEpisode int `yaml:"max_incident_reports_per_episode"`
 }
 
 // TelegramBotConfig controls the outbound-only interactive Telegram panel.
@@ -211,6 +215,11 @@ type AutomationConfig struct {
 	MaxApprovedAlternates      int      `yaml:"max_approved_alternates"`
 	AllowSubscriptionRewrite   bool     `yaml:"allow_subscription_rewrite"` // always forced false
 	SnapshotKeyPath            string   `yaml:"snapshot_key_path,omitempty"`
+	// AuthorizedServers and AuthorizedServices further narrow automated recovery to resources
+	// the operator approved by name. They only ever restrict; an endpoint must still be
+	// ownership-verified and authorized on its own. Empty means no extra restriction.
+	AuthorizedServers  []string `yaml:"authorized_servers,omitempty"`
+	AuthorizedServices []string `yaml:"authorized_services,omitempty"`
 }
 
 // DNSManagerConfig controls Milestone 5 zone-restricted DNS recovery.
@@ -255,6 +264,23 @@ type N8NConfig struct {
 	MaxRetries             int               `yaml:"max_retries"`
 	OutboxPollSeconds      int               `yaml:"outbox_poll_seconds"`
 	RequireSignedCallbacks bool              `yaml:"require_signed_callbacks"` // always forced true
+
+	// Management selects how the bundled workflows are installed and verified:
+	//   "" | "none" : dispatch only, nothing is installed or verified
+	//   "docker"    : dedicated local instance driven through its own container CLI (zero-touch)
+	//   "api"       : external instance verified read-only through a scoped Public API key
+	Management string `yaml:"management,omitempty"`
+	// ContainerName is the dedicated n8n container used by docker management.
+	ContainerName string `yaml:"container_name,omitempty"`
+	// TemplateDir holds the bundled workflow templates (default: /etc/clivpn/n8n, then deploy/n8n).
+	TemplateDir string `yaml:"template_dir,omitempty"`
+	// ServerVersion is the operator-declared version of an external instance. Docker management
+	// reads the version from the container and ignores this field.
+	ServerVersion string `yaml:"server_version,omitempty"`
+	// APIKeyEnv names the environment variable holding a scoped, read-only n8n Public API key.
+	APIKeyEnv string `yaml:"api_key_env,omitempty"`
+	// MinSupportedVersion is the security-reviewed baseline an instance must meet (default 3.4.4).
+	MinSupportedVersion string `yaml:"min_supported_version,omitempty"`
 }
 
 // UpdateConfig controls the GitHub-release self-updater.
@@ -286,7 +312,23 @@ type Config struct {
 	DNSManager  DNSManagerConfig  `yaml:"dns_manager"`
 	N8N         N8NConfig         `yaml:"n8n"`
 	Update      UpdateConfig      `yaml:"update"`
+	// Operator is the simplified settings surface. It is optional: existing configuration
+	// files keep working unchanged and their advanced sections stay authoritative wherever
+	// the operator surface is left empty.
+	Operator OperatorConfig `yaml:"operator,omitempty"`
+
+	// Load-time diagnostics. They are never written to the configuration file.
+	Overrides    []SettingOverride `yaml:"-"`
+	LoadWarnings []string          `yaml:"-"`
+	UnknownKeys  []string          `yaml:"-"`
 }
+
+// Operator section default for a fresh installation: observe and recommend, never act alone.
+const (
+	DefaultOperatorMode           = "shadow"
+	DefaultN8NMinSupportedVersion = "3.4.4"
+	DefaultN8NContainerName       = "clivpn-n8n"
+)
 
 // normalizeListenAddr turns a bare numeric port ("7777") into ":7777" so
 // users can enter just a port for listen addresses. Anything already
@@ -339,7 +381,7 @@ func Default() *Config {
 		SubProxy:    subproxy.Config{ListenAddr: ":8080"},
 		Alerts:      notify.Config{Language: "fa", CooldownMinutes: 30, ProbeCooldownMinutes: notify.DefaultProbeCooldownMinutes},
 		TelegramBot: TelegramBotConfig{Enabled: true, Language: "fa"},
-		AI:          AIConfig{Language: "fa", Model: "gpt-4o-mini"},
+		AI:          AIConfig{Language: "fa", Model: "gpt-4o-mini", MaxRequestsPerDay: 50, MaxIncidentReportsPerEpisode: 3},
 		Remediation: RemediationConfig{
 			AutoApply:                 false,
 			RealityTargets:            []string{"www.speedtest.net:443", "www.cloudflare.com:443", "dl.google.com:443"},
@@ -467,8 +509,14 @@ func Default() *Config {
 			MaxRetries:             3,
 			OutboxPollSeconds:      10,
 			RequireSignedCallbacks: true,
+			Management:             "none",
+			ContainerName:          DefaultN8NContainerName,
+			MinSupportedVersion:    DefaultN8NMinSupportedVersion,
 		},
 		Update: UpdateConfig{Repo: "sad0asc0sh/clivpn", AutoCheck: true},
+		// The operator surface stays empty on purpose: an existing configuration file keeps
+		// its advanced sections authoritative wherever the operator surface is not set.
+		Operator: OperatorConfig{PerformanceObjective: ObjectiveBalanced},
 	}
 }
 
@@ -504,8 +552,22 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(b, cfg); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
+	// Settings this version does not recognize are reported, and Save preserves them.
+	var doc yaml.Node
+	if yaml.Unmarshal(b, &doc) == nil {
+		cfg.UnknownKeys = unknownKeyPaths(&doc)
+		for _, key := range cfg.UnknownKeys {
+			cfg.LoadWarnings = append(cfg.LoadWarnings,
+				fmt.Sprintf("setting %q is preserved but not interpreted by this version", key))
+		}
+	}
 	if cfg.Mode != "panel" && cfg.Mode != "node" {
 		return nil, fmt.Errorf("invalid mode %q (want panel|node)", cfg.Mode)
+	}
+	// The operator surface maps onto the advanced sections first, so every clamp and safety
+	// invariant below applies to the effective values.
+	if err := applyOperatorSettings(cfg); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if cfg.Node.PushSecs <= 0 {
 		cfg.Node.PushSecs = 60
@@ -524,6 +586,19 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.AI.Language == "" {
 		cfg.AI.Language = "fa"
+	}
+	// Advisory AI request budgets: bounded by default and by ceiling.
+	if cfg.AI.MaxRequestsPerDay <= 0 {
+		cfg.AI.MaxRequestsPerDay = 50
+	}
+	if cfg.AI.MaxRequestsPerDay > 500 {
+		cfg.AI.MaxRequestsPerDay = 500
+	}
+	if cfg.AI.MaxIncidentReportsPerEpisode <= 0 {
+		cfg.AI.MaxIncidentReportsPerEpisode = 3
+	}
+	if cfg.AI.MaxIncidentReportsPerEpisode > 10 {
+		cfg.AI.MaxIncidentReportsPerEpisode = 10
 	}
 	if cfg.Remediation.MCPGetTool == "" {
 		cfg.Remediation.MCPGetTool = "get_inbound"
@@ -547,6 +622,13 @@ func Load(path string) (*Config, error) {
 	// permanently disabled and optimizer.mode is forced to "shadow".
 	cfg.Optimizer.Mode = "shadow"
 	cfg.Optimizer.AutoApply = false
+	// Automatic production inbound parameter mutation stays disabled until independently
+	// verified safety and operational prerequisites are satisfied.
+	if cfg.Remediation.AutoApply {
+		cfg.LoadWarnings = append(cfg.LoadWarnings,
+			"remediation.auto_apply=true was forced to false by the safety invariant")
+	}
+	cfg.Remediation.AutoApply = false
 	if cfg.Benchmark.RetentionDays <= 0 {
 		cfg.Benchmark.RetentionDays = 30
 	}
@@ -855,6 +937,44 @@ func Load(path string) (*Config, error) {
 	if cfg.N8N.OutboxPollSeconds <= 0 {
 		cfg.N8N.OutboxPollSeconds = 10
 	}
+	// Zero-touch n8n management. Management never widens access: "docker" drives one dedicated
+	// local container through its own CLI and "api" is read-only against an external instance.
+	cfg.N8N.Management = strings.ToLower(strings.TrimSpace(cfg.N8N.Management))
+	switch cfg.N8N.Management {
+	case "", "none":
+		cfg.N8N.Management = "none"
+	case "docker", "api":
+	default:
+		return nil, fmt.Errorf("invalid n8n.management %q (want none|docker|api)", cfg.N8N.Management)
+	}
+	if strings.TrimSpace(cfg.N8N.ContainerName) == "" {
+		cfg.N8N.ContainerName = DefaultN8NContainerName
+	}
+	if strings.TrimSpace(cfg.N8N.MinSupportedVersion) == "" {
+		cfg.N8N.MinSupportedVersion = DefaultN8NMinSupportedVersion
+	}
+	if _, err := ParseVersion(cfg.N8N.MinSupportedVersion); err != nil {
+		return nil, fmt.Errorf("n8n.min_supported_version: %w", err)
+	}
+	if strings.TrimSpace(cfg.N8N.ServerVersion) != "" {
+		if _, err := ParseVersion(cfg.N8N.ServerVersion); err != nil {
+			return nil, fmt.Errorf("n8n.server_version: %w", err)
+		}
+	}
+	switch cfg.N8N.Management {
+	case "docker":
+		if !cfg.N8N.AllowInsecureLoopback || !isLoopbackBaseURL(cfg.N8N.BaseURL) {
+			// The administrative interface of a dedicated instance must stay private.
+			return nil, fmt.Errorf("n8n.management=docker requires a loopback n8n.base_url with allow_insecure_loopback=true")
+		}
+	case "api":
+		if strings.TrimSpace(cfg.N8N.ServerVersion) == "" {
+			return nil, fmt.Errorf("n8n.management=api requires n8n.server_version (the instance reports no public version endpoint)")
+		}
+		if strings.TrimSpace(cfg.N8N.APIKeyEnv) == "" {
+			return nil, fmt.Errorf("n8n.management=api requires n8n.api_key_env (a scoped read-only Public API key)")
+		}
+	}
 	if len(cfg.Collector.TargetCountries) > 0 {
 		clean := make([]string, 0, len(cfg.Collector.TargetCountries))
 		for _, tc := range cfg.Collector.TargetCountries {
@@ -867,15 +987,33 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// Save writes the configuration file atomically. Keys of the existing file that this version
+// does not define are preserved together with their comments, so a configuration written by a
+// newer release never loses an operator setting when this release rewrites the file.
 func Save(path string, cfg *Config) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	b, err := yaml.Marshal(cfg)
+	var next yaml.Node
+	if err := next.Encode(cfg); err != nil {
+		return err
+	}
+	doc := &next
+	if raw, err := os.ReadFile(path); err == nil {
+		var base yaml.Node
+		if yaml.Unmarshal(raw, &base) == nil && mergeConfigNodes(&base, &next) {
+			doc = &base
+		}
+	}
+	b, err := yaml.Marshal(doc)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o600)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func Exists(path string) bool {

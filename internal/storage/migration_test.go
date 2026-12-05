@@ -739,3 +739,43 @@ func TestV170UpgradeToV180PreservesExistingDataAndAddsMilestone5Tables(t *testin
 		t.Fatalf("pre-upgrade lab_runtime_artifacts row lost: %+v err=%v", arts, err)
 	}
 }
+
+func TestUpgradeFromV180PreservesDataAndAddsMilestone6Schema(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "upgrade-v180.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := s.UpsertServiceEndpoint(ServiceEndpointRecord{
+		ServiceID: "svc-v180", NodeID: "master", InboundID: 44, DNSZone: "example.com",
+		RecordName: "edge.example.com", CurrentDestination: "203.0.113.10",
+		OwnershipVerified: true, Authorized: true, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Drop Milestone 6 tables to simulate a v1.8.0 database before reopening on v1.9.0.
+	for _, tbl := range []string{"inbound_protections", "coordination_leases", "n8n_installed_workflows", "ai_request_log"} {
+		if _, err := s.db.Exec("DROP TABLE IF EXISTS " + tbl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = s.Close()
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("v1.8.0 -> v1.9.0 migration reopen failed: %v", err)
+	}
+	defer reopened.Close()
+
+	for _, tbl := range []string{"inbound_protections", "coordination_leases", "n8n_installed_workflows", "ai_request_log"} {
+		cols, cerr := tableColumns(t, reopened, tbl)
+		if cerr != nil || len(cols) == 0 {
+			t.Fatalf("missing Milestone 6 table %s after migration: cols=%v err=%v", tbl, cols, cerr)
+		}
+	}
+	ep, err := reopened.GetServiceEndpoint("svc-v180")
+	if err != nil || ep.RecordName != "edge.example.com" {
+		t.Fatalf("pre-upgrade v1.8.0 service endpoint lost: %+v err=%v", ep, err)
+	}
+}

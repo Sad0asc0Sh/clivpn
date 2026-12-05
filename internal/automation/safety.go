@@ -8,14 +8,30 @@ import (
 
 	"clivpn/internal/config"
 	"clivpn/internal/dnsmanager"
+	"clivpn/internal/orchestration"
 	"clivpn/internal/storage"
 )
 
+// Persistent pause controls. The keys and the meaning of "paused" are owned by
+// orchestration.PauseFlags; this package only aliases them.
 const (
-	SettingAutomationPaused = "automation_paused"
-	SettingDNSPaused        = "dns_paused"
-	SettingN8NPaused        = "n8n_paused"
+	SettingAutomationPaused = orchestration.SettingAutomationPaused
+	SettingDNSPaused        = orchestration.SettingDNSPaused
+	SettingN8NPaused        = orchestration.SettingN8NPaused
 )
+
+// DNSEnginePauseCheck is the single pause reader handed to the DNS recovery engine.
+func DNSEnginePauseCheck(store *storage.Store) dnsmanager.PauseCheckFunc {
+	return func() (bool, string, error) {
+		switch {
+		case emergencyStopEngaged(store):
+			return true, "emergency stop engaged", nil
+		case orchestration.ReadPauseFlags(store).PausesDNSRecovery():
+			return true, "paused via persistent operator control", nil
+		}
+		return false, "", nil
+	}
+}
 
 var (
 	ErrGuardPaused      = errors.New("automation blocked by persistent pause control")
@@ -28,15 +44,22 @@ var (
 )
 
 type SafetyState struct {
-	GlobalPaused     bool                                `json:"global_paused"`
-	DNSPaused        bool                                `json:"dns_paused"`
-	N8NPaused        bool                                `json:"n8n_paused"`
-	ActiveOperations int                                 `json:"active_operations"`
-	FrozenServices   []string                            `json:"frozen_services,omitempty"`
-	OpenIncidents    int                                 `json:"open_incidents"`
-	PendingPlans     int                                 `json:"pending_plans"`
-	LastEvaluatedAt  time.Time                           `json:"last_evaluated_at,omitempty"`
-	RecentOps        []storage.AutomationOperationRecord `json:"recent_ops,omitempty"`
+	GlobalPaused      bool                                `json:"global_paused"`
+	DNSPaused         bool                                `json:"dns_paused"`
+	N8NPaused         bool                                `json:"n8n_paused"`
+	ActiveOperations  int                                 `json:"active_operations"`
+	FrozenServices    []string                            `json:"frozen_services,omitempty"`
+	OpenIncidents     int                                 `json:"open_incidents"`
+	PendingPlans      int                                 `json:"pending_plans"`
+	LastEvaluatedAt   time.Time                           `json:"last_evaluated_at,omitempty"`
+	RecentOps         []storage.AutomationOperationRecord `json:"recent_ops,omitempty"`
+	EmergencyStop     bool                                `json:"emergency_stop"`
+	EmergencyStopBy   string                              `json:"emergency_stop_by,omitempty"`
+	EmergencyStopAt   time.Time                           `json:"emergency_stop_at,omitempty"`
+	EmergencyStopWhy  string                              `json:"emergency_stop_reason,omitempty"`
+	Coordinator       string                              `json:"coordinator,omitempty"`
+	ProtectedInbounds int                                 `json:"protected_inbounds"`
+	ComponentPaused   map[string]bool                     `json:"component_paused,omitempty"`
 }
 
 type SafetyController struct {
@@ -63,19 +86,27 @@ func (s *SafetyController) cfg() config.AutomationConfig {
 	return s.cfgFn()
 }
 
-func (s *SafetyController) flagTrue(key string) bool {
-	if s.store == nil {
-		return false
-	}
-	v, _ := s.store.Setting(key)
-	return strings.EqualFold(strings.TrimSpace(v), "true")
+// flags reads the persistent pause controls through the one shared reader.
+func (s *SafetyController) flags() orchestration.PauseFlags {
+	return orchestration.ReadPauseFlags(s.store)
 }
 
-func (s *SafetyController) IsGlobalPaused() bool { return s.flagTrue(SettingAutomationPaused) }
+func (s *SafetyController) IsGlobalPaused() bool { return s.flags().Automation }
 func (s *SafetyController) IsDNSPaused() bool {
-	return s.IsGlobalPaused() || s.flagTrue(SettingDNSPaused)
+	return s.flags().PausesDNSRecovery()
 }
-func (s *SafetyController) IsN8NPaused() bool { return s.flagTrue(SettingN8NPaused) }
+func (s *SafetyController) IsN8NPaused() bool { return s.flags().N8N }
+
+// IsPausedForWorkflow applies the shared pause rule to one n8n workflow.
+func (s *SafetyController) IsPausedForWorkflow(workflowName string) bool {
+	return s.flags().PausesWorkflow(workflowName)
+}
+
+// IsEmergencyStopped reports whether the durable top-level emergency stop is engaged. It keeps
+// blocking execution even if an individual pause flag is cleared underneath it.
+func (s *SafetyController) IsEmergencyStopped() bool {
+	return emergencyStopEngaged(s.store)
+}
 
 func (s *SafetyController) setFlag(key string, paused bool, actor, summary string) error {
 	if s.store == nil {
@@ -170,6 +201,9 @@ func (s *SafetyController) CheckExecutionGuard(serviceID, incidentID string, lat
 	if s.IsDNSPaused() {
 		return fmt.Errorf("%w: dns automation pause active", ErrGuardPaused)
 	}
+	if s.IsEmergencyStopped() {
+		return fmt.Errorf("%w: emergency stop engaged", ErrGuardPaused)
+	}
 	now := s.now().UTC()
 	maxAge := time.Duration(s.cfg().MaxEvidenceAgeSeconds) * time.Second
 	if maxAge <= 0 {
@@ -184,6 +218,15 @@ func (s *SafetyController) CheckExecutionGuard(serviceID, incidentID string, lat
 	}
 	if ep.Frozen {
 		return fmt.Errorf("%w: %s", ErrGuardFrozen, ep.FrozenReason)
+	}
+	if strings.TrimSpace(ep.NodeID) != "" && ep.InboundID > 0 {
+		prot, perr := s.store.IsInboundProtected(ep.NodeID, ep.InboundID)
+		if perr != nil {
+			return fmt.Errorf("%w: inbound protection check failed: %v", ErrGuardFrozen, perr)
+		}
+		if prot {
+			return fmt.Errorf("%w: inbound %s/%d is under manual operator protection", ErrGuardFrozen, ep.NodeID, ep.InboundID)
+		}
 	}
 	blocking, err := s.store.ListBlockingAutomationOperations(serviceID)
 	if err == nil && len(blocking) > 0 {
@@ -235,10 +278,12 @@ func (s *SafetyController) CheckExecutionGuard(serviceID, incidentID string, lat
 }
 
 func (s *SafetyController) State() (SafetyState, error) {
+	flags := s.flags()
 	st := SafetyState{
-		GlobalPaused: s.flagTrue(SettingAutomationPaused),
-		DNSPaused:    s.flagTrue(SettingDNSPaused),
-		N8NPaused:    s.flagTrue(SettingN8NPaused),
+		GlobalPaused:  flags.Automation,
+		DNSPaused:     flags.DNS,
+		N8NPaused:     flags.N8N,
+		EmergencyStop: s.IsEmergencyStopped(),
 	}
 	if s.store == nil {
 		return st, nil

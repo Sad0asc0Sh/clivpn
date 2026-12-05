@@ -208,7 +208,10 @@ func migrate(db *sql.DB) error {
 	if err := migrateMilestone4(db); err != nil {
 		return err
 	}
-	return migrateMilestone5(db)
+	if err := migrateMilestone5(db); err != nil {
+		return err
+	}
+	return migrateMilestone6(db)
 }
 
 // migrateRemediation adds the Milestone 1 remediation safety columns.

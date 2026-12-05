@@ -1,30 +1,38 @@
 services:
   n8n:
-    # Pinned immutable digest for verified self-hosted compatibility (v1.95.3).
-    image: docker.n8n.io/n8nio/n8n:1.95.3@sha256:509c9138e88a94bc0a5396f1ce3d3040034206ef74c99b5a72128d95f8101adb
+    # Security-reviewed release (docs/n8n-integration.md), pinned by immutable digest.
+    image: docker.n8n.io/n8nio/n8n:3.4.4@sha256:239af82b5092901ccf086942e1312a535faf6e329053ba653dad310eba119d19
     container_name: clivpn-n8n
     restart: unless-stopped
     user: "1000:1000"
-    ports:
-      - "127.0.0.1:5678:5678"
+    # Host networking keeps the admin UI, the webhooks and the signed-callback listener on
+    # loopback. For a split-host deployment publish a port instead and put TLS in front.
+    network_mode: host
     env_file:
       - .env
     environment:
-      N8N_LISTEN_ADDRESS: "0.0.0.0"
+      N8N_LISTEN_ADDRESS: "127.0.0.1"
       N8N_PORT: "5678"
+      # Plain HTTP on loopback only; a secure cookie would never be sent back.
+      N8N_SECURE_COOKIE: "false"
       N8N_DIAGNOSTICS_ENABLED: "false"
       N8N_PERSONALIZATION_ENABLED: "false"
       N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
-      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
       N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      # The bundled workflows sign callbacks with CLIVPN_N8N_SIGNING_SECRET. n8n 3.x either
+      # denies all environment access to workflow code or exposes the whole process environment,
+      # so access is enabled for the two CLIVPN variables and every other secret is supplied
+      # by file (N8N_ENCRYPTION_KEY_FILE).
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      N8N_ENCRYPTION_KEY_FILE: /run/secrets/n8n_encryption_key
+      N8N_COMMUNITY_PACKAGES_ENABLED: "false"
+      N8N_COMMUNITY_PACKAGES_PREVENT_LOADING: "true"
+      N8N_PUBLIC_API_DISABLED: "true"
       EXECUTIONS_DATA_PRUNE: "true"
       EXECUTIONS_DATA_MAX_AGE: "168"
     volumes:
       - n8n_data:/home/node/.n8n
-      - ./incident-notification.json:/templates/incident-notification.json:ro
-      - ./authorized-dns-recovery.json:/templates/authorized-dns-recovery.json:ro
-      - ./recovery-verification.json:/templates/recovery-verification.json:ro
-      - ./recovery-failure-report.json:/templates/recovery-failure-report.json:ro
+      - ./secrets/encryption_key:/run/secrets/n8n_encryption_key:ro
     security_opt:
       - no-new-privileges:true
     healthcheck:

@@ -69,6 +69,10 @@ func (e *Engine) Execute(ctx context.Context, ref, actor string) (*storage.Opera
 	if err := e.assertNotPaused(ctx); err != nil {
 		return &op, err
 	}
+	// A manual protection added after preparation still wins: the prepared change is not sent.
+	if err := e.assertInboundNotProtected(op.NodeID, op.InboundID); err != nil {
+		return &op, err
+	}
 	if err := e.assertInboundAvailable(op.NodeID, op.InboundID); err != nil {
 		return &op, err
 	}
