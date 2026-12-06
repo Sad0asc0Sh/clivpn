@@ -3,7 +3,9 @@
 package xui
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -286,4 +288,97 @@ func (c *Client) MCPStatus() string {
 // MCPHealth reports whether the MCP endpoint is enabled.
 func (c *Client) MCPHealth() bool {
 	return c.MCPStatus() == "enabled"
+}
+
+// CheckConnectivity performs a bounded, strictly read-only check against the
+// 3x-ui REST API without mutating panel state or exposing credentials in errors.
+func (c *Client) CheckConnectivity(ctx context.Context) error {
+	if c == nil || strings.TrimSpace(c.baseURL) == "" {
+		return fmt.Errorf("3x-ui panel URL is empty")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
+	jar, _ := cookiejar.New(nil)
+	var tr http.RoundTripper
+	if c.hc != nil {
+		tr = c.hc.Transport
+	}
+	hc := &http.Client{Timeout: 3 * time.Second, Transport: tr, Jar: jar}
+	if c.token == "" {
+		if strings.TrimSpace(c.user) == "" || strings.TrimSpace(c.pass) == "" {
+			return fmt.Errorf("3x-ui credentials are not configured")
+		}
+		form := url.Values{"username": {c.user}, "password": {c.pass}}.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/login", strings.NewReader(form))
+		if err != nil {
+			return fmt.Errorf("3x-ui login request invalid")
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := hc.Do(req)
+		if err != nil {
+			return fmt.Errorf("3x-ui login unreachable: %w", unwrapURLErr(err))
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if rerr != nil {
+			return fmt.Errorf("3x-ui login response read failed: %w", rerr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("3x-ui login HTTP %d", resp.StatusCode)
+		}
+		var r struct {
+			Success bool `json:"success"`
+		}
+		if err := json.Unmarshal(body, &r); err != nil || !r.Success {
+			return fmt.Errorf("3x-ui login rejected")
+		}
+	}
+	doCheck := func(path string) (int, []byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+		if err != nil {
+			return 0, nil, fmt.Errorf("3x-ui request invalid")
+		}
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return 0, nil, fmt.Errorf("3x-ui unreachable: %w", unwrapURLErr(err))
+		}
+		defer resp.Body.Close()
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		if rerr != nil {
+			return resp.StatusCode, nil, fmt.Errorf("3x-ui response read failed: %w", rerr)
+		}
+		return resp.StatusCode, body, nil
+	}
+	status, body, err := doCheck("/panel/api/inbounds/list/slim")
+	if err == nil && status == http.StatusNotFound {
+		status, body, err = doCheck("/panel/api/inbounds/list")
+	}
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("3x-ui HTTP %d", status)
+	}
+	var env apiEnvelope
+	if err := json.Unmarshal(body, &env); err != nil || !env.Success {
+		return fmt.Errorf("3x-ui API response invalid or unauthorized")
+	}
+	return nil
+}
+
+func unwrapURLErr(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return ue.Err
+	}
+	return err
 }

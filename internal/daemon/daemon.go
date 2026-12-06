@@ -146,7 +146,7 @@ func PanelExternalURL(cfg *config.Config) string {
 // RunPanel runs the master-panel daemon. The optional version is displayed in
 // the Telegram dashboard and defaults to the current release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.9.0"
+	panelVersion := "v1.9.1"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}
@@ -300,6 +300,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	if rtErr != nil {
 		return rtErr
 	}
+	rt.SetConfigPath(cfgPath)
 	defer func() { _ = rt.Close() }()
 	for _, w := range rt.Warnings {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
@@ -356,6 +357,8 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			DNSConfig:        cfg.DNSManager,
 			N8NConfig:        cfg.N8N,
 			N8NHealth:        rt.N8NHealth,
+			Readiness:        rt.Readiness,
+			ConfigPath:       cfgPath,
 			AIConfig:         cfg.AI,
 			Notifications:    cfg.OperatorSettings().Notifications,
 			Doctor:           func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
@@ -431,7 +434,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		case <-autoTick.C:
 			if cfg.Automation.Enabled {
 				if _, aerr := orch.RunCycle(ctx); aerr != nil {
-					fmt.Fprintf(os.Stderr, "automation cycle: %v\n", aerr)
+					fmt.Fprintf(os.Stderr, "automation cycle: %s\n", orchestration.RedactString(aerr.Error()))
 				}
 			}
 		case <-outboxTick.C:

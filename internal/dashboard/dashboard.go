@@ -21,6 +21,7 @@ const (
 	StateOK       = "ok"
 	StateDegraded = "degraded"
 	StateDown     = "down"
+	StateBlocked  = "blocked"
 	StatePaused   = "paused"
 	StateStopped  = "stopped"
 	StateOff      = "off"
@@ -35,6 +36,8 @@ const (
 	GradeStale = "stale"
 	// GradeMissing means nothing was collected.
 	GradeMissing = "missing"
+	// GradeUnattributed means data lacks verified operational attribution.
+	GradeUnattributed = "unattributed"
 	// GradeSynthetic is a demo or fixture value, not a measurement.
 	GradeSynthetic = "synthetic"
 	// GradeLabOnly comes from the isolated lab and says nothing about production.
@@ -77,6 +80,7 @@ type Quality struct {
 	PacketLossRate  *float64 `json:"packet_loss_rate,omitempty"`
 	Samples         int      `json:"samples"`
 	Grade           string   `json:"grade"`
+	TrustLevel      string   `json:"trust_level,omitempty"`
 	Cohort          string   `json:"cohort,omitempty"`
 	LimitationsText string   `json:"limitations,omitempty"`
 }
@@ -90,6 +94,7 @@ type Incident struct {
 	Summary       string    `json:"summary"`
 	Since         time.Time `json:"since"`
 	EvidenceStale bool      `json:"evidence_stale"`
+	ICMPOnly      bool      `json:"icmp_only,omitempty"`
 }
 
 // Attention is one action the operator has to take or know about.
@@ -120,26 +125,32 @@ type RecoveryOutcome struct {
 
 // Model is the unified dashboard.
 type Model struct {
-	GeneratedAt      time.Time         `json:"generated_at"`
-	Version          string            `json:"version"`
-	Mode             string            `json:"mode"`
-	Objective        string            `json:"objective"`
-	Service          Component         `json:"service"`
-	Autopilot        Component         `json:"autopilot"`
-	Servers          Component         `json:"servers"`
-	DNS              Component         `json:"dns"`
-	N8N              Component         `json:"n8n"`
-	AI               Component         `json:"ai"`
-	Incidents        []Incident        `json:"incidents"`
-	Recovery         Component         `json:"recovery"`
-	RecentRecoveries []RecoveryOutcome `json:"recent_recoveries,omitempty"`
-	Quality          Quality           `json:"quality"`
-	ISPCoverage      []ISPCoverage     `json:"isp_coverage"`
-	Evidence         []Evidence        `json:"evidence"`
-	Attention        []Attention       `json:"attention"`
-	Locks            Component         `json:"locks"`
+	GeneratedAt          time.Time         `json:"generated_at"`
+	Version              string            `json:"version"`
+	Mode                 string            `json:"mode"`
+	Objective            string            `json:"objective"`
+	Service              Component         `json:"service"`
+	Monitoring           Component         `json:"monitoring"`
+	AppHealth            Component         `json:"app_health"`
+	MeasurementFreshness Component         `json:"measurement_freshness"`
+	MeasurementTrust     Component         `json:"measurement_trust"`
+	AutomationReadiness  Component         `json:"automation_readiness"`
+	Autopilot            Component         `json:"autopilot"`
+	Servers              Component         `json:"servers"`
+	DNS                  Component         `json:"dns"`
+	N8N                  Component         `json:"n8n"`
+	AI                   Component         `json:"ai"`
+	Incidents            []Incident        `json:"incidents"`
+	Recovery             Component         `json:"recovery"`
+	RecentRecoveries     []RecoveryOutcome `json:"recent_recoveries,omitempty"`
+	Quality              Quality           `json:"quality"`
+	ISPCoverage          []ISPCoverage     `json:"isp_coverage"`
+	Evidence             []Evidence        `json:"evidence"`
+	Attention            []Attention       `json:"attention"`
+	Locks                Component         `json:"locks"`
 	// Facts behind the component lines.
 	AutopilotFacts AutopilotFacts `json:"autopilot_facts"`
+	ReadinessFacts ReadinessFacts `json:"readiness_facts"`
 	N8NFacts       N8NFacts       `json:"n8n_facts"`
 	AIFacts        AIFacts        `json:"ai_facts"`
 	DNSFacts       DNSFacts       `json:"dns_facts"`
@@ -147,24 +158,43 @@ type Model struct {
 
 // AutopilotFacts is the control-plane state in plain data.
 type AutopilotFacts struct {
-	Loaded            bool
-	Enabled           bool
-	Mode              string
-	GlobalPaused      bool
-	DNSPaused         bool
-	N8NPaused         bool
-	EmergencyStop     bool
-	EmergencyStopBy   string
-	EmergencyStopWhy  string
-	EmergencyStopAt   time.Time
-	Coordinator       string
-	LastEvaluatedAt   time.Time
-	ProbeInterval     time.Duration
-	FrozenServices    []string
-	ProtectedInbounds int
-	ComponentPaused   map[string]bool
-	PendingPlans      int
-	ActiveOperations  int
+	Loaded               bool
+	Enabled              bool
+	Mode                 string
+	ConfigMode           string
+	PersistedMode        string
+	ModeMismatch         bool
+	AuthorizationRevoked bool
+	LastCycleFailed      int
+	LastCycleError       string
+	GlobalPaused         bool
+	DNSPaused            bool
+	N8NPaused            bool
+	EmergencyStop        bool
+	EmergencyStopBy      string
+	EmergencyStopWhy     string
+	EmergencyStopAt      time.Time
+	Coordinator          string
+	LastEvaluatedAt      time.Time
+	ProbeInterval        time.Duration
+	FrozenServices       []string
+	ProtectedInbounds    int
+	ComponentPaused      map[string]bool
+	PendingPlans         int
+	ActiveOperations     int
+}
+
+// ReadinessFacts conveys unified autopilot readiness in plain data without importing automation.
+type ReadinessFacts struct {
+	Evaluated           bool   `json:"evaluated"`
+	OverallState        string `json:"overall_state,omitempty"`
+	MonitoringReady     bool   `json:"monitoring_ready"`
+	ApprovalReady       bool   `json:"approval_ready"`
+	ControlledAutoReady bool   `json:"controlled_auto_ready"`
+	Authorized          bool   `json:"authorized"`
+	MandatoryMissing    int    `json:"mandatory_missing"`
+	OptionalDegraded    int    `json:"optional_degraded"`
+	Summary             string `json:"summary,omitempty"`
 }
 
 // N8NFacts is the orchestration state in plain data.
@@ -215,6 +245,7 @@ type Sources struct {
 	// TelemetryAt is the time of the latest real telemetry observation.
 	TelemetryAt func() (time.Time, bool)
 	Autopilot   AutopilotFacts
+	Readiness   ReadinessFacts
 	N8N         N8NFacts
 	AI          AIFacts
 	DNS         DNSFacts
@@ -230,22 +261,52 @@ func Build(_ context.Context, src Sources) Model {
 	}
 	m := Model{
 		GeneratedAt: now, Version: src.Version, Mode: src.Mode, Objective: src.Objective,
-		AutopilotFacts: src.Autopilot, N8NFacts: src.N8N, AIFacts: src.AI, DNSFacts: src.DNS,
+		AutopilotFacts: src.Autopilot, ReadinessFacts: src.Readiness, N8NFacts: src.N8N, AIFacts: src.AI, DNSFacts: src.DNS,
 	}
+	if src.Store != nil {
+		m.Incidents = buildIncidents(src.Store, now, &m)
+		m.Recovery = buildRecovery(src.Store, &m)
+	} else {
+		m.Recovery = Component{Name: "recovery", State: StateUnknown}
+	}
+
+	infraIncidents := 0
+	for _, inc := range m.Incidents {
+		if inc.Category == "measurement_infrastructure_failure" {
+			infraIncidents++
+		}
+	}
+
 	telemetry := Evidence{Kind: "telemetry", Grade: GradeMissing, Detail: "no telemetry observation recorded"}
 	at, ok := resolveTelemetryAt(src)
 	switch {
 	case ok && now.Sub(at) <= 5*time.Minute:
 		telemetry = Evidence{Kind: "telemetry", Grade: GradeMeasured, Detail: "latest observation " + ago(now, at)}
-		m.Service = Component{Name: "service", State: StateOK, Detail: "telemetry " + ago(now, at)}
+		m.Monitoring = Component{Name: "monitoring", State: StateOK, Detail: "telemetry " + ago(now, at)}
 	case ok && now.Sub(at) <= 24*time.Hour:
 		telemetry = Evidence{Kind: "telemetry", Grade: GradeStale, Detail: "latest observation " + ago(now, at)}
-		m.Service = Component{Name: "service", State: StateDegraded, Detail: "telemetry stale (" + ago(now, at) + ")"}
+		m.Monitoring = Component{Name: "monitoring", State: StateDegraded, Detail: "telemetry stale (" + ago(now, at) + ")"}
 	case ok:
 		telemetry = Evidence{Kind: "telemetry", Grade: GradeStale, Detail: "latest observation " + ago(now, at)}
-		m.Service = Component{Name: "service", State: StateDown, Detail: "no telemetry since " + ago(now, at)}
+		m.Monitoring = Component{Name: "monitoring", State: StateDown, Detail: "no telemetry since " + ago(now, at)}
 	default:
-		m.Service = Component{Name: "service", State: StateUnknown, Detail: "no telemetry observation recorded"}
+		m.Monitoring = Component{Name: "monitoring", State: StateUnknown, Detail: "no telemetry observation recorded"}
+	}
+	if infraIncidents > 0 || src.Autopilot.LastCycleFailed > 0 {
+		m.Monitoring.State = StateDegraded
+		var reasons []string
+		if infraIncidents > 0 {
+			reasons = append(reasons, fmt.Sprintf("%d measurement infra failure(s)", infraIncidents))
+		}
+		if src.Autopilot.LastCycleFailed > 0 {
+			reasons = append(reasons, fmt.Sprintf("%d cycle evaluation error(s)", src.Autopilot.LastCycleFailed))
+			m.Attention = append(m.Attention, Attention{
+				Severity: "warning",
+				Code:     "cycle_eval_error",
+				Detail:   src.Autopilot.LastCycleError,
+			})
+		}
+		m.Monitoring.Detail = strings.Join(reasons, "; ")
 	}
 	m.Evidence = append(m.Evidence, telemetry)
 
@@ -253,12 +314,20 @@ func Build(_ context.Context, src Sources) Model {
 	if m.Servers.State == StateDown {
 		m.Attention = append(m.Attention, Attention{Severity: "critical", Code: "servers_offline", Detail: m.Servers.Detail})
 	}
+	m.AppHealth = buildAppHealth(src.DNS, m.Incidents, ok)
+	m.Service = Component{Name: "service", State: m.AppHealth.State, Detail: m.AppHealth.Detail}
+
 	m.Autopilot = buildAutopilot(src.Autopilot, now)
 	switch {
 	case src.Autopilot.EmergencyStop:
 		m.Attention = append(m.Attention, Attention{Severity: "critical", Code: "emergency_stop", Detail: "emergency stop engaged"})
 	case src.Autopilot.GlobalPaused:
 		m.Attention = append(m.Attention, Attention{Severity: "warning", Code: "automation_paused", Detail: "autopilot paused by operator"})
+	}
+	if src.Autopilot.AuthorizationRevoked {
+		m.Attention = append(m.Attention, Attention{Severity: "warning", Code: "authorization_revoked", Detail: "controlled_auto authorization missing or revoked; downgraded to approval"})
+	} else if src.Autopilot.ModeMismatch {
+		m.Attention = append(m.Attention, Attention{Severity: "warning", Code: "mode_mismatch", Detail: fmt.Sprintf("config mode (%s) differs from SQLite mode (%s)", src.Autopilot.ConfigMode, src.Autopilot.PersistedMode)})
 	}
 	if src.Autopilot.PendingPlans > 0 {
 		m.Attention = append(m.Attention, Attention{Severity: "warning", Code: "pending_approvals", Detail: fmt.Sprintf("%d recovery plan(s) awaiting operator approval", src.Autopilot.PendingPlans)})
@@ -267,13 +336,8 @@ func Build(_ context.Context, src Sources) Model {
 	m.N8N = buildN8N(src.N8N, now, &m)
 	m.AI = buildAI(src.AI, now, &m)
 	m.Locks = buildLocks(src.Autopilot)
-	if src.Store != nil {
-		m.Incidents = buildIncidents(src.Store, now, &m)
-		m.Recovery = buildRecovery(src.Store, &m)
-	} else {
-		m.Recovery = Component{Name: "recovery", State: StateUnknown}
-	}
-	m.Quality, m.ISPCoverage = buildQuality(src, now, &m)
+	m.Quality, m.ISPCoverage, m.MeasurementFreshness, m.MeasurementTrust = buildQuality(src, now, &m, ok)
+	m.AutomationReadiness = buildAutomationReadiness(src.Readiness, src.Autopilot)
 	return m
 }
 
@@ -355,6 +419,84 @@ func buildAutopilot(f AutopilotFacts, now time.Time) Component {
 		if f.LastEvaluatedAt.IsZero() {
 			c.State, c.Detail = StateUnknown, "no evaluation cycle completed yet"
 		}
+		if f.LastCycleFailed > 0 {
+			c.State = StateDegraded
+			if f.LastCycleError != "" {
+				c.Detail = f.LastCycleError
+			} else {
+				c.Detail = fmt.Sprintf("%d cycle evaluation failure(s)", f.LastCycleFailed)
+			}
+		}
+	}
+	return c
+}
+
+func buildAppHealth(dns DNSFacts, incidents []Incident, telemetryPresent bool) Component {
+	criticalApp, warningApp := 0, 0
+	for _, inc := range incidents {
+		if inc.ICMPOnly || inc.Category == "measurement_infrastructure_failure" || inc.Category == "insufficient_evidence" {
+			continue
+		}
+		if inc.Severity == "critical" {
+			criticalApp++
+		} else {
+			warningApp++
+		}
+	}
+	switch {
+	case criticalApp > 0:
+		return Component{Name: "app_health", State: StateDown, Detail: fmt.Sprintf("%d critical service/app incident(s)", criticalApp)}
+	case dns.HealthKnown > 0 && dns.Healthy == 0:
+		return Component{Name: "app_health", State: StateDown, Detail: fmt.Sprintf("0 of %d verified endpoint(s) healthy", dns.HealthKnown)}
+	case warningApp > 0:
+		return Component{Name: "app_health", State: StateDegraded, Detail: fmt.Sprintf("%d warning service/app incident(s)", warningApp)}
+	case dns.HealthKnown > 0 && dns.Healthy < dns.HealthKnown:
+		return Component{Name: "app_health", State: StateDegraded, Detail: fmt.Sprintf("%d of %d verified endpoint(s) healthy", dns.Healthy, dns.HealthKnown)}
+	case dns.HealthKnown > 0 && dns.Healthy == dns.HealthKnown:
+		return Component{Name: "app_health", State: StateOK, Detail: fmt.Sprintf("%d of %d endpoint(s) verified healthy", dns.Healthy, dns.HealthKnown)}
+	case telemetryPresent:
+		return Component{Name: "app_health", State: StateUnknown, Detail: "no verified application checks; fresh telemetry alone does not confirm user connectivity"}
+	default:
+		return Component{Name: "app_health", State: StateUnknown, Detail: "no application health checks recorded"}
+	}
+}
+
+func buildAutomationReadiness(r ReadinessFacts, f AutopilotFacts) Component {
+	c := Component{Name: "automation_readiness"}
+	if r.Evaluated {
+		switch r.OverallState {
+		case "off":
+			c.State = StateOff
+		case "stopped":
+			c.State = StateStopped
+		case "blocked":
+			c.State = StateBlocked
+		case "degraded":
+			c.State = StateDegraded
+		case "ready":
+			c.State = StateOK
+		default:
+			c.State = StateUnknown
+		}
+		c.Detail = r.Summary
+		if c.Detail == "" {
+			c.Detail = fmt.Sprintf("monitoring=%v approval=%v controlled_auto=%v", r.MonitoringReady, r.ApprovalReady, r.ControlledAutoReady)
+		}
+		return c
+	}
+	switch {
+	case !f.Enabled:
+		c.State, c.Detail = StateOff, "automation disabled"
+	case f.EmergencyStop:
+		c.State, c.Detail = StateStopped, "emergency stop engaged"
+	case !f.Loaded:
+		c.State, c.Detail = StateUnknown, "readiness not evaluated"
+	case f.GlobalPaused:
+		c.State, c.Detail = StatePaused, "paused by operator"
+	case f.AuthorizationRevoked:
+		c.State, c.Detail = StateBlocked, "controlled_auto authorization missing or revoked"
+	default:
+		c.State, c.Detail = StateOK, "mode "+f.Mode
 	}
 	return c
 }
@@ -468,7 +610,7 @@ func buildIncidents(st *storage.Store, now time.Time, m *Model) []Incident {
 		}
 		inc := Incident{
 			ID: r.IncidentID, ServiceID: r.ServiceID, Category: r.Category, Severity: r.Severity,
-			Summary: r.Summary, Since: r.FirstDetectedAt,
+			Summary: r.Summary, Since: r.FirstDetectedAt, ICMPOnly: r.ICMPOnly,
 		}
 		if !r.EvidenceExpiresAt.IsZero() && now.After(r.EvidenceExpiresAt) {
 			inc.EvidenceStale = true
@@ -540,23 +682,31 @@ func buildRecovery(st *storage.Store, m *Model) Component {
 	return Component{Name: "recovery", State: state, Detail: "recent: " + strings.Join(parts, ", ")}
 }
 
-func buildQuality(src Sources, now time.Time, m *Model) (Quality, []ISPCoverage) {
+func buildQuality(src Sources, now time.Time, m *Model, telemetryOK bool) (Quality, []ISPCoverage, Component, Component) {
 	aggs, err := loadAggregates(src, now)
 	q := Quality{Objective: src.Objective, Grade: GradeMissing}
 	ev := Evidence{Kind: "benchmark", Grade: GradeMissing, Detail: "no benchmark evidence stored"}
 	if err != nil {
 		ev.Detail = "benchmark evidence unreadable"
 	}
-	fresh, stale, synthetic, lab := 0, 0, 0, 0
+	fresh, unattributed, stale, synthetic, lab := 0, 0, 0, 0, 0
 	var best *aggregate.Aggregate
+	var bestTrust benchmark.MeasurementTrustLevel
+	bestRank := -1
 	for i := range aggs {
 		a := &aggs[i]
-		switch gradeOf(a, now) {
+		grade, tl := gradeOf(a, now)
+		switch grade {
 		case GradeMeasured:
 			fresh++
-			if best == nil || a.LastMeasuredAt.After(best.LastMeasuredAt) {
+			rank := benchmark.TrustLevelRank(tl)
+			if best == nil || rank > bestRank || (rank == bestRank && a.LastMeasuredAt.After(best.LastMeasuredAt)) {
 				best = a
+				bestTrust = tl
+				bestRank = rank
 			}
+		case GradeUnattributed:
+			unattributed++
 		case GradeStale:
 			stale++
 		case GradeSynthetic:
@@ -566,12 +716,14 @@ func buildQuality(src Sources, now time.Time, m *Model) (Quality, []ISPCoverage)
 		}
 	}
 	// The grades are counted side by side; none of them stands in for another.
-	breakdown := fmt.Sprintf("fresh real-runtime %d, stale %d, synthetic %d, lab-only %d", fresh, stale, synthetic, lab)
+	breakdown := fmt.Sprintf("fresh attributed %d, unattributed %d, stale %d, synthetic %d, lab-only %d", fresh, unattributed, stale, synthetic, lab)
 	switch {
 	case fresh > 0:
 		ev.Grade, ev.Detail = GradeMeasured, breakdown
 	case stale > 0:
 		ev.Grade, ev.Detail = GradeStale, breakdown
+	case unattributed > 0:
+		ev.Grade, ev.Detail = GradeUnattributed, breakdown
 	case lab > 0 && synthetic == 0:
 		ev.Grade, ev.Detail = GradeLabOnly, breakdown
 	case synthetic > 0:
@@ -588,6 +740,7 @@ func buildQuality(src Sources, now time.Time, m *Model) (Quality, []ISPCoverage)
 	switch {
 	case best != nil:
 		q.Grade = GradeMeasured
+		q.TrustLevel = string(bestTrust)
 		q.Cohort = cohortLabel(best.Key)
 		q.Samples = best.IndependentWindows
 		q.DownloadMbps, q.UploadMbps = medianOf(best.DownloadMbps), medianOf(best.UploadMbps)
@@ -595,6 +748,8 @@ func buildQuality(src Sources, now time.Time, m *Model) (Quality, []ISPCoverage)
 		q.LimitationsText = strings.Join(best.Caveats, "; ")
 	case stale > 0:
 		q.Grade = GradeStale
+	case unattributed > 0:
+		q.Grade = GradeUnattributed
 	case lab > 0 && synthetic == 0:
 		q.Grade = GradeLabOnly
 	case synthetic > 0:
@@ -609,7 +764,43 @@ func buildQuality(src Sources, now time.Time, m *Model) (Quality, []ISPCoverage)
 			Fresh: !c.LastMeasuredAt.IsZero() && now.Sub(c.LastMeasuredAt) <= 7*24*time.Hour,
 		})
 	}
-	return q, out
+
+	freshnessComp := Component{Name: "measurement_freshness"}
+	switch {
+	case fresh > 0:
+		freshnessComp.State = StateOK
+		freshnessComp.Detail = fmt.Sprintf("%d fresh active benchmark aggregate(s)", fresh)
+	case stale > 0:
+		freshnessComp.State = StateDegraded
+		freshnessComp.Detail = fmt.Sprintf("only stale active benchmark evidence (%d expired)", stale)
+	case telemetryOK:
+		freshnessComp.State = StateDegraded
+		freshnessComp.Detail = "passive telemetry present, but zero fresh active benchmark measurements"
+	default:
+		freshnessComp.State = StateUnknown
+		freshnessComp.Detail = "no measurement evidence recorded"
+	}
+
+	trustComp := Component{Name: "measurement_trust"}
+	switch {
+	case fresh > 0 && bestTrust == benchmark.TrustLevelIndependentlyVerified:
+		trustComp.State = StateOK
+		trustComp.Detail = fmt.Sprintf("trust=%s (independently corroborated)", bestTrust)
+	case fresh > 0:
+		trustComp.State = StateDegraded
+		trustComp.Detail = fmt.Sprintf("trust=%s (partial attribution; not independently corroborated)", bestTrust)
+	case unattributed > 0 || stale > 0:
+		trustComp.State = StateDegraded
+		trustComp.Detail = fmt.Sprintf("unattributed=%d stale=%d (INSUFFICIENT_EVIDENCE)", unattributed, stale)
+	case lab > 0 || synthetic > 0:
+		trustComp.State = StateUnknown
+		trustComp.Detail = fmt.Sprintf("non-production only (lab=%d synthetic=%d; INSUFFICIENT_EVIDENCE)", lab, synthetic)
+	default:
+		trustComp.State = StateUnknown
+		trustComp.Detail = "INSUFFICIENT_EVIDENCE"
+	}
+
+	return q, out, freshnessComp, trustComp
 }
 
 func loadAggregates(src Sources, now time.Time) ([]aggregate.Aggregate, error) {
@@ -623,18 +814,33 @@ func loadAggregates(src Sources, now time.Time) ([]aggregate.Aggregate, error) {
 	return evidence.LoadAggregates(src.Store, storage.BenchmarkAggregateFilter{IncludeExpired: true}, now)
 }
 
-// gradeOf grades one aggregate by its source and freshness.
-func gradeOf(a *aggregate.Aggregate, now time.Time) string {
+// gradeOf grades one aggregate strictly by its provenance source, attribution trust, and freshness.
+func gradeOf(a *aggregate.Aggregate, now time.Time) (string, benchmark.MeasurementTrustLevel) {
 	switch a.Key.EvidenceSource {
-	case benchmark.SourceSyntheticDemo:
-		return GradeSynthetic
+	case benchmark.SourceSyntheticDemo, benchmark.SourceImportedFixture:
+		return GradeSynthetic, benchmark.TrustLevelUnverified
 	case benchmark.SourceLabValidation:
-		return GradeLabOnly
+		return GradeLabOnly, benchmark.TrustLevelLaboratory
+	case benchmark.SourceActiveBenchmark:
+		if a.Key.PathClassification == benchmark.PathControlledLab {
+			return GradeLabOnly, benchmark.TrustLevelLaboratory
+		}
+		tl := a.Key.TrustLevel
+		if tl == "" {
+			tl = benchmark.DeriveTrustLevel(a.Key.EvidenceSource, a.Key.PathClassification)
+		}
+		if !a.Fresh || (!a.ExpiresAt.IsZero() && now.After(a.ExpiresAt)) {
+			return GradeStale, tl
+		}
+		switch tl {
+		case benchmark.TrustLevelIndependentlyVerified, benchmark.TrustLevelDeclared, benchmark.TrustLevelEndpointAuthenticated:
+			return GradeMeasured, tl
+		default:
+			return GradeUnattributed, tl
+		}
+	default:
+		return GradeUnattributed, benchmark.TrustLevelUnverified
 	}
-	if !a.Fresh || (!a.ExpiresAt.IsZero() && now.After(a.ExpiresAt)) {
-		return GradeStale
-	}
-	return GradeMeasured
 }
 
 func medianOf(s aggregate.MetricSummary) *float64 {

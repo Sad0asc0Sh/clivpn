@@ -84,7 +84,14 @@ func TestBuildDistinguishesLabSyntheticStaleAndMeasuredEvidence(t *testing.T) {
 		Now:       func() time.Time { return now },
 		Aggregates: func() ([]aggregate.Aggregate, error) {
 			return []aggregate.Aggregate{{
-				Key:                aggregate.PartitionKey{EvidenceSource: benchmark.SourceActiveBenchmark, ISPFamily: benchmark.ISPIrancell, AccessType: "mobile", NodeID: "master"},
+				Key: aggregate.PartitionKey{
+					EvidenceSource:     benchmark.SourceActiveBenchmark,
+					PathClassification: benchmark.PathIndependentlyCorroborated,
+					TrustLevel:         benchmark.TrustLevelIndependentlyVerified,
+					ISPFamily:          benchmark.ISPIrancell,
+					AccessType:         "mobile",
+					NodeID:             "master",
+				},
 				IndependentWindows: 3,
 				DownloadMbps:       aggregate.MetricSummary{State: "measured", Median: 42.5},
 				UploadMbps:         aggregate.MetricSummary{State: "measured", Median: 12.2},
@@ -141,8 +148,8 @@ func TestBuildSurfacesEmergencyStopWorkflowsBudgetAndRecoveries(t *testing.T) {
 			OfflineFallback: true,
 		},
 	})
-	if m.Service.State != StateOK || m.Autopilot.State != StateStopped || m.AI.State != StateDegraded || m.Locks.State != StatePaused {
-		t.Fatalf("unexpected component states: service=%+v auto=%+v ai=%+v locks=%+v", m.Service, m.Autopilot, m.AI, m.Locks)
+	if m.Monitoring.State != StateOK || m.AppHealth.State != StateUnknown || m.Service.State != StateUnknown || m.Autopilot.State != StateStopped || m.AI.State != StateDegraded || m.Locks.State != StatePaused {
+		t.Fatalf("unexpected component states: mon=%+v app=%+v service=%+v auto=%+v ai=%+v locks=%+v", m.Monitoring, m.AppHealth, m.Service, m.Autopilot, m.AI, m.Locks)
 	}
 	if len(m.RecentRecoveries) != 1 || m.RecentRecoveries[0].OperationID != "op-1" {
 		t.Fatalf("expected recent recovery op-1, got %+v", m.RecentRecoveries)
@@ -150,4 +157,111 @@ func TestBuildSurfacesEmergencyStopWorkflowsBudgetAndRecoveries(t *testing.T) {
 	if !m.HasAttention() || len(m.Attention) < 3 {
 		t.Fatalf("expected multiple attention alerts, got %+v", m.Attention)
 	}
+}
+
+func TestDashboardTruthfulSeparationOfTelemetryAppHealthTrustAndFreshness(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("fresh_telemetry_alone_never_claims_healthy_app_or_verified_throughput", func(t *testing.T) {
+		st := openTestStore(t)
+		m := Build(context.Background(), Sources{
+			Store: st,
+			Now:   func() time.Time { return now },
+			TelemetryAt: func() (time.Time, bool) {
+				return now.Add(-30 * time.Second), true
+			},
+			Readiness: ReadinessFacts{
+				Evaluated:       true,
+				OverallState:    "blocked",
+				MonitoringReady: true,
+				Summary:         "monitoring ready; controlled_auto blocked",
+			},
+		})
+		if m.Monitoring.State != StateOK {
+			t.Fatalf("expected monitoring OK, got %+v", m.Monitoring)
+		}
+		if m.AppHealth.State != StateUnknown || m.Service.State != StateUnknown {
+			t.Fatalf("fresh telemetry alone MUST leave app_health/service unknown, got app=%+v service=%+v", m.AppHealth, m.Service)
+		}
+		if m.MeasurementFreshness.State != StateDegraded || m.MeasurementTrust.State != StateUnknown {
+			t.Fatalf("expected freshness=degraded and trust=unknown without active benchmarks, got fresh=%+v trust=%+v", m.MeasurementFreshness, m.MeasurementTrust)
+		}
+		if m.AutomationReadiness.State != StateBlocked {
+			t.Fatalf("expected automation_readiness=blocked, got %+v", m.AutomationReadiness)
+		}
+	})
+
+	t.Run("verified_endpoints_and_incidents_classify_app_vs_monitoring_correctly", func(t *testing.T) {
+		st := openTestStore(t)
+		// Measurement infra failure degrades Monitoring, not AppHealth.
+		_ = st.UpsertServiceIncident(storage.ServiceIncidentRecord{
+			IncidentID: "inc-infra", ServiceID: "svc-1", Category: "measurement_infrastructure_failure",
+			Severity: "warning", Status: "open", Summary: "local probe fail", FirstDetectedAt: now.Add(-2 * time.Minute), LastObservedAt: now,
+		})
+		// ICMP-only failure does not degrade AppHealth.
+		_ = st.UpsertServiceIncident(storage.ServiceIncidentRecord{
+			IncidentID: "inc-icmp", ServiceID: "svc-1", Category: "unknown_root_cause", ICMPOnly: true,
+			Severity: "info", Status: "open", Summary: "icmp blocked", FirstDetectedAt: now.Add(-2 * time.Minute), LastObservedAt: now,
+		})
+		m := Build(context.Background(), Sources{
+			Store:       st,
+			Now:         func() time.Time { return now },
+			TelemetryAt: func() (time.Time, bool) { return now.Add(-20 * time.Second), true },
+			DNS:         DNSFacts{Enabled: true, Provider: "mock", Endpoints: 1, HealthKnown: 1, Healthy: 1},
+		})
+		if m.Monitoring.State != StateDegraded {
+			t.Fatalf("expected monitoring degraded on infra incident, got %+v", m.Monitoring)
+		}
+		if m.AppHealth.State != StateOK {
+			t.Fatalf("expected app_health OK when verified healthy and only icmp/infra incidents exist, got %+v", m.AppHealth)
+		}
+
+		// Critical endpoint failure sets AppHealth to StateDown.
+		_ = st.UpsertServiceIncident(storage.ServiceIncidentRecord{
+			IncidentID: "inc-app", ServiceID: "svc-1", Category: "endpoint_unavailable",
+			Severity: "critical", Status: "open", Summary: "TLS/TCP down", FirstDetectedAt: now.Add(-time.Minute), LastObservedAt: now,
+		})
+		mDown := Build(context.Background(), Sources{
+			Store:       st,
+			Now:         func() time.Time { return now },
+			TelemetryAt: func() (time.Time, bool) { return now.Add(-20 * time.Second), true },
+		})
+		if mDown.AppHealth.State != StateDown || mDown.Service.State != StateDown {
+			t.Fatalf("expected app_health down on critical endpoint incident, got %+v", mDown.AppHealth)
+		}
+	})
+
+	t.Run("synthetic_passive_direct_and_unattributed_never_populate_verified_throughput", func(t *testing.T) {
+		cases := []struct {
+			name string
+			key  aggregate.PartitionKey
+			want string
+		}{
+			{"synthetic_demo", aggregate.PartitionKey{EvidenceSource: benchmark.SourceSyntheticDemo, ISPFamily: benchmark.ISPMCI}, GradeSynthetic},
+			{"imported_fixture", aggregate.PartitionKey{EvidenceSource: benchmark.SourceImportedFixture, ISPFamily: benchmark.ISPMCI}, GradeSynthetic},
+			{"passive_telemetry", aggregate.PartitionKey{EvidenceSource: benchmark.SourcePassiveTelemetry, ISPFamily: benchmark.ISPMCI}, GradeUnattributed},
+			{"direct_unattributed", aggregate.PartitionKey{EvidenceSource: benchmark.SourceActiveBenchmark, PathClassification: benchmark.PathDirect, ISPFamily: benchmark.ISPMCI}, GradeUnattributed},
+			{"missing_path_unverified", aggregate.PartitionKey{EvidenceSource: benchmark.SourceActiveBenchmark, ISPFamily: benchmark.ISPMCI}, GradeUnattributed},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := Build(context.Background(), Sources{
+					Now: func() time.Time { return now },
+					Aggregates: func() ([]aggregate.Aggregate, error) {
+						return []aggregate.Aggregate{{
+							Key:            tc.key,
+							DownloadMbps:   aggregate.MetricSummary{State: "measured", Median: 99.0},
+							UploadMbps:     aggregate.MetricSummary{State: "measured", Median: 44.0},
+							LastMeasuredAt: now.Add(-time.Minute),
+							ExpiresAt:      now.Add(time.Hour),
+							Fresh:          true,
+						}}, nil
+					},
+				})
+				if m.Quality.Grade != tc.want || m.Quality.DownloadMbps != nil || m.Quality.UploadMbps != nil {
+					t.Fatalf("%s must never surface verified throughput: grade=%s dl=%v ul=%v", tc.name, m.Quality.Grade, m.Quality.DownloadMbps, m.Quality.UploadMbps)
+				}
+			})
+		}
+	})
 }

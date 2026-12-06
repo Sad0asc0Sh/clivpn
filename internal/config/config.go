@@ -543,6 +543,58 @@ func (c *Config) TelegramBotEnabled() bool {
 	return c.TelegramBot.Enabled && strings.TrimSpace(c.Alerts.Telegram.BotToken) != ""
 }
 
+// ValidateAutomationMode validates and normalizes an automation policy mode.
+func ValidateAutomationMode(raw string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(raw))
+	switch m {
+	case "monitor", "shadow", "approval", "controlled_auto":
+		return m, nil
+	default:
+		return "", fmt.Errorf("invalid automation.mode %q (want monitor|shadow|approval|controlled_auto)", raw)
+	}
+}
+
+// ValidateControlledAutoAuthorizer verifies that controlled_auto_authorized_by
+// names a real administrator rather than an empty or placeholder value.
+func ValidateControlledAutoAuthorizer(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("controlled_auto_authorized_by is empty")
+	}
+	if len(trimmed) > 128 {
+		return "", fmt.Errorf("controlled_auto_authorized_by exceeds 128 characters")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("controlled_auto_authorized_by contains control characters")
+		}
+	}
+	switch strings.ToLower(trimmed) {
+	case "none", "null", "nil", "false", "true", "disabled", "unset", "unknown",
+		"n/a", "na", "todo", "tbd", "changeme", "replace_me", "example", "-",
+		"auto", "system", "ai", "bot":
+		return "", fmt.Errorf("controlled_auto_authorized_by value %q is ambiguous or a placeholder", trimmed)
+	}
+	return trimmed, nil
+}
+
+// Validate checks a configuration struct against all loading and safety rules without
+// mutating the caller's struct or touching disk.
+func Validate(cfg *Config) error {
+	if cfg == nil {
+		return fmt.Errorf("config is nil")
+	}
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	copyCfg := Default()
+	if err := yaml.Unmarshal(raw, copyCfg); err != nil {
+		return err
+	}
+	return normalizeAndValidate(copyCfg)
+}
+
 func Load(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -561,13 +613,20 @@ func Load(path string) (*Config, error) {
 				fmt.Sprintf("setting %q is preserved but not interpreted by this version", key))
 		}
 	}
+	if err := normalizeAndValidate(cfg); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+func normalizeAndValidate(cfg *Config) error {
 	if cfg.Mode != "panel" && cfg.Mode != "node" {
-		return nil, fmt.Errorf("invalid mode %q (want panel|node)", cfg.Mode)
+		return fmt.Errorf("invalid mode %q (want panel|node)", cfg.Mode)
 	}
 	// The operator surface maps onto the advanced sections first, so every clamp and safety
 	// invariant below applies to the effective values.
 	if err := applyOperatorSettings(cfg); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return err
 	}
 	if cfg.Node.PushSecs <= 0 {
 		cfg.Node.PushSecs = 60
@@ -714,14 +773,14 @@ func Load(path string) (*Config, error) {
 		cfg.Lab.ContainerImage = DefaultPinnedLabImage
 	}
 	if !hasValidPinnedSHA256(cfg.Lab.ContainerImage) {
-		return nil, fmt.Errorf("lab.container_image %q must be pinned by immutable @sha256 digest", cfg.Lab.ContainerImage)
+		return fmt.Errorf("lab.container_image %q must be pinned by immutable @sha256 digest", cfg.Lab.ContainerImage)
 	}
 	if strings.TrimSpace(cfg.Lab.CPULimit) == "" {
 		cfg.Lab.CPULimit = "0.5"
 	} else {
 		cpuVal, err := strconv.ParseFloat(strings.TrimSpace(cfg.Lab.CPULimit), 64)
 		if err != nil || math.IsNaN(cpuVal) || math.IsInf(cpuVal, 0) || cpuVal <= 0 {
-			return nil, fmt.Errorf("invalid lab.cpu_limit %q", cfg.Lab.CPULimit)
+			return fmt.Errorf("invalid lab.cpu_limit %q", cfg.Lab.CPULimit)
 		}
 		if cpuVal < 0.1 {
 			cfg.Lab.CPULimit = "0.1"
@@ -790,7 +849,7 @@ func Load(path string) (*Config, error) {
 	}
 	if wd := strings.TrimSpace(cfg.Lab.WorkDir); wd != "" {
 		if err := validateSafeLabWorkDir(wd, cfg.Storage.DBPath); err != nil {
-			return nil, err
+			return err
 		}
 		cfg.Lab.WorkDir = filepath.Clean(wd)
 	}
@@ -803,7 +862,7 @@ func Load(path string) (*Config, error) {
 	} {
 		if strings.TrimSpace(bin.val) != "" {
 			if err := validateSafeLabWorkDir(bin.val, cfg.Storage.DBPath); err != nil {
-				return nil, fmt.Errorf("%s: %w", bin.field, err)
+				return fmt.Errorf("%s: %w", bin.field, err)
 			}
 		}
 	}
@@ -822,11 +881,11 @@ func Load(path string) (*Config, error) {
 	switch cfg.Automation.Mode {
 	case "monitor", "shadow", "approval":
 	case "controlled_auto":
-		if strings.TrimSpace(cfg.Automation.ControlledAutoAuthorizedBy) == "" {
-			return nil, fmt.Errorf("automation.mode=controlled_auto requires automation.controlled_auto_authorized_by")
+		if _, err := ValidateControlledAutoAuthorizer(cfg.Automation.ControlledAutoAuthorizedBy); err != nil {
+			return fmt.Errorf("automation.mode=controlled_auto requires valid automation.controlled_auto_authorized_by: %w", err)
 		}
 	default:
-		return nil, fmt.Errorf("invalid automation.mode %q (want monitor|shadow|approval|controlled_auto)", cfg.Automation.Mode)
+		return fmt.Errorf("invalid automation.mode %q (want monitor|shadow|approval|controlled_auto)", cfg.Automation.Mode)
 	}
 	if cfg.Automation.ConfirmWindows <= 0 {
 		cfg.Automation.ConfirmWindows = 2
@@ -900,19 +959,19 @@ func Load(path string) (*Config, error) {
 	for i, z := range cfg.DNSManager.AllowedZones {
 		cleanZ := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(z), "."))
 		if strings.Contains(cleanZ, "*") {
-			return nil, fmt.Errorf("wildcard zone %q forbidden in dns_manager.allowed_zones", z)
+			return fmt.Errorf("wildcard zone %q forbidden in dns_manager.allowed_zones", z)
 		}
 		cfg.DNSManager.AllowedZones[i] = cleanZ
 	}
 	if strings.TrimSpace(cfg.DNSManager.APIBaseURL) != "" {
 		if err := validateExternalServiceURL(cfg.DNSManager.APIBaseURL, cfg.DNSManager.AllowInsecureLoopback); err != nil {
-			return nil, fmt.Errorf("dns_manager.api_base_url: %w", err)
+			return fmt.Errorf("dns_manager.api_base_url: %w", err)
 		}
 	}
 
 	if strings.TrimSpace(cfg.N8N.BaseURL) != "" {
 		if err := validateExternalServiceURL(cfg.N8N.BaseURL, cfg.N8N.AllowInsecureLoopback); err != nil {
-			return nil, fmt.Errorf("n8n.base_url: %w", err)
+			return fmt.Errorf("n8n.base_url: %w", err)
 		}
 	}
 	if strings.TrimSpace(cfg.N8N.CallbackListen) == "" {
@@ -945,7 +1004,7 @@ func Load(path string) (*Config, error) {
 		cfg.N8N.Management = "none"
 	case "docker", "api":
 	default:
-		return nil, fmt.Errorf("invalid n8n.management %q (want none|docker|api)", cfg.N8N.Management)
+		return fmt.Errorf("invalid n8n.management %q (want none|docker|api)", cfg.N8N.Management)
 	}
 	if strings.TrimSpace(cfg.N8N.ContainerName) == "" {
 		cfg.N8N.ContainerName = DefaultN8NContainerName
@@ -954,25 +1013,25 @@ func Load(path string) (*Config, error) {
 		cfg.N8N.MinSupportedVersion = DefaultN8NMinSupportedVersion
 	}
 	if _, err := ParseVersion(cfg.N8N.MinSupportedVersion); err != nil {
-		return nil, fmt.Errorf("n8n.min_supported_version: %w", err)
+		return fmt.Errorf("n8n.min_supported_version: %w", err)
 	}
 	if strings.TrimSpace(cfg.N8N.ServerVersion) != "" {
 		if _, err := ParseVersion(cfg.N8N.ServerVersion); err != nil {
-			return nil, fmt.Errorf("n8n.server_version: %w", err)
+			return fmt.Errorf("n8n.server_version: %w", err)
 		}
 	}
 	switch cfg.N8N.Management {
 	case "docker":
 		if !cfg.N8N.AllowInsecureLoopback || !isLoopbackBaseURL(cfg.N8N.BaseURL) {
 			// The administrative interface of a dedicated instance must stay private.
-			return nil, fmt.Errorf("n8n.management=docker requires a loopback n8n.base_url with allow_insecure_loopback=true")
+			return fmt.Errorf("n8n.management=docker requires a loopback n8n.base_url with allow_insecure_loopback=true")
 		}
 	case "api":
 		if strings.TrimSpace(cfg.N8N.ServerVersion) == "" {
-			return nil, fmt.Errorf("n8n.management=api requires n8n.server_version (the instance reports no public version endpoint)")
+			return fmt.Errorf("n8n.management=api requires n8n.server_version (the instance reports no public version endpoint)")
 		}
 		if strings.TrimSpace(cfg.N8N.APIKeyEnv) == "" {
-			return nil, fmt.Errorf("n8n.management=api requires n8n.api_key_env (a scoped read-only Public API key)")
+			return fmt.Errorf("n8n.management=api requires n8n.api_key_env (a scoped read-only Public API key)")
 		}
 	}
 	if len(cfg.Collector.TargetCountries) > 0 {
@@ -984,7 +1043,7 @@ func Load(path string) (*Config, error) {
 		}
 		cfg.Collector.TargetCountries = clean
 	}
-	return cfg, nil
+	return nil
 }
 
 // Save writes the configuration file atomically. Keys of the existing file that this version

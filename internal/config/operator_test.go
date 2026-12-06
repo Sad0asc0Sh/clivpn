@@ -319,3 +319,31 @@ func TestVersionComparison(t *testing.T) {
 		t.Fatal("non-semantic versions must be rejected")
 	}
 }
+
+func TestControlledAutoAuthorizerValidation(t *testing.T) {
+	invalid := []string{"", "   ", "none", "null", "NIL", "false", "true", "disabled", "unset", "unknown", "n/a", "todo", "TBD", "changeme", "auto", "system", "ai", "bot", "-", "admin\n1", strings.Repeat("a", 129)}
+	for _, raw := range invalid {
+		if _, err := ValidateControlledAutoAuthorizer(raw); err == nil {
+			t.Fatalf("expected ValidateControlledAutoAuthorizer(%q) to fail", raw)
+		}
+		cfg := Default()
+		cfg.Automation.Mode = "controlled_auto"
+		cfg.Automation.ControlledAutoAuthorizedBy = raw
+		if err := Validate(cfg); err == nil {
+			t.Fatalf("expected config.Validate to fail for authorizer %q", raw)
+		}
+	}
+	valid := []string{"admin:1", "ops@example.com", "sadra"}
+	for _, raw := range valid {
+		got, err := ValidateControlledAutoAuthorizer(" " + raw + " ")
+		if err != nil || got != raw {
+			t.Fatalf("expected valid authorizer %q, got %q err=%v", raw, got, err)
+		}
+		cfg := Default()
+		cfg.Automation.Mode = "controlled_auto"
+		cfg.Automation.ControlledAutoAuthorizedBy = raw
+		if err := Validate(cfg); err != nil {
+			t.Fatalf("expected config.Validate to pass for %q, got %v", raw, err)
+		}
+	}
+}

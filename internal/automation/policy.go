@@ -177,7 +177,7 @@ func BuildRecoveryPlanWithProtection(
 	case ModeApproval:
 		plan.Status = "awaiting_approval"
 	case ModeControlledAuto:
-		if strings.TrimSpace(cfg.ControlledAutoAuthorizedBy) != "" && plan.RiskLevel == "low" {
+		if _, err := config.ValidateControlledAutoAuthorizer(cfg.ControlledAutoAuthorizedBy); err == nil && plan.RiskLevel == "low" {
 			plan.Status = "approved"
 			plan.ApprovedBy = "policy:controlled_auto:" + strings.TrimSpace(cfg.ControlledAutoAuthorizedBy)
 			plan.ApprovedAt = now

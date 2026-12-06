@@ -1,0 +1,11 @@
+# Release Notes — CLIVPN v1.9.1 (Autopilot UX & Operational Integration Hotfix)
+
+## Summary
+
+`v1.9.1` fixes the confirmed production Telegram Autopilot UX defect and hardens configuration consistency, readiness reporting, `RunCycle` error handling, and dashboard truthfulness while preserving all existing safety invariants.
+
+- **Unified Autopilot Readiness (`internal/automation/readiness.go`)**: Consolidates prerequisite checks across administrator authorization (`controlled_auto_authorized_by`), configuration & safety invariants, automation availability, emergency stop, service ownership & scope, DNS provider, recovery/rollback readiness, manual protection locks, measurement freshness & trust, and optional integrations (`n8n`, `3x-ui`, advisory `AI`).
+- **Telegram Autopilot UX Fix (`internal/tgbot`)**: Replaces raw English errors (`controlled_auto requires non-empty automation.controlled_auto_authorized_by in config`) with clear Persian readiness status, per-mode eligibility indicators, contextual configuration guidance, and an explicit confirmation step when eligible—all inside the existing Autopilot section without adding extra primary menus.
+- **Configuration & Persistence Consistency (`internal/config`, `internal/automation`, `cmd/clivpn`)**: Enforces fail-closed validation of `controlled_auto_authorized_by` (rejecting empty/placeholder values), detects YAML vs. SQLite mode mismatches, automatically downgrades revoked persisted `controlled_auto` state to `approval` across restarts, validates settings before saving YAML, and fails cleanly when SQLite persistence errors occur.
+- **`RunCycle` Error Propagation & Evidence Integration (`internal/automation/orchestrator.go`)**: Stops discarding `EvaluateObservations` errors, records redacted diagnostic summaries and Persian cycle statuses, connects validated `FieldReadinessReport` summaries to `RunCycle`, and tracks real `LastEvaluatedAt` timestamps.
+- **Dashboard Truthfulness (`internal/dashboard`)**: Separates Monitoring Infrastructure, Server Availability, Actual Application Health, Measurement Freshness, Measurement Trust, and Automation Readiness; ensures fresh passive telemetry alone never claims healthy user connectivity and excludes synthetic, lab-only, or unattributed data from verified throughput metrics.
