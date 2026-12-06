@@ -62,7 +62,8 @@ func runAutomationCLI(out io.Writer, args []string) error {
 	}
 	pos := fs.Args()
 
-	cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
+	cfgPath := config.Path(*cfgFlag)
+	cfg, st, err := loadAIOConfigAndStore(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -71,6 +72,7 @@ func runAutomationCLI(out io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
+	rt.SetConfigPath(cfgPath)
 	orch := rt.Orchestrator
 
 	switch sub {
@@ -79,21 +81,34 @@ func runAutomationCLI(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		ms := orch.ModeState()
+		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		rep := rt.Readiness(rctx)
+		rcancel()
 		res := map[string]any{
 			"enabled":                    cfg.Automation.Enabled,
-			"mode":                       orch.CurrentMode(),
-			"controlled_auto_authorized": cfg.Automation.ControlledAutoAuthorizedBy != "",
+			"mode":                       ms.EffectiveMode,
+			"mode_state":                 ms,
+			"controlled_auto_authorized": ms.Authorized,
 			"allow_subscription_rewrite": cfg.Automation.AllowSubscriptionRewrite,
 			"dns_provider":               cfg.DNSManager.Provider,
 			"n8n_enabled":                cfg.N8N.Enabled,
 			"state":                      state,
+			"readiness":                  rep,
 		}
 		if *jsonOut {
 			return writeJSONOut(out, res)
 		}
-		fmt.Fprintf(out, "Automation Mode: %s | Enabled: %v | GlobalPaused: %v | DNSPaused: %v | N8NPaused: %v\nOpen Incidents: %d | Pending Plans: %d | Active Ops: %d | Frozen: %v\n",
-			res["mode"], cfg.Automation.Enabled, state.GlobalPaused, state.DNSPaused, state.N8NPaused,
+		fmt.Fprintf(out, "Automation Mode: %s | Enabled: %v | Readiness: %s (monitoring=%v controlled_auto=%v) | Authorized: %v\nGlobalPaused: %v | DNSPaused: %v | N8NPaused: %v | Open Incidents: %d | Pending Plans: %d | Active Ops: %d | Frozen: %v\n",
+			ms.EffectiveMode, cfg.Automation.Enabled, rep.OverallState, rep.MonitoringReady, rep.ControlledAutoReady, ms.Authorized,
+			state.GlobalPaused, state.DNSPaused, state.N8NPaused,
 			state.OpenIncidents, state.PendingPlans, state.ActiveOperations, state.FrozenServices)
+		if ms.AuthorizationRevoked || ms.Mismatch {
+			fmt.Fprintf(out, "Sync Notice: %s\n", ms.ReasonEN)
+		}
+		if rep.LastCycleDiagnostic != nil && rep.LastCycleDiagnostic.Failed > 0 {
+			fmt.Fprintf(out, "Last Cycle Diagnostic: %s\n", rep.LastCycleDiagnostic.SummaryEN)
+		}
 		return nil
 
 	case "mode":
@@ -102,19 +117,21 @@ func runAutomationCLI(out io.Writer, args []string) error {
 			m = pos[0]
 		}
 		if m == "" {
+			ms := orch.ModeState()
 			if *jsonOut {
-				return writeJSONOut(out, map[string]string{"mode": orch.CurrentMode()})
+				return writeJSONOut(out, map[string]any{"mode": ms.EffectiveMode, "mode_state": ms})
 			}
-			fmt.Fprintln(out, orch.CurrentMode())
+			fmt.Fprintln(out, ms.EffectiveMode)
 			return nil
 		}
 		if err := orch.SetMode(m, *actor); err != nil {
 			return err
 		}
+		ms := orch.ModeState()
 		if *jsonOut {
-			return writeJSONOut(out, map[string]string{"mode": orch.CurrentMode(), "actor": *actor})
+			return writeJSONOut(out, map[string]any{"mode": ms.EffectiveMode, "actor": *actor, "mode_state": ms})
 		}
-		fmt.Fprintf(out, "automation mode updated to %s\n", orch.CurrentMode())
+		fmt.Fprintf(out, "automation mode updated to %s\n", ms.EffectiveMode)
 		return nil
 
 	case "pause":
@@ -259,11 +276,20 @@ func runAutomationCLI(out io.Writer, args []string) error {
 		if rerr := orch.ReleaseCoordination(); rerr != nil && err == nil {
 			err = rerr
 		}
-		if err != nil {
+		if *jsonOut {
+			_ = writeJSONOut(out, results)
 			return err
 		}
-		if *jsonOut {
-			return writeJSONOut(out, results)
+		if err != nil {
+			failed := 0
+			for _, r := range results {
+				if r.EvalError != "" {
+					failed++
+					fmt.Fprintf(out, "evaluation error [%s]: %s\n", r.ServiceID, r.EvalError)
+				}
+			}
+			fmt.Fprintf(out, "evaluated %d service endpoint(s) with %d failure(s)\n", len(results), failed)
+			return err
 		}
 		fmt.Fprintf(out, "evaluated %d service endpoint(s)\n", len(results))
 		return nil

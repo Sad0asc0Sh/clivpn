@@ -64,6 +64,9 @@ func NewRuntime(cfg *config.Config, store *storage.Store) (*Runtime, error) {
 
 	rt.Orchestrator = NewOrchestrator(cfg, store, rt.DNS, rt.N8N, rt.Advisor, nil, nil)
 	AttachDefaultPauseHooks(rt.Orchestrator, store)
+	if _, rerr := rt.Orchestrator.ReconcilePersistedMode(); rerr != nil {
+		rt.warn("automation persisted mode reconciliation failed: %v", rerr)
+	}
 	rt.Orchestrator.SetNodeStatusProvider(func() []NodeStatusSnapshot {
 		nodes, _ := store.Nodes()
 		out := make([]NodeStatusSnapshot, 0, len(nodes))
@@ -73,6 +76,34 @@ func NewRuntime(cfg *config.Config, store *storage.Store) (*Runtime, error) {
 		return out
 	})
 	return rt, nil
+}
+
+// SetConfigPath records the config file path for contextual operator guidance.
+func (rt *Runtime) SetConfigPath(path string) {
+	if rt != nil && rt.Orchestrator != nil {
+		rt.Orchestrator.SetConfigPath(path)
+	}
+}
+
+// SetXUIChecker injects a read-only 3x-ui health checker (used in tests and custom wiring).
+func (rt *Runtime) SetXUIChecker(fn func(context.Context) (bool, string)) {
+	if rt != nil && rt.Orchestrator != nil {
+		rt.Orchestrator.SetXUIChecker(fn)
+	}
+}
+
+// Readiness returns the unified autopilot readiness report.
+func (rt *Runtime) Readiness(ctx context.Context) ReadinessReport {
+	if rt == nil || rt.Orchestrator == nil {
+		var cfg *config.Config
+		var store *storage.Store
+		if rt != nil {
+			cfg = rt.cfg
+			store = rt.Store
+		}
+		return AssessReadiness(ctx, ReadinessInput{Config: cfg, Store: store})
+	}
+	return rt.Orchestrator.Readiness(ctx)
 }
 
 func (rt *Runtime) warn(format string, args ...any) {
@@ -208,6 +239,32 @@ func (rt *Runtime) BuildDashboard(ctx context.Context, version string) dashboard
 	}
 
 	n8nHealth := rt.N8NHealth(ctx)
+	var readFacts dashboard.ReadinessFacts
+	if rt.Orchestrator != nil {
+		rep := rt.Orchestrator.ReadinessWithN8N(ctx, &n8nHealth)
+		mode = rep.Mode.EffectiveMode
+		autoFacts.Mode = mode
+		autoFacts.ConfigMode = rep.Mode.ConfigMode
+		autoFacts.PersistedMode = rep.Mode.PersistedMode
+		autoFacts.ModeMismatch = rep.Mode.Mismatch
+		autoFacts.AuthorizationRevoked = rep.Mode.AuthorizationRevoked
+		if rep.LastCycleDiagnostic != nil && rep.LastCycleDiagnostic.Failed > 0 {
+			autoFacts.LastCycleFailed = rep.LastCycleDiagnostic.Failed
+			autoFacts.LastCycleError = rep.LastCycleDiagnostic.SummaryEN
+		}
+		readFacts = dashboard.ReadinessFacts{
+			Evaluated:           true,
+			OverallState:        rep.OverallState,
+			MonitoringReady:     rep.MonitoringReady,
+			ApprovalReady:       rep.ApprovalReady,
+			ControlledAutoReady: rep.ControlledAutoReady,
+			Authorized:          rep.Mode.Authorized,
+			MandatoryMissing:    len(rep.MandatoryMissing),
+			OptionalDegraded:    len(rep.OptionalDegraded),
+			Summary:             readinessSummaryText(rep),
+		}
+	}
+
 	n8nFacts := dashboard.N8NFacts{
 		Enabled:          rt.cfg.N8N.Enabled,
 		Paused:           n8nHealth.Paused,
@@ -262,10 +319,29 @@ func (rt *Runtime) BuildDashboard(ctx context.Context, version string) dashboard
 		Objective: objective,
 		Store:     rt.Store,
 		Autopilot: autoFacts,
+		Readiness: readFacts,
 		N8N:       n8nFacts,
 		AI:        aiFacts,
 		DNS:       dnsFacts,
 	})
+}
+
+func readinessSummaryText(rep ReadinessReport) string {
+	switch rep.OverallState {
+	case "off":
+		return "automation disabled"
+	case "stopped":
+		return "emergency stop engaged"
+	case "blocked":
+		if rep.MonitoringReady {
+			return fmt.Sprintf("monitoring ready; controlled_auto blocked (%d mandatory missing)", len(rep.MandatoryMissing))
+		}
+		return fmt.Sprintf("blocked (%d mandatory missing)", len(rep.MandatoryMissing))
+	case "degraded":
+		return fmt.Sprintf("ready with %d optional/evidence warning(s)", len(rep.OptionalDegraded))
+	default:
+		return "all mandatory checks ready"
+	}
 }
 
 // Close releases the coordination lease. The daemon calls it on shutdown.

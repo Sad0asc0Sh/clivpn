@@ -33,7 +33,7 @@ const (
 	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
 	MaxMessageBytes   = 4096
 	defaultAPIBase    = "https://api.telegram.org"
-	defaultVersion    = "v1.9.0"
+	defaultVersion    = "v1.9.1"
 	planTTL           = 15 * time.Minute
 	defaultPollSecond = 25
 )
@@ -165,6 +165,8 @@ type Dependencies struct {
 	DNSConfig        config.DNSManagerConfig
 	N8NConfig        config.N8NConfig
 	N8NHealth        func(ctx context.Context) orchestration.OrchestrationHealth
+	Readiness        func(ctx context.Context) automation.ReadinessReport
+	ConfigPath       string
 	AIConfig         config.AIConfig
 	Notifications    config.OperatorNotificationView
 }

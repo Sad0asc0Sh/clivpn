@@ -48,7 +48,16 @@ func (b *Bot) buildDashboardModel(ctx context.Context) dashboard.Model {
 	autoFacts.Enabled = b.deps.AutomationConfig.Enabled
 	autoFacts.Mode = nonEmptyStr(b.deps.AutomationConfig.Mode, automation.ModeShadow)
 	if b.deps.Automation != nil {
-		autoFacts.Mode = b.deps.Automation.CurrentMode()
+		rep := b.readinessReport(ctx)
+		autoFacts.Mode = rep.Mode.EffectiveMode
+		autoFacts.ConfigMode = rep.Mode.ConfigMode
+		autoFacts.PersistedMode = rep.Mode.PersistedMode
+		autoFacts.ModeMismatch = rep.Mode.Mismatch
+		autoFacts.AuthorizationRevoked = rep.Mode.AuthorizationRevoked
+		if rep.LastCycleDiagnostic != nil && rep.LastCycleDiagnostic.Failed > 0 {
+			autoFacts.LastCycleFailed = rep.LastCycleDiagnostic.Failed
+			autoFacts.LastCycleError = rep.LastCycleDiagnostic.SummaryEN
+		}
 		if st, err := b.deps.Automation.Status(); err == nil {
 			autoFacts.Loaded = true
 			autoFacts.GlobalPaused = st.GlobalPaused
@@ -74,6 +83,17 @@ func (b *Bot) buildDashboardModel(ctx context.Context) dashboard.Model {
 		if prots, err := b.deps.Store.ListInboundProtections(); err == nil {
 			autoFacts.ProtectedInbounds = len(prots)
 		}
+	}
+	rep := b.readinessReport(ctx)
+	readFacts := dashboard.ReadinessFacts{
+		Evaluated:           true,
+		OverallState:        rep.OverallState,
+		MonitoringReady:     rep.MonitoringReady,
+		ApprovalReady:       rep.ApprovalReady,
+		ControlledAutoReady: rep.ControlledAutoReady,
+		Authorized:          rep.Mode.Authorized,
+		MandatoryMissing:    len(rep.MandatoryMissing),
+		OptionalDegraded:    len(rep.OptionalDegraded),
 	}
 
 	var n8nFacts dashboard.N8NFacts
@@ -124,6 +144,7 @@ func (b *Bot) buildDashboardModel(ctx context.Context) dashboard.Model {
 		Objective: b.currentObjective(),
 		Store:     b.deps.Store,
 		Autopilot: autoFacts,
+		Readiness: readFacts,
 		N8N:       n8nFacts,
 		AI: dashboard.AIFacts{
 			Enabled:   b.deps.AIConfig.Enabled,
@@ -176,11 +197,16 @@ func (b *Bot) renderUnifiedDashboardText(
 	}
 	sb.WriteString("\n")
 	if isEN {
-		fmt.Fprintf(&sb, "• Service health: <b>%s</b> (%s)\n", html.EscapeString(m.Service.State), html.EscapeString(m.Service.Detail))
-		fmt.Fprintf(&sb, "• Autopilot: <b>%s</b> | Objective: <code>%s</code> (%s)\n", html.EscapeString(m.Autopilot.State), html.EscapeString(m.Objective), html.EscapeString(m.Autopilot.Detail))
+		fmt.Fprintf(&sb, "• Monitoring infra: <b>%s</b> (%s)\n", html.EscapeString(m.Monitoring.State), html.EscapeString(m.Monitoring.Detail))
 		fmt.Fprintf(&sb, "• Servers: <b>Nodes online: %d/%d</b> | Direct inbounds: <b>%d</b> | MCP: <b>%s</b>\n", onlineNodes, totalNodes, directInbounds, html.EscapeString(mcpStatus))
+		fmt.Fprintf(&sb, "• App health: <b>%s</b> (%s)\n", html.EscapeString(m.AppHealth.State), html.EscapeString(m.AppHealth.Detail))
+		fmt.Fprintf(&sb, "• Measurement freshness: <b>%s</b> (%s) | Trust: <b>%s</b> (%s)\n",
+			html.EscapeString(m.MeasurementFreshness.State), html.EscapeString(m.MeasurementFreshness.Detail),
+			html.EscapeString(m.MeasurementTrust.State), html.EscapeString(m.MeasurementTrust.Detail))
+		fmt.Fprintf(&sb, "• Automation readiness: <b>%s</b> | Mode: <code>%s</code> | Objective: <code>%s</code> (%s)\n",
+			html.EscapeString(m.AutomationReadiness.State), html.EscapeString(m.Mode), html.EscapeString(m.Objective), html.EscapeString(m.AutomationReadiness.Detail))
 		fmt.Fprintf(&sb, "• Incidents: <b>%d</b> | Recovery: %s\n", len(m.Incidents), html.EscapeString(m.Recovery.Detail))
-		fmt.Fprintf(&sb, "• Integrations: n8n <b>%s</b> | AI <b>%s</b>\n", html.EscapeString(m.N8N.State), html.EscapeString(m.AI.State))
+		fmt.Fprintf(&sb, "• Optional integrations: n8n <b>%s</b> | AI <b>%s</b>\n", html.EscapeString(m.N8N.State), html.EscapeString(m.AI.State))
 		if m.Quality.DownloadMbps != nil || m.Quality.UploadMbps != nil {
 			dl, ul := 0.0, 0.0
 			if m.Quality.DownloadMbps != nil {
@@ -195,11 +221,15 @@ func (b *Bot) renderUnifiedDashboardText(
 		}
 		fmt.Fprintf(&sb, "• ISPs: %s | Alerts (24h): <b>%d</b>", html.EscapeString(formatISPSummary(m.ISPCoverage, "en")), alerts)
 	} else {
-		fmt.Fprintf(&sb, "• سلامت سرویس: <b>%s</b> (%s)\n", html.EscapeString(m.Service.State), html.EscapeString(m.Service.Detail))
-		fmt.Fprintf(&sb, "• اتوپایلت: <b>%s</b> | هدف: <code>%s</code> (%s)\n", html.EscapeString(m.Autopilot.State), html.EscapeString(m.Objective), html.EscapeString(m.Autopilot.Detail))
+		fmt.Fprintf(&sb, "• زیرساخت پایش: <b>%s</b> (%s)\n", html.EscapeString(m.Monitoring.State), html.EscapeString(m.Monitoring.Detail))
 		fmt.Fprintf(&sb, "• سرورها: <b>%d از %d آنلاین</b> | اینباند Direct: <b>%d</b> | MCP: <b>%s</b>\n", onlineNodes, totalNodes, directInbounds, html.EscapeString(mcpStatus))
+		fmt.Fprintf(&sb, "• سلامت واقعی سرویس/اپ: <b>%s</b> (%s)\n", html.EscapeString(m.AppHealth.State), html.EscapeString(m.AppHealth.Detail))
+		fmt.Fprintf(&sb, "• تازگی شواهد: <b>%s</b> | اعتبار و انتساب: <b>%s</b> (%s)\n",
+			html.EscapeString(m.MeasurementFreshness.State), html.EscapeString(m.MeasurementTrust.State), html.EscapeString(m.MeasurementTrust.Detail))
+		fmt.Fprintf(&sb, "• آمادگی اتوپایلت: <b>%s</b> | حالت: <code>%s</code> | هدف: <code>%s</code>\n",
+			html.EscapeString(m.AutomationReadiness.State), html.EscapeString(m.Mode), html.EscapeString(m.Objective))
 		fmt.Fprintf(&sb, "• حوادث باز: <b>%d</b> | نتیجه بازیابی: %s\n", len(m.Incidents), html.EscapeString(m.Recovery.Detail))
-		fmt.Fprintf(&sb, "• یکپارچه‌سازی: n8n <b>%s</b> | AI <b>%s</b>\n", html.EscapeString(m.N8N.State), html.EscapeString(m.AI.State))
+		fmt.Fprintf(&sb, "• یکپارچه‌سازی (اختیاری): n8n <b>%s</b> | AI <b>%s</b>\n", html.EscapeString(m.N8N.State), html.EscapeString(m.AI.State))
 		if m.Quality.DownloadMbps != nil || m.Quality.UploadMbps != nil {
 			dl, ul := 0.0, 0.0
 			if m.Quality.DownloadMbps != nil {
@@ -278,9 +308,13 @@ func (b *Bot) handleMilestone6Callback(ctx context.Context, chatID int64, messag
 		if b.deps.Automation != nil {
 			err = b.deps.Automation.EngageEmergencyStop(actor, "telegram emergency stop")
 		} else if b.deps.Store != nil {
-			_ = b.deps.Store.SetSetting(automation.SettingAutomationPaused, "true")
-			_ = b.deps.Store.SetSetting(automation.SettingDNSPaused, "true")
-			_ = b.deps.Store.SetSetting(automation.SettingN8NPaused, "true")
+			if serr := b.deps.Store.SetSetting(automation.SettingAutomationPaused, "true"); serr != nil {
+				err = serr
+			} else if serr := b.deps.Store.SetSetting(automation.SettingDNSPaused, "true"); serr != nil {
+				err = serr
+			} else if serr := b.deps.Store.SetSetting(automation.SettingN8NPaused, "true"); serr != nil {
+				err = serr
+			}
 		} else {
 			err = fmt.Errorf("automation controller unavailable")
 		}
@@ -337,21 +371,41 @@ func (b *Bot) handleMilestone6Callback(ctx context.Context, chatID int64, messag
 	default:
 		err = fmt.Errorf("unknown callback")
 	}
-	return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	if err != nil {
+		msg := localizeAutomationError(b.cfg.Language, err)
+		title := localized(b.cfg.Language, "<b>⚠️ عملیات ناموفق بود</b>\n", "<b>⚠️ Operation failed</b>\n")
+		return b.reply(ctx, chatID, messageID, title+html.EscapeString(msg), backKeyboard(b.cfg.Language), nil)
+	}
+	return b.reply(ctx, chatID, messageID, text, keyboard, nil)
 }
 
 func (b *Bot) uxAutopilotView(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
 	m := b.buildDashboardModel(ctx)
+	rep := b.readinessReport(ctx)
 	var sb strings.Builder
 	sb.WriteString(localized(b.cfg.Language, "<b>🤖 اتوپایلت هوشمند و بازیابی سرویس</b>\n\n", "<b>🤖 Smart Autopilot & Service Recovery</b>\n\n"))
-	fmt.Fprintf(&sb, "• %s: <code>%s</code> (%s)\n", localized(b.cfg.Language, "وضعیت", "State"), html.EscapeString(m.Autopilot.State), html.EscapeString(m.Autopilot.Detail))
+	fmt.Fprintf(&sb, "• %s: <code>%s</code> | %s: <b>%s</b>\n",
+		localized(b.cfg.Language, "حالت فعال", "Effective mode"), html.EscapeString(rep.Mode.EffectiveMode),
+		localized(b.cfg.Language, "وضعیت کلی", "Readiness"), html.EscapeString(readinessStateLabelFA(rep.OverallState)))
+	fmt.Fprintf(&sb, "• %s: <code>%v</code> | %s: <code>%v</code> | <code>controlled_auto</code>: <code>%v</code>\n",
+		localized(b.cfg.Language, "پایش قطعی", "Monitoring"), rep.MonitoringReady,
+		localized(b.cfg.Language, "تایید دستی", "Approval"), rep.ApprovalReady, rep.ControlledAutoReady)
 	fmt.Fprintf(&sb, "• %s: <b>%d</b> | %s: <b>%d</b> | %s: <b>%d</b>\n",
 		localized(b.cfg.Language, "حوادث باز", "Open incidents"), len(m.Incidents),
 		localized(b.cfg.Language, "طرح‌های در انتظار تایید", "Pending plans"), m.AutopilotFacts.PendingPlans,
 		localized(b.cfg.Language, "عملیات فعال", "Active ops"), m.AutopilotFacts.ActiveOperations)
-	fmt.Fprintf(&sb, "• DNS: <b>%s</b> (%s) | n8n: <b>%s</b>\n",
-		html.EscapeString(m.DNS.State), html.EscapeString(m.DNS.Detail), html.EscapeString(m.N8N.State))
-	fmt.Fprintf(&sb, "• AI (%s): %s\n", html.EscapeString(m.AI.State), html.EscapeString(m.AI.Detail))
+	fmt.Fprintf(&sb, "• DNS: <b>%s</b> | %s: n8n <b>%s</b>, AI <b>%s</b>\n",
+		html.EscapeString(m.DNS.State), localized(b.cfg.Language, "اختیاری", "Optional"),
+		html.EscapeString(m.N8N.State), html.EscapeString(m.AI.State))
+	if rep.Mode.AuthorizationRevoked || rep.Mode.Mismatch {
+		fmt.Fprintf(&sb, "⚠️ %s\n", html.EscapeString(rep.Mode.ReasonFA))
+	}
+	if !rep.ControlledAutoReady && len(rep.MandatoryMissingFA) > 0 {
+		fmt.Fprintf(&sb, "🔒 <b>پیش‌نیاز ناقص برای controlled_auto (%d):</b> %s\n", len(rep.MandatoryMissingFA), html.EscapeString(rep.MandatoryMissingFA[0]))
+	}
+	if rep.LastCycleDiagnostic != nil && rep.LastCycleDiagnostic.Failed > 0 {
+		fmt.Fprintf(&sb, "⚠️ <b>خطای آخرین چرخه پایش:</b> %s\n", html.EscapeString(rep.LastCycleDiagnostic.SummaryFA))
+	}
 
 	pauseBtn := button(localized(b.cfg.Language, "⏸️ توقف موقت اتوپایلت", "⏸️ Pause Autopilot"), "auto:pause:global")
 	if m.AutopilotFacts.GlobalPaused {
@@ -492,6 +546,13 @@ func (b *Bot) uxSettingsView(ctx context.Context) (string, *InlineKeyboardMarkup
 	var sb strings.Builder
 	sb.WriteString(localized(b.cfg.Language, "<b>⚙️ تنظیمات ساده اپراتور</b>\n\n", "<b>⚙️ Simplified Operator Settings</b>\n\n"))
 	fmt.Fprintf(&sb, "1️⃣ %s: <code>%s</code>\n", localized(b.cfg.Language, "حالت اتوپایلت", "Automation mode"), html.EscapeString(m.Mode))
+	if m.AutopilotFacts.AuthorizationRevoked {
+		sb.WriteString(localized(b.cfg.Language, "⚠️ مجوز controlled_auto حذف شده و حالت به approval تنزل یافته است.\n", "⚠️ controlled_auto authorization revoked; downgraded to approval.\n"))
+	} else if m.AutopilotFacts.ModeMismatch {
+		fmt.Fprintf(&sb, "⚠️ %s: config=<code>%s</code> vs sqlite=<code>%s</code>\n",
+			localized(b.cfg.Language, "عدم تطابق حالت", "Mode mismatch"),
+			html.EscapeString(m.AutopilotFacts.ConfigMode), html.EscapeString(m.AutopilotFacts.PersistedMode))
+	}
 	fmt.Fprintf(&sb, "2️⃣ %s: <code>%s</code>\n", localized(b.cfg.Language, "هدف عملکردی", "Objective"), html.EscapeString(obj))
 	fmt.Fprintf(&sb, "3️⃣ %s: <b>%s</b> (%s)\n", localized(b.cfg.Language, "هوش مصنوعی (فقط مشورتی)", "AI Supervisor (advisory)"), html.EscapeString(m.AI.State), html.EscapeString(m.AI.Detail))
 	fmt.Fprintf(&sb, "4️⃣ %s: <b>%s</b> (%s)\n", localized(b.cfg.Language, "اتصال n8n", "n8n Connection"), html.EscapeString(m.N8N.State), html.EscapeString(m.N8N.Detail))

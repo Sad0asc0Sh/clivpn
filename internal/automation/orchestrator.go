@@ -24,6 +24,8 @@ type CycleResult struct {
 	Operation      *storage.AutomationOperationRecord `json:"operation,omitempty"`
 	AdvisoryReport *ai.AdvisoryIncidentReport         `json:"advisory_report,omitempty"`
 	SkippedReason  string                             `json:"skipped_reason,omitempty"`
+	EvalError      string                             `json:"eval_error,omitempty"`
+	StatusFA       string                             `json:"status_fa,omitempty"`
 	N8NDispatched  bool                               `json:"n8n_dispatched,omitempty"`
 	N8NWorkflow    string                             `json:"n8n_workflow,omitempty"`
 	N8NError       string                             `json:"n8n_error,omitempty"`
@@ -34,16 +36,22 @@ type CycleResult struct {
 // It is the single coordination point of the autopilot control plane: nothing else (AI, n8n,
 // MCP) may initiate a recovery operation, and every cycle runs under one single-writer lease.
 type Orchestrator struct {
-	mu           sync.Mutex
-	cfg          *config.Config
-	store        *storage.Store
-	dns          *dnsmanager.Engine
-	n8n          *orchestration.Client
-	advisor      *ai.Advisor
-	safety       *SafetyController
-	prober       ServiceProber
-	nodeProvider func() []NodeStatusSnapshot
-	now          func() time.Time
+	mu              sync.Mutex
+	cfg             *config.Config
+	store           *storage.Store
+	dns             *dnsmanager.Engine
+	n8n             *orchestration.Client
+	advisor         *ai.Advisor
+	safety          *SafetyController
+	prober          ServiceProber
+	nodeProvider    func() []NodeStatusSnapshot
+	xuiChecker      func(context.Context) (bool, string)
+	now             func() time.Time
+	yamlMode        string
+	lastRuntimeMode string
+	operatorMode    string
+	configPath      string
+	lastEvaluatedAt time.Time
 
 	hooks         []PauseHook
 	coordinator   string
@@ -66,6 +74,12 @@ func NewOrchestrator(
 	if prober == nil {
 		prober = &NetServiceProber{Now: nowFn}
 	}
+	yamlMode := ModeShadow
+	opMode := ""
+	if cfg != nil {
+		yamlMode = normalizeMode(cfg.Automation.Mode)
+		opMode = strings.TrimSpace(cfg.Operator.AutomationMode)
+	}
 	return &Orchestrator{
 		cfg:     cfg,
 		store:   store,
@@ -78,13 +92,28 @@ func NewOrchestrator(
 			}
 			return cfg.Automation
 		}, nowFn),
-		prober: prober,
-		now:    nowFn,
+		prober:          prober,
+		now:             nowFn,
+		yamlMode:        yamlMode,
+		lastRuntimeMode: yamlMode,
+		operatorMode:    opMode,
 	}
 }
 
 func (o *Orchestrator) SetNodeStatusProvider(fn func() []NodeStatusSnapshot) {
 	o.nodeProvider = fn
+}
+
+func (o *Orchestrator) SetXUIChecker(fn func(context.Context) (bool, string)) {
+	o.mu.Lock()
+	o.xuiChecker = fn
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) SetConfigPath(path string) {
+	o.mu.Lock()
+	o.configPath = strings.TrimSpace(path)
+	o.mu.Unlock()
 }
 
 func (o *Orchestrator) Reconcile(ctx context.Context) error {
@@ -97,7 +126,15 @@ func (o *Orchestrator) Reconcile(ctx context.Context) error {
 // Status is the read-only unified status of the autopilot control plane.
 func (o *Orchestrator) Status() (SafetyState, error) {
 	st, err := o.safety.State()
-	st.LastEvaluatedAt = o.now().UTC()
+	o.mu.Lock()
+	lastEval := o.lastEvaluatedAt
+	o.mu.Unlock()
+	if lastEval.IsZero() {
+		if diag := o.LastCycleDiagnostic(); diag != nil && !diag.At.IsZero() {
+			lastEval = diag.At
+		}
+	}
+	st.LastEvaluatedAt = lastEval
 	if o.store == nil {
 		return st, err
 	}
@@ -160,44 +197,199 @@ func (o *Orchestrator) UnfreezeService(serviceID, actor string) error {
 }
 
 func (o *Orchestrator) SetMode(mode, actor string) error {
-	m := normalizeMode(mode)
-	if m == ModeControlledAuto && (o.cfg == nil || strings.TrimSpace(o.cfg.Automation.ControlledAutoAuthorizedBy) == "") {
-		return errors.New("controlled_auto requires non-empty automation.controlled_auto_authorized_by in config")
+	m, err := config.ValidateAutomationMode(mode)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidMode, err)
 	}
-	// Autonomous recovery cannot be re-armed while the emergency stop is engaged.
+	o.mu.Lock()
+	cfgExists := o.cfg != nil
+	enabled := cfgExists && o.cfg.Automation.Enabled
+	rawAuth := ""
+	if cfgExists {
+		rawAuth = o.cfg.Automation.ControlledAutoAuthorizedBy
+	}
+	o.mu.Unlock()
+
 	if m == ModeControlledAuto {
+		if !cfgExists {
+			return ErrControlledAutoUnauthorized
+		}
+		if _, aerr := config.ValidateControlledAutoAuthorizer(rawAuth); aerr != nil {
+			return fmt.Errorf("%w: %v", ErrControlledAutoUnauthorized, aerr)
+		}
+		// Autonomous recovery cannot be re-armed while the emergency stop is engaged.
 		if err := o.assertNotEmergencyStopped(); err != nil {
 			return err
 		}
+		if !enabled {
+			return ErrAutomationDisabled
+		}
 	}
+
+	actorName := firstNonEmpty(actor, "operator")
+	if o.store != nil {
+		prevMode, _ := o.store.Setting(SettingAutomationMode)
+		prevDown, _ := o.store.Setting(SettingAutomationModeDowngrade)
+		if err := o.store.SetSetting(SettingAutomationMode, m); err != nil {
+			return fmt.Errorf("%w: %s", ErrModePersistenceFailed, orchestration.RedactString(err.Error()))
+		}
+		if err := o.store.SetSetting(SettingAutomationModeDowngrade, ""); err != nil {
+			_ = o.store.SetSetting(SettingAutomationMode, prevMode)
+			return fmt.Errorf("%w: %s", ErrModePersistenceFailed, orchestration.RedactString(err.Error()))
+		}
+		if err := o.store.InsertAutomationAuditEvent(storage.AutomationAuditEvent{
+			EventID:   newID("aud"),
+			Actor:     actorName,
+			EventType: "automation_mode_changed",
+			Summary:   fmt.Sprintf("automation mode set to %s by %s", m, actorName),
+			CreatedAt: o.now().UTC(),
+		}); err != nil {
+			_ = o.store.SetSetting(SettingAutomationMode, prevMode)
+			_ = o.store.SetSetting(SettingAutomationModeDowngrade, prevDown)
+			return fmt.Errorf("%w: %s", ErrModePersistenceFailed, orchestration.RedactString(err.Error()))
+		}
+	}
+
 	o.mu.Lock()
 	if o.cfg != nil {
 		o.cfg.Automation.Mode = m
+		o.lastRuntimeMode = m
 	}
 	o.mu.Unlock()
-	if o.store != nil {
-		_ = o.store.SetSetting("automation_mode", m)
-		return o.store.InsertAutomationAuditEvent(storage.AutomationAuditEvent{
-			EventID:   newID("aud"),
-			Actor:     actor,
-			EventType: "automation_mode_changed",
-			Summary:   fmt.Sprintf("automation mode set to %s by %s", m, actor),
-			CreatedAt: o.now().UTC(),
-		})
-	}
 	return nil
 }
 
-func (o *Orchestrator) CurrentMode() string {
-	if o.store != nil {
-		if v, err := o.store.Setting("automation_mode"); err == nil && strings.TrimSpace(v) != "" {
-			return normalizeMode(v)
+// ModeState resolves effective mode, YAML/SQLite consistency, and authorization state fail-closed.
+func (o *Orchestrator) ModeState() ModeState {
+	o.mu.Lock()
+	var cfgCopy *config.Config
+	if o.cfg != nil {
+		c := *o.cfg
+		cfgCopy = &c
+		if strings.TrimSpace(o.cfg.Automation.Mode) != "" {
+			cur := normalizeMode(o.cfg.Automation.Mode)
+			if cur != o.lastRuntimeMode {
+				o.yamlMode = cur
+				o.lastRuntimeMode = cur
+			}
 		}
 	}
-	if o.cfg != nil {
-		return normalizeMode(o.cfg.Automation.Mode)
+	yamlMode := o.yamlMode
+	opMode := o.operatorMode
+	o.mu.Unlock()
+	return ResolveModeState(cfgCopy, yamlMode, opMode, o.store)
+}
+
+// ReconcilePersistedMode ensures stale persisted SQLite mode cannot bypass revoked
+// controlled_auto authorization or invalid state across restarts.
+func (o *Orchestrator) ReconcilePersistedMode() (ModeState, error) {
+	if o.store == nil {
+		return o.ModeState(), nil
 	}
-	return ModeShadow
+	raw, err := o.store.Setting(SettingAutomationMode)
+	if err != nil {
+		return o.ModeState(), err
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "" {
+		pm, perr := config.ValidateAutomationMode(trimmed)
+		if perr != nil {
+			if serr := o.store.SetSetting(SettingAutomationMode, ModeShadow); serr != nil {
+				return o.ModeState(), fmt.Errorf("%w: %w", ErrModePersistenceFailed, serr)
+			}
+			_ = o.store.SetSetting(SettingAutomationModeDowngrade, "invalid:"+trimmed)
+			o.audit(storage.AutomationAuditEvent{
+				Actor:     "autopilot",
+				EventType: "automation_mode_downgraded_invalid",
+				Summary:   fmt.Sprintf("invalid persisted automation_mode %q reset to %s", trimmed, ModeShadow),
+			})
+		} else if pm == ModeControlledAuto {
+			o.mu.Lock()
+			rawAuth := ""
+			if o.cfg != nil {
+				rawAuth = o.cfg.Automation.ControlledAutoAuthorizedBy
+			}
+			o.mu.Unlock()
+			if _, aerr := config.ValidateControlledAutoAuthorizer(rawAuth); aerr != nil {
+				if serr := o.store.SetSetting(SettingAutomationMode, ModeApproval); serr != nil {
+					return o.ModeState(), fmt.Errorf("%w: %w", ErrModePersistenceFailed, serr)
+				}
+				if derr := o.store.SetSetting(SettingAutomationModeDowngrade, "revoked_controlled_auto"); derr != nil {
+					return o.ModeState(), fmt.Errorf("%w: %w", ErrModePersistenceFailed, derr)
+				}
+				o.audit(storage.AutomationAuditEvent{
+					Actor:     "autopilot",
+					EventType: "automation_mode_downgraded_auth_revoked",
+					Summary:   "persisted controlled_auto downgraded to approval because controlled_auto_authorized_by is missing or invalid",
+				})
+				o.mu.Lock()
+				if o.cfg != nil && normalizeMode(o.cfg.Automation.Mode) == ModeControlledAuto {
+					o.cfg.Automation.Mode = ModeApproval
+					o.lastRuntimeMode = ModeApproval
+				}
+				o.mu.Unlock()
+			}
+		}
+	}
+	return o.ModeState(), nil
+}
+
+// LastCycleDiagnostic returns the persisted sanitized diagnostic summary of the latest RunCycle.
+func (o *Orchestrator) LastCycleDiagnostic() *CycleDiagnostic {
+	if o.store == nil {
+		return nil
+	}
+	raw, err := o.store.Setting(SettingLastCycleDiagnostic)
+	if err != nil {
+		return nil
+	}
+	return decodeCycleDiagnostic(raw)
+}
+
+// Readiness evaluates unified autopilot readiness using shared runtime state.
+func (o *Orchestrator) Readiness(ctx context.Context) ReadinessReport {
+	return o.ReadinessWithN8N(ctx, nil)
+}
+
+// ReadinessWithN8N evaluates unified autopilot readiness while reusing an existing n8n health probe.
+func (o *Orchestrator) ReadinessWithN8N(ctx context.Context, preN8N *orchestration.OrchestrationHealth) ReadinessReport {
+	o.mu.Lock()
+	cfg := o.cfg
+	cfgPath := o.configPath
+	xuiChecker := o.xuiChecker
+	o.mu.Unlock()
+
+	ms := o.ModeState()
+	st, _ := o.Status()
+
+	var dnsZones []string
+	dnsProvider := ""
+	if cfg != nil {
+		dnsProvider = cfg.DNSManager.Provider
+		dnsZones = cfg.DNSManager.AllowedZones
+	}
+	dnsReady := o.dns != nil && o.dns.Provider() != nil && cfg != nil && cfg.DNSManager.Enabled
+
+	return AssessReadiness(ctx, ReadinessInput{
+		Config:          cfg,
+		ConfigPath:      cfgPath,
+		Store:           o.store,
+		ModeState:       ms,
+		Safety:          st,
+		DNSReady:        dnsReady,
+		DNSProvider:     dnsProvider,
+		DNSAllowedZones: dnsZones,
+		N8NHealth:       preN8N,
+		N8NClient:       o.n8n,
+		Advisor:         o.advisor,
+		XUIChecker:      xuiChecker,
+		LastCycle:       o.LastCycleDiagnostic(),
+		Now:             o.now().UTC(),
+	})
+}
+
+func (o *Orchestrator) CurrentMode() string {
+	return o.ModeState().EffectiveMode
 }
 
 // RunCycle observes every registered service endpoint and evaluates incidents/plans safely.
@@ -214,7 +406,20 @@ func (o *Orchestrator) RunCycle(ctx context.Context) ([]CycleResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	now := o.now().UTC()
+	fr, _, frErr := BuildFieldReadinessFromStore(o.store, now)
+	if frErr != nil {
+		o.audit(storage.AutomationAuditEvent{
+			Actor:     "autopilot",
+			EventType: "automation_evidence_load_error",
+			Summary:   orchestration.RedactString(frErr.Error()),
+			CreatedAt: now,
+		})
+		fr = nil
+	}
+
 	var out []CycleResult
+	var evalErrs []error
 	for _, ep := range eps {
 		obs, perr := o.prober.Observe(ctx, ep)
 		if perr != nil {
@@ -222,14 +427,72 @@ func (o *Orchestrator) RunCycle(ctx context.Context) ([]CycleResult, error) {
 				SourceID:          "panel-prober",
 				ObservedAt:        o.now().UTC(),
 				ProbeInfraHealthy: false,
-				DNSNote:           perr.Error(),
+				DNSNote:           orchestration.RedactString(perr.Error()),
 				EvidenceRef:       "probe-err://" + ep.ServiceID,
 			}}
 		}
-		res, _ := o.EvaluateObservations(ctx, ep, obs, nil)
+		res, evalErr := o.EvaluateObservations(ctx, ep, obs, fr)
+		if evalErr != nil {
+			safeErr := orchestration.RedactString(evalErr.Error())
+			res.EvalError = safeErr
+			res.StatusFA = "خطا در ارزیابی سرویس — جزئیات تشخیصی ثبت شد"
+			evalErrs = append(evalErrs, fmt.Errorf("service %s: %w", ep.ServiceID, evalErr))
+			o.audit(storage.AutomationAuditEvent{
+				ServiceID: ep.ServiceID,
+				Actor:     "autopilot",
+				EventType: "automation_cycle_eval_error",
+				Summary:   fmt.Sprintf("evaluation failed for %s: %s", ep.ServiceID, safeErr),
+				CreatedAt: o.now().UTC(),
+			})
+		} else {
+			res.StatusFA = cycleResultStatusFA(res)
+		}
 		out = append(out, res)
 	}
-	return out, nil
+
+	endNow := o.now().UTC()
+	o.mu.Lock()
+	o.lastEvaluatedAt = endNow
+	o.mu.Unlock()
+
+	diag := CycleDiagnostic{
+		At:    endNow,
+		Total: len(eps),
+	}
+	if len(evalErrs) > 0 {
+		diag.Failed = len(evalErrs)
+		for _, r := range out {
+			if r.EvalError != "" {
+				diag.ServiceID = r.ServiceID
+				diag.SummaryEN = fmt.Sprintf("%d/%d endpoint(s) failed evaluation (latest: %s: %s)", len(evalErrs), len(eps), r.ServiceID, r.EvalError)
+				diag.SummaryFA = fmt.Sprintf("خطا در ارزیابی %d از %d سرویس (نمونه %s: %s)", len(evalErrs), len(eps), r.ServiceID, r.EvalError)
+				break
+			}
+		}
+	} else {
+		diag.SummaryEN = fmt.Sprintf("evaluated %d endpoint(s) without error", len(eps))
+		diag.SummaryFA = fmt.Sprintf("%d سرویس بدون خطای داخلی ارزیابی شد", len(eps))
+	}
+	if raw, encErr := encodeCycleDiagnostic(diag); encErr == nil {
+		if serr := o.store.SetSetting(SettingLastCycleDiagnostic, raw); serr != nil {
+			evalErrs = append(evalErrs, fmt.Errorf("persist cycle diagnostic: %w", serr))
+		}
+	}
+
+	return out, errors.Join(evalErrs...)
+}
+
+func cycleResultStatusFA(res CycleResult) string {
+	if !res.Detected {
+		return "بدون حادثه تاییدشده"
+	}
+	if res.Operation != nil {
+		return fmt.Sprintf("عملیات بازیابی ثبت شد (%s)", res.Operation.Status)
+	}
+	if res.Plan != nil && res.Plan.Status == "awaiting_approval" {
+		return "حادثه شناسایی شد — در انتظار تایید مدیر"
+	}
+	return "حادثه شناسایی شد — فقط پایش/تشخیص"
 }
 
 // EvaluateObservations runs classification, policy planning, advisory AI reporting, optional n8n
@@ -243,6 +506,11 @@ func (o *Orchestrator) EvaluateObservations(
 ) (CycleResult, error) {
 	res := CycleResult{ServiceID: ep.ServiceID}
 	now := o.now().UTC()
+	defer func() {
+		o.mu.Lock()
+		o.lastEvaluatedAt = now
+		o.mu.Unlock()
+	}()
 	var autoCfg config.AutomationConfig
 	var dnsCfg config.DNSManagerConfig
 	if o.cfg != nil {

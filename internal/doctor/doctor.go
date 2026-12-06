@@ -270,6 +270,8 @@ func ControlPlaneChecks(ctx context.Context, cfg *config.Config, store *storage.
 	if !cfg.Automation.Enabled {
 		out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("disabled (mode=%s, objective=%s)", cfg.Automation.Mode, cfg.Objective())})
 	} else if rt != nil && rt.Orchestrator != nil {
+		ms := rt.Orchestrator.ModeState()
+		diag := rt.Orchestrator.LastCycleDiagnostic()
 		st, err := rt.Orchestrator.Status()
 		switch {
 		case err != nil:
@@ -277,9 +279,13 @@ func ControlPlaneChecks(ctx context.Context, cfg *config.Config, store *storage.
 		case st.EmergencyStop:
 			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("EMERGENCY STOP engaged by %s (%d protected, %d frozen)", st.EmergencyStopBy, st.ProtectedInbounds, len(st.FrozenServices))})
 		case st.GlobalPaused:
-			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("paused (mode=%s, pending=%d, protected=%d)", rt.Orchestrator.CurrentMode(), st.PendingPlans, st.ProtectedInbounds)})
+			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("paused (mode=%s, pending=%d, protected=%d)", ms.EffectiveMode, st.PendingPlans, st.ProtectedInbounds)})
+		case ms.AuthorizationRevoked || ms.Mismatch:
+			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("mode=%s (%s)", ms.EffectiveMode, ms.ReasonEN)})
+		case diag != nil && diag.Failed > 0:
+			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("mode=%s (%s)", ms.EffectiveMode, diag.SummaryEN)})
 		default:
-			out = append(out, Check{Name: "Autopilot", Status: Pass, Detail: fmt.Sprintf("mode=%s objective=%s pending=%d frozen=%d protected=%d", rt.Orchestrator.CurrentMode(), cfg.Objective(), st.PendingPlans, len(st.FrozenServices), st.ProtectedInbounds)})
+			out = append(out, Check{Name: "Autopilot", Status: Pass, Detail: fmt.Sprintf("mode=%s objective=%s pending=%d frozen=%d protected=%d", ms.EffectiveMode, cfg.Objective(), st.PendingPlans, len(st.FrozenServices), st.ProtectedInbounds)})
 		}
 	} else {
 		out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("enabled (mode=%s) but state store unavailable", cfg.Automation.Mode)})

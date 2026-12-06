@@ -76,17 +76,23 @@ type SettingOverride struct {
 
 // OperatorView is the read-only simplified settings report shown by `clivpn settings`.
 type OperatorView struct {
-	AutomationMode       string                   `json:"automation_mode"`
-	PerformanceObjective string                   `json:"performance_objective"`
-	AuthorizedServers    []string                 `json:"authorized_servers"`
-	AuthorizedServices   []string                 `json:"authorized_services"`
-	AI                   OperatorAIStatus         `json:"ai_supervisor"`
-	N8N                  OperatorN8NStatus        `json:"n8n_connection"`
-	Budgets              OperatorBudgetView       `json:"resource_budgets"`
-	Notifications        OperatorNotificationView `json:"notifications"`
-	Overrides            []SettingOverride        `json:"overrides,omitempty"`
-	UnknownKeys          []string                 `json:"unknown_keys,omitempty"`
-	LoadWarnings         []string                 `json:"load_warnings,omitempty"`
+	AutomationMode             string                   `json:"automation_mode"`
+	ConfigAutomationMode       string                   `json:"config_automation_mode,omitempty"`
+	PersistedAutomationMode    string                   `json:"persisted_automation_mode,omitempty"`
+	ModeMismatch               bool                     `json:"mode_mismatch,omitempty"`
+	AuthorizationRevoked       bool                     `json:"authorization_revoked,omitempty"`
+	ControlledAutoAuthorized   bool                     `json:"controlled_auto_authorized"`
+	ControlledAutoAuthorizedBy string                   `json:"controlled_auto_authorized_by,omitempty"`
+	PerformanceObjective       string                   `json:"performance_objective"`
+	AuthorizedServers          []string                 `json:"authorized_servers"`
+	AuthorizedServices         []string                 `json:"authorized_services"`
+	AI                         OperatorAIStatus         `json:"ai_supervisor"`
+	N8N                        OperatorN8NStatus        `json:"n8n_connection"`
+	Budgets                    OperatorBudgetView       `json:"resource_budgets"`
+	Notifications              OperatorNotificationView `json:"notifications"`
+	Overrides                  []SettingOverride        `json:"overrides,omitempty"`
+	UnknownKeys                []string                 `json:"unknown_keys,omitempty"`
+	LoadWarnings               []string                 `json:"load_warnings,omitempty"`
 }
 
 // OperatorAIStatus reports the effective advisory AI configuration (never the API key).
@@ -132,11 +138,15 @@ func (c *Config) Objective() string {
 // OperatorSettings builds the simplified read-only settings report.
 func (c *Config) OperatorSettings() OperatorView {
 	empty := []string{}
+	authBy, authErr := ValidateControlledAutoAuthorizer(c.Automation.ControlledAutoAuthorizedBy)
 	v := OperatorView{
-		AutomationMode:       c.Automation.Mode,
-		PerformanceObjective: c.Objective(),
-		AuthorizedServers:    append(empty, c.Automation.AuthorizedServers...),
-		AuthorizedServices:   append(empty, c.Automation.AuthorizedServices...),
+		AutomationMode:             c.Automation.Mode,
+		ConfigAutomationMode:       c.Automation.Mode,
+		ControlledAutoAuthorized:   authErr == nil,
+		ControlledAutoAuthorizedBy: authBy,
+		PerformanceObjective:       c.Objective(),
+		AuthorizedServers:          append(empty, c.Automation.AuthorizedServers...),
+		AuthorizedServices:         append(empty, c.Automation.AuthorizedServices...),
 		AI: OperatorAIStatus{
 			Enabled: c.AI.Enabled, Provider: c.AI.APIBaseURL, Model: c.AI.Model,
 			MaxRequestsPerDay: c.AI.MaxRequestsPerDay, MaxIncidentReportsPerEpisode: c.AI.MaxIncidentReportsPerEpisode,

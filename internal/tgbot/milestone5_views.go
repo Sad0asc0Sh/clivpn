@@ -2,11 +2,13 @@ package tgbot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"strings"
 
 	"clivpn/internal/automation"
+	"clivpn/internal/config"
 	"clivpn/internal/orchestration"
 	"clivpn/internal/storage"
 )
@@ -66,6 +68,12 @@ func (b *Bot) handleMilestone5Callback(ctx context.Context, chatID int64, messag
 		text, keyboard, err = b.autoN8NView(ctx)
 	case data == "auto:mode":
 		text, keyboard, err = b.autoModeView(ctx)
+	case strings.HasPrefix(data, "auto:modeinfo:"):
+		target := strings.TrimPrefix(data, "auto:modeinfo:")
+		text, keyboard, err = b.autoModeInfoView(ctx, target)
+	case strings.HasPrefix(data, "auto:confirmmode:"):
+		target := strings.TrimPrefix(data, "auto:confirmmode:")
+		text, keyboard, err = b.autoModeConfirmView(ctx, target)
 	case data == "auto:audit":
 		text, keyboard, err = b.autoAuditView(ctx)
 	case strings.HasPrefix(data, "auto:pause:"):
@@ -103,13 +111,32 @@ func (b *Bot) handleMilestone5Callback(ctx context.Context, chatID int64, messag
 			}
 		}
 	case strings.HasPrefix(data, "auto:setmode:"):
+		mode := strings.TrimPrefix(data, "auto:setmode:")
 		if b.deps.Automation == nil {
-			err = fmt.Errorf("automation controller unavailable")
+			notice := "⚠️ " + html.EscapeString(localizeAutomationError(b.cfg.Language, errors.New("automation controller unavailable")))
+			text, keyboard, err = b.autoModeViewWithNotice(ctx, notice)
 		} else {
-			mode := strings.TrimPrefix(data, "auto:setmode:")
-			err = b.deps.Automation.SetMode(mode, actor)
-			if err == nil {
-				text, keyboard, err = b.autoModeView(ctx)
+			if strings.EqualFold(strings.TrimSpace(mode), automation.ModeControlledAuto) {
+				rep := b.readinessReport(ctx)
+				if info, ok := rep.ModeInfo(automation.ModeControlledAuto); ok && !info.Eligible {
+					notice := b.blockedControlledAutoNotice(rep, info)
+					text, keyboard, err = b.autoModeViewWithNotice(ctx, notice)
+					break
+				}
+			}
+			if serr := b.deps.Automation.SetMode(mode, actor); serr != nil {
+				notice := "⚠️ <b>تغییر حالت انجام نشد:</b> " + html.EscapeString(localizeAutomationError(b.cfg.Language, serr))
+				if b.cfg.Language == "en" {
+					notice = "⚠️ <b>Mode change blocked:</b> " + html.EscapeString(localizeAutomationError(b.cfg.Language, serr))
+				}
+				text, keyboard, err = b.autoModeViewWithNotice(ctx, notice)
+			} else {
+				eff := b.deps.Automation.CurrentMode()
+				notice := fmt.Sprintf("✅ حالت سیاست اتوماسیون به <code>%s</code> تغییر یافت و ذخیره شد.", html.EscapeString(eff))
+				if b.cfg.Language == "en" {
+					notice = fmt.Sprintf("✅ Automation policy mode updated and persisted to <code>%s</code>.", html.EscapeString(eff))
+				}
+				text, keyboard, err = b.autoModeViewWithNotice(ctx, notice)
 			}
 		}
 	case strings.HasPrefix(data, "auto:freeze:"):
@@ -206,10 +233,15 @@ func (b *Bot) handleMilestone5Callback(ctx context.Context, chatID int64, messag
 	default:
 		err = fmt.Errorf("unknown automation callback")
 	}
-	return b.reply(ctx, chatID, messageID, text, keyboard, err)
+	if err != nil {
+		msg := localizeAutomationError(b.cfg.Language, err)
+		title := localized(b.cfg.Language, "<b>⚠️ عملیات اتوپایلت انجام نشد</b>\n", "<b>⚠️ Autopilot operation failed</b>\n")
+		return b.reply(ctx, chatID, messageID, title+html.EscapeString(msg), milestone5BackKeyboard(b.cfg.Language, "auto:menu"), nil)
+	}
+	return b.reply(ctx, chatID, messageID, text, keyboard, nil)
 }
 
-func (b *Bot) autoMenuView(_ context.Context) (string, *InlineKeyboardMarkup, error) {
+func (b *Bot) autoMenuView(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
 	var state automation.SafetyState
 	mode := b.deps.AutomationConfig.Mode
 	if mode == "" {
@@ -236,15 +268,22 @@ func (b *Bot) autoMenuView(_ context.Context) (string, *InlineKeyboardMarkup, er
 			state.PendingPlans = len(plans)
 		}
 	}
+	rep := b.readinessReport(ctx)
 
 	var sb strings.Builder
-	sb.WriteString("<b>🤖 مرکز اتوماسیون، بازیابی سرویس و DNS (v1.9.0)</b>\n\n")
-	fmt.Fprintf(&sb, "• حالت سیاست: <code>%s</code> | ارائه‌دهنده DNS: <code>%s</code>\n",
-		html.EscapeString(mode), html.EscapeString(nonEmptyStr(b.deps.DNSConfig.Provider, "disabled")))
+	fmt.Fprintf(&sb, "<b>🤖 مرکز اتوماسیون، بازیابی سرویس و DNS (%s)</b>\n\n", html.EscapeString(nonEmptyStr(b.cfg.Version, defaultVersion)))
+	fmt.Fprintf(&sb, "• حالت سیاست: <code>%s</code> | آمادگی: <b>%s</b> | DNS: <code>%s</code>\n",
+		html.EscapeString(mode), html.EscapeString(readinessStateLabelFA(rep.OverallState)), html.EscapeString(nonEmptyStr(b.deps.DNSConfig.Provider, "disabled")))
 	fmt.Fprintf(&sb, "• توقف سراسری: <code>%v</code> | توقف DNS: <code>%v</code> | توقف n8n: <code>%v</code>\n",
 		state.GlobalPaused, state.DNSPaused, state.N8NPaused)
 	fmt.Fprintf(&sb, "• حوادث باز: <b>%d</b> | طرح‌های در انتظار تایید: <b>%d</b> | عملیات فعال: <b>%d</b>\n",
 		state.OpenIncidents, state.PendingPlans, state.ActiveOperations)
+	if rep.Mode.AuthorizationRevoked || rep.Mode.Mismatch {
+		fmt.Fprintf(&sb, "⚠️ %s\n", html.EscapeString(rep.Mode.ReasonFA))
+	}
+	if rep.LastCycleDiagnostic != nil && rep.LastCycleDiagnostic.Failed > 0 {
+		fmt.Fprintf(&sb, "⚠️ <b>خطای چرخه پایش:</b> %s\n", html.EscapeString(rep.LastCycleDiagnostic.SummaryFA))
+	}
 	if len(state.FrozenServices) > 0 {
 		fmt.Fprintf(&sb, "• سرویس‌های فریز شده: <code>%s</code>\n", html.EscapeString(strings.Join(state.FrozenServices, ", ")))
 	}
@@ -386,25 +425,372 @@ func (b *Bot) autoN8NView(ctx context.Context) (string, *InlineKeyboardMarkup, e
 	return sb.String(), milestone5BackKeyboard(b.cfg.Language, "auto:n8n"), nil
 }
 
-func (b *Bot) autoModeView(_ context.Context) (string, *InlineKeyboardMarkup, error) {
-	mode := automation.ModeShadow
-	if b.deps.Automation != nil {
-		mode = b.deps.Automation.CurrentMode()
-	} else if b.deps.AutomationConfig.Mode != "" {
-		mode = b.deps.AutomationConfig.Mode
+func (b *Bot) autoModeView(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
+	return b.autoModeViewWithNotice(ctx, "")
+}
+
+func (b *Bot) autoModeInfoView(ctx context.Context, mode string) (string, *InlineKeyboardMarkup, error) {
+	rep := b.readinessReport(ctx)
+	info, ok := rep.ModeInfo(mode)
+	if !ok {
+		return b.autoModeViewWithNotice(ctx, "⚠️ "+html.EscapeString(localizeAutomationError(b.cfg.Language, automation.ErrInvalidMode)))
 	}
-	authBy := nonEmptyStr(b.deps.AutomationConfig.ControlledAutoAuthorizedBy, "تنظیم‌نشده (غیرفعال)")
+	if info.Eligible {
+		notice := fmt.Sprintf("ℹ️ حالت <code>%s</code> آماده انتخاب است و پیش‌نیازهای اجباری آن تکمیل هستند.", html.EscapeString(info.Mode))
+		if b.cfg.Language == "en" {
+			notice = fmt.Sprintf("ℹ️ Mode <code>%s</code> satisfies all mandatory prerequisites.", html.EscapeString(info.Mode))
+		}
+		return b.autoModeViewWithNotice(ctx, notice)
+	}
+	return b.autoModeViewWithNotice(ctx, b.blockedControlledAutoNotice(rep, info))
+}
+
+func (b *Bot) autoModeConfirmView(ctx context.Context, mode string) (string, *InlineKeyboardMarkup, error) {
+	if strings.ToLower(strings.TrimSpace(mode)) != automation.ModeControlledAuto {
+		return b.autoModeView(ctx)
+	}
+	rep := b.readinessReport(ctx)
+	if info, ok := rep.ModeInfo(automation.ModeControlledAuto); !ok || !info.Eligible {
+		return b.autoModeViewWithNotice(ctx, b.blockedControlledAutoNotice(rep, info))
+	}
 	var sb strings.Builder
-	sb.WriteString("<b>⚙️ حالت سیاست اتوماسیون</b>\n\n")
-	fmt.Fprintf(&sb, "• حالت فعلی: <b><code>%s</code></b>\n", html.EscapeString(mode))
-	fmt.Fprintf(&sb, "• تاییدکننده حالت خودکار کنترل‌شده: <code>%s</code>\n", html.EscapeString(authBy))
-	sb.WriteString("\n• <code>monitor</code>: پایش فقط-خواندنی\n• <code>shadow</code>: تولید طرح و اعلان بدون تغییر DNS (پیش‌فرض)\n• <code>approval</code>: اجرای تغییر صرفاً با تایید صریح ادمین\n• <code>controlled_auto</code>: اجرای محدود اقدامات کم‌ریسک با مجوز پیکربندی\n")
+	if b.cfg.Language == "en" {
+		sb.WriteString("<b>⚡ Confirm Activation: controlled_auto</b>\n\n")
+		fmt.Fprintf(&sb, "• Authorized by: <code>%s</code>\n", html.EscapeString(rep.Mode.AuthorizedBy))
+		sb.WriteString("• Scope: low-risk allowlisted DNS failover only on verified service-side faults.\n")
+		sb.WriteString("• Safety boundaries: production inbound auto-mutation stays disabled, protected inbounds are honored, and Emergency Stop remains active.\n\nConfirm switching mode to <code>controlled_auto</code>?")
+	} else {
+		sb.WriteString("<b>⚡ تایید فعال‌سازی حالت خودکار کنترل‌شده (controlled_auto)</b>\n\n")
+		fmt.Fprintf(&sb, "• تاییدکننده پیکربندی: <code>%s</code>\n", html.EscapeString(rep.Mode.AuthorizedBy))
+		sb.WriteString("• محدوده اجرا: صرفاً جابجایی کم‌ریسک DNS در سرویس‌های مجاز با شواهد معتبر.\n")
+		sb.WriteString("• مرزهای ایمنی: تغییر خودکار اینباندهای تولید غیرفعال می‌ماند، قفل‌های حفاظتی رعایت می‌شوند و توقف اضطراری فعال است.\n\nآیا فعال‌سازی <code>controlled_auto</code> را تایید می‌کنید؟")
+	}
 	kb := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
-		{button("👁️ monitor", "auto:setmode:monitor"), button("🌒 shadow", "auto:setmode:shadow")},
-		{button("✋ approval", "auto:setmode:approval"), button("⚡ controlled_auto", "auto:setmode:controlled_auto")},
-		{button(localized(b.cfg.Language, "🤖 مرکز اتوماسیون", "🤖 Automation Center"), "auto:menu")},
+		{
+			button(localized(b.cfg.Language, "✅ تایید فعال‌سازی controlled_auto", "✅ Confirm controlled_auto"), "auto:setmode:controlled_auto"),
+			button(localized(b.cfg.Language, "🔙 انصراف", "🔙 Cancel"), "auto:mode"),
+		},
+		{
+			button(localized(b.cfg.Language, "🤖 بازگشت به اتوپایلت", "🤖 Back to Autopilot"), "ux:autopilot"),
+			b.persistentStopButton(ctx),
+		},
 	}}
 	return sb.String(), kb, nil
+}
+
+func (b *Bot) blockedControlledAutoNotice(rep automation.ReadinessReport, info automation.ModeEligibility) string {
+	var sb strings.Builder
+	if b.cfg.Language == "en" {
+		sb.WriteString("🔒 <b>controlled_auto cannot be activated yet</b>\n")
+		for i, item := range info.BlockersEN {
+			if i >= 4 {
+				break
+			}
+			fmt.Fprintf(&sb, "• %s\n", html.EscapeString(item))
+		}
+		if rep.GuidanceEN != "" {
+			fmt.Fprintf(&sb, "📌 <i>%s</i>", html.EscapeString(rep.GuidanceEN))
+		}
+		return strings.TrimSpace(sb.String())
+	}
+	sb.WriteString("🔒 <b>حالت controlled_auto در حال حاضر قابل فعال‌سازی نیست</b>\nپیش‌نیازهای اجباری زیر تکمیل نشده‌اند:\n")
+	for i, item := range info.BlockersFA {
+		if i >= 4 {
+			break
+		}
+		fmt.Fprintf(&sb, "• %s\n", html.EscapeString(item))
+	}
+	if !rep.Mode.Authorized {
+		cfgPath := nonEmptyStr(rep.ConfigPath, config.DefaultConfigPath)
+		fmt.Fprintf(&sb, "\n📌 <b>راهنمای تنظیم مجوز مدیر:</b>\nدر فایل <code>%s</code> مقدار زیر را اضافه کنید و سرویس را مجدداً راه‌اندازی کنید:\n<pre>automation:\n  controlled_auto_authorized_by: \"&lt;شناسه-مدیر&gt;\"</pre>\nتلگرام برای حفظ امنیت هرگز این مجوز را خودکار صادر نمی‌کند.", html.EscapeString(cfgPath))
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func (b *Bot) autoModeViewWithNotice(ctx context.Context, notice string) (string, *InlineKeyboardMarkup, error) {
+	rep := b.readinessReport(ctx)
+	mode := rep.Mode.EffectiveMode
+	if mode == "" {
+		mode = automation.ModeShadow
+	}
+
+	var sb strings.Builder
+	if b.cfg.Language == "en" {
+		sb.WriteString("<b>⚙️ Automation Policy Mode &amp; Readiness</b>\n\n")
+	} else {
+		sb.WriteString("<b>⚙️ حالت سیاست اتوماسیون و وضعیت آمادگی</b>\n\n")
+	}
+	if notice != "" {
+		sb.WriteString(notice + "\n\n")
+	}
+
+	authLabel := localized(b.cfg.Language, "ثبت‌نشده / نامعتبر (غیرفعال)", "not configured (disabled)")
+	if rep.Mode.Authorized {
+		authLabel = rep.Mode.AuthorizedBy
+	}
+	fmt.Fprintf(&sb, "• %s: <b><code>%s</code></b>\n", localized(b.cfg.Language, "حالت فعال", "Effective mode"), html.EscapeString(mode))
+	fmt.Fprintf(&sb, "• %s: <code>%s</code>\n", localized(b.cfg.Language, "مجوز controlled_auto", "controlled_auto authorizer"), html.EscapeString(authLabel))
+	if rep.Mode.AuthorizationRevoked || rep.Mode.Mismatch {
+		msg := rep.Mode.ReasonFA
+		if b.cfg.Language == "en" {
+			msg = rep.Mode.ReasonEN
+		}
+		fmt.Fprintf(&sb, "⚠️ <b>%s:</b> %s\n", localized(b.cfg.Language, "هشدار همگام‌سازی", "Sync warning"), html.EscapeString(msg))
+	}
+
+	sb.WriteString(localized(b.cfg.Language, "\n<b>ارزیابی آمادگی حالت‌ها:</b>\n", "\n<b>Mode Eligibility:</b>\n"))
+	for _, m := range rep.Modes {
+		badge := "✅"
+		if !m.Eligible {
+			badge = "🔒"
+		} else if len(m.WarningsFA) > 0 && m.Mode == automation.ModeControlledAuto {
+			badge = "🟡"
+		}
+		if m.Current {
+			badge = "✓ " + badge
+		}
+		label := m.LabelFA
+		if b.cfg.Language == "en" {
+			label = m.LabelEN
+		}
+		statusText := localized(b.cfg.Language, "آماده", "ready")
+		if !m.Eligible {
+			statusText = localized(b.cfg.Language, "غیرفعال — پیش‌نیاز ناقص", "blocked")
+		} else if m.Current {
+			statusText = localized(b.cfg.Language, "فعال", "active")
+		}
+		fmt.Fprintf(&sb, "%s <code>%s</code> — <b>%s</b> (%s)\n", badge, html.EscapeString(m.Mode), html.EscapeString(statusText), html.EscapeString(label))
+		if !m.Eligible {
+			blockers := m.BlockersFA
+			if b.cfg.Language == "en" {
+				blockers = m.BlockersEN
+			}
+			limit := len(blockers)
+			if limit > 3 {
+				limit = 3
+			}
+			for i := 0; i < limit; i++ {
+				fmt.Fprintf(&sb, "   ↳ %s\n", html.EscapeString(blockers[i]))
+			}
+		} else if m.Mode == automation.ModeControlledAuto && len(m.WarningsFA) > 0 {
+			warnings := m.WarningsFA
+			if b.cfg.Language == "en" {
+				warnings = m.WarningsEN
+			}
+			fmt.Fprintf(&sb, "   ↳ <i>%s</i>\n", html.EscapeString(warnings[0]))
+		}
+	}
+
+	// Optional integrations status (explicitly non-blocking for routine deterministic monitoring).
+	var optParts []string
+	for _, c := range rep.Checks {
+		if c.Mandatory || c.Key == "measurement_evidence" {
+			continue
+		}
+		optParts = append(optParts, fmt.Sprintf("%s=%s", c.Key, c.Status))
+	}
+	if len(optParts) > 0 {
+		fmt.Fprintf(&sb, "\n• %s: <code>%s</code>\n",
+			localized(b.cfg.Language, "سرویس‌های اختیاری (غیرمسدودکننده)", "Optional integrations (non-blocking)"),
+			html.EscapeString(strings.Join(optParts, ", ")))
+	}
+	if !rep.Mode.Authorized && !strings.Contains(notice, "controlled_auto_authorized_by") {
+		cfgPath := nonEmptyStr(rep.ConfigPath, config.DefaultConfigPath)
+		if b.cfg.Language == "en" {
+			fmt.Fprintf(&sb, "\n📌 To authorize controlled_auto, set <code>automation.controlled_auto_authorized_by</code> in <code>%s</code> and restart clivpn.", html.EscapeString(cfgPath))
+		} else {
+			fmt.Fprintf(&sb, "\n📌 برای مجوز <code>controlled_auto</code>، فیلد <code>automation.controlled_auto_authorized_by</code> را در <code>%s</code> تنظیم و سرویس را ریستارت کنید.", html.EscapeString(cfgPath))
+		}
+	}
+
+	modeBtn := func(id, baseLbl string) InlineKeyboardButton {
+		if mode == id {
+			return button("✓ "+baseLbl, "auto:setmode:"+id)
+		}
+		return button(baseLbl, "auto:setmode:"+id)
+	}
+	caBtn := button(localized(b.cfg.Language, "🔒 controlled_auto (پیش‌نیاز ناقص)", "🔒 controlled_auto (blocked)"), "auto:modeinfo:controlled_auto")
+	if caInfo, ok := rep.ModeInfo(automation.ModeControlledAuto); ok && caInfo.Eligible {
+		if mode == automation.ModeControlledAuto {
+			caBtn = button("✓ ⚡ controlled_auto", "auto:mode")
+		} else {
+			caBtn = button(localized(b.cfg.Language, "⚡ controlled_auto (آماده)", "⚡ controlled_auto (ready)"), "auto:confirmmode:controlled_auto")
+		}
+	}
+
+	rows := [][]InlineKeyboardButton{
+		{modeBtn(automation.ModeMonitor, "👁️ monitor"), modeBtn(automation.ModeShadow, "🌒 shadow")},
+		{modeBtn(automation.ModeApproval, "✋ approval"), caBtn},
+		{button(localized(b.cfg.Language, "🔙 بازگشت به اتوپایلت", "🔙 Back to Autopilot"), "ux:autopilot"), button(localized(b.cfg.Language, "♻️ بروزرسانی", "♻️ Refresh"), "auto:mode")},
+	}
+	rows = append(rows, b.uxSectionNavRows(ctx)...)
+	return sb.String(), &InlineKeyboardMarkup{InlineKeyboard: rows}, nil
+}
+
+func (b *Bot) readinessReport(ctx context.Context) automation.ReadinessReport {
+	if b.deps.Readiness != nil {
+		return b.deps.Readiness(ctx)
+	}
+	if rp, ok := b.deps.Automation.(interface {
+		Readiness(context.Context) automation.ReadinessReport
+	}); ok {
+		return rp.Readiness(ctx)
+	}
+	var st automation.SafetyState
+	mode := nonEmptyStr(b.deps.AutomationConfig.Mode, automation.ModeShadow)
+	if b.deps.Automation != nil {
+		if s, err := b.deps.Automation.Status(); err == nil {
+			st = s
+		}
+		if m := b.deps.Automation.CurrentMode(); m != "" {
+			mode = m
+		}
+	} else if b.deps.Store != nil {
+		p := orchestration.ReadPauseFlags(b.deps.Store)
+		st.GlobalPaused = p.Automation
+		st.DNSPaused = p.DNS
+		st.N8NPaused = p.N8N
+	}
+	cfg := &config.Config{
+		Storage:    config.StorageConfig{DBPath: ""},
+		Automation: b.deps.AutomationConfig,
+		DNSManager: b.deps.DNSConfig,
+		N8N:        b.deps.N8NConfig,
+		AI:         b.deps.AIConfig,
+	}
+	cfg.Automation.Mode = mode
+	ms := automation.ResolveModeState(cfg, b.deps.AutomationConfig.Mode, "", b.deps.Store)
+	var nh *orchestration.OrchestrationHealth
+	if b.deps.N8NHealth != nil {
+		h := b.deps.N8NHealth(ctx)
+		nh = &h
+	}
+	dnsReady := b.deps.DNSConfig.Enabled && strings.TrimSpace(b.deps.DNSConfig.Provider) != "" && len(b.deps.DNSConfig.AllowedZones) > 0
+	return automation.AssessReadiness(ctx, automation.ReadinessInput{
+		Config:          cfg,
+		ConfigPath:      b.deps.ConfigPath,
+		Store:           b.deps.Store,
+		ModeState:       ms,
+		Safety:          st,
+		DNSReady:        dnsReady,
+		DNSProvider:     b.deps.DNSConfig.Provider,
+		DNSAllowedZones: b.deps.DNSConfig.AllowedZones,
+		N8NHealth:       nh,
+	})
+}
+
+func readinessStateLabelFA(state string) string {
+	switch state {
+	case "ready":
+		return "آماده"
+	case "degraded":
+		return "فعال با هشدار"
+	case "blocked":
+		return "محدود / نیازمند پیش‌نیاز"
+	case "stopped":
+		return "توقف اضطراری"
+	case "off":
+		return "غیرفعال"
+	default:
+		return state
+	}
+}
+
+func localizeAutomationError(lang string, err error) string {
+	if err == nil {
+		return ""
+	}
+	raw := orchestration.RedactString(err.Error())
+	low := strings.ToLower(raw)
+	isEN := lang == "en"
+
+	switch {
+	case errors.Is(err, automation.ErrControlledAutoUnauthorized):
+		if isEN {
+			return "controlled_auto requires a valid automation.controlled_auto_authorized_by entry in config.yaml."
+		}
+		return "حالت controlled_auto نیاز به مجوز صریح مدیر در فایل پیکربندی (automation.controlled_auto_authorized_by) دارد."
+	case errors.Is(err, automation.ErrEmergencyStop):
+		if isEN {
+			return "Emergency Stop is active. Release Emergency Stop with explicit confirmation first."
+		}
+		return "توقف اضطراری فعال است؛ ابتدا با تایید صریح از توقف اضطراری خارج شوید."
+	case errors.Is(err, automation.ErrAutomationDisabled):
+		if isEN {
+			return "Autopilot is disabled in config (automation.enabled=false)."
+		}
+		return "اتوپایلت در فایل پیکربندی غیرفعال است (automation.enabled=false)."
+	case errors.Is(err, automation.ErrInvalidMode):
+		if isEN {
+			return "Invalid automation policy mode."
+		}
+		return "حالت سیاست اتوماسیون انتخاب‌شده معتبر نیست."
+	case errors.Is(err, automation.ErrModePersistenceFailed):
+		if isEN {
+			return "Failed to persist mode change in SQLite; previous state was preserved: " + raw
+		}
+		return "ذخیره تغییر حالت در پایگاه‌داده ناموفق بود و وضعیت قبلی حفظ شد: " + raw
+	case errors.Is(err, automation.ErrGuardPaused):
+		if isEN {
+			return "Execution blocked by persistent pause or emergency stop control."
+		}
+		return "اجرای خودکار به دلیل توقف ایمنی یا توقف اضطراری مسدود است."
+	case errors.Is(err, automation.ErrGuardFrozen):
+		if isEN {
+			return "Target service or inbound is protected by freeze or manual lock."
+		}
+		return "سرویس یا اینباند هدف توسط فریز یا قفل دستی محافظت می‌شود و تغییر خودکار مسدود است."
+	case errors.Is(err, automation.ErrGuardStale):
+		if isEN {
+			return "Measurement evidence is missing or stale; automated mutation refused."
+		}
+		return "شواهد اندازه‌گیری قدیمی یا ناقص هستند؛ تغییر خودکار مجاز نیست."
+	case errors.Is(err, automation.ErrGuardCooldown):
+		if isEN {
+			return "Action blocked by cooldown window."
+		}
+		return "اجرای مجدد به دلیل پنجره انتظار (Cooldown) فعلاً مسدود است."
+	case errors.Is(err, automation.ErrGuardOscillation):
+		if isEN {
+			return "Action blocked to prevent route oscillation."
+		}
+		return "اقدام برای جلوگیری از نوسان پی‌درپی (Oscillation) مسدود شد."
+	case errors.Is(err, automation.ErrGuardRetryBudget):
+		if isEN {
+			return "Incident retry budget exhausted."
+		}
+		return "سقف مجاز تلاش مجدد برای این حادثه به پایان رسیده است."
+	case errors.Is(err, automation.ErrGuardConcurrency):
+		if isEN {
+			return "Maximum concurrent recovery operations reached."
+		}
+		return "حداکثر تعداد عملیات هم‌زمان بازیابی در حال اجراست."
+	case strings.Contains(low, "automation controller unavailable"):
+		if isEN {
+			return "Automation controller is currently unavailable."
+		}
+		return "کنترل‌کننده اتوپایلت در حال حاضر در دسترس نیست."
+	case strings.Contains(low, "panel store is unavailable") || strings.Contains(low, "store is required"):
+		if isEN {
+			return "State database is currently unavailable."
+		}
+		return "پایگاه‌داده وضعیت پنل در دسترس نیست."
+	case strings.Contains(low, "has expired"):
+		if isEN {
+			return "Recovery plan has expired; run a fresh evaluation cycle first."
+		}
+		return "مهلت اعتبار طرح بازیابی به پایان رسیده است؛ پس از ارزیابی جدید اقدام کنید."
+	case strings.Contains(low, "not eligible"):
+		if isEN {
+			return "Recovery plan is not eligible for automated execution."
+		}
+		return "این طرح از نظر سیاست‌های ایمنی مجاز به اجرا نیست."
+	default:
+		if isEN {
+			return raw
+		}
+		return "خطا در اجرای عملیات اتوپایلت: " + raw
+	}
 }
 
 func (b *Bot) autoAuditView(_ context.Context) (string, *InlineKeyboardMarkup, error) {

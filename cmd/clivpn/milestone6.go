@@ -39,6 +39,7 @@ func runDashboardCLI(out io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
+	rt.SetConfigPath(cfgPath)
 	defer rt.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -85,6 +86,7 @@ func runUnifiedStatusCLI(out io.Writer, args []string) error {
 	if err != nil {
 		return err
 	}
+	rt.SetConfigPath(cfgPath)
 	defer rt.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -100,14 +102,18 @@ func runUnifiedStatusCLI(out io.Writer, args []string) error {
 
 func renderDashboardText(out io.Writer, m dashboard.Model) {
 	fmt.Fprintf(out, "CLIVPN Unified Dashboard (%s | mode=%s | objective=%s)\n", m.Version, m.Mode, m.Objective)
-	fmt.Fprintf(out, "  Service:   %-8s  %s\n", strings.ToUpper(m.Service.State), m.Service.Detail)
-	fmt.Fprintf(out, "  Autopilot: %-8s  %s\n", strings.ToUpper(m.Autopilot.State), m.Autopilot.Detail)
-	fmt.Fprintf(out, "  Servers:   %-8s  %s\n", strings.ToUpper(m.Servers.State), m.Servers.Detail)
-	fmt.Fprintf(out, "  DNS:       %-8s  %s\n", strings.ToUpper(m.DNS.State), m.DNS.Detail)
-	fmt.Fprintf(out, "  n8n:       %-8s  %s\n", strings.ToUpper(m.N8N.State), m.N8N.Detail)
-	fmt.Fprintf(out, "  AI:        %-8s  %s\n", strings.ToUpper(m.AI.State), m.AI.Detail)
-	fmt.Fprintf(out, "  Recovery:  %-8s  %s\n", strings.ToUpper(m.Recovery.State), m.Recovery.Detail)
-	fmt.Fprintf(out, "  Locks:     %-8s  %s\n", strings.ToUpper(m.Locks.State), m.Locks.Detail)
+	fmt.Fprintf(out, "  Monitoring: %-8s  %s\n", strings.ToUpper(m.Monitoring.State), m.Monitoring.Detail)
+	fmt.Fprintf(out, "  Servers:    %-8s  %s\n", strings.ToUpper(m.Servers.State), m.Servers.Detail)
+	fmt.Fprintf(out, "  AppHealth:  %-8s  %s\n", strings.ToUpper(m.AppHealth.State), m.AppHealth.Detail)
+	fmt.Fprintf(out, "  Freshness:  %-8s  %s\n", strings.ToUpper(m.MeasurementFreshness.State), m.MeasurementFreshness.Detail)
+	fmt.Fprintf(out, "  Trust:      %-8s  %s\n", strings.ToUpper(m.MeasurementTrust.State), m.MeasurementTrust.Detail)
+	fmt.Fprintf(out, "  Readiness:  %-8s  %s\n", strings.ToUpper(m.AutomationReadiness.State), m.AutomationReadiness.Detail)
+	fmt.Fprintf(out, "  Autopilot:  %-8s  %s\n", strings.ToUpper(m.Autopilot.State), m.Autopilot.Detail)
+	fmt.Fprintf(out, "  DNS:        %-8s  %s\n", strings.ToUpper(m.DNS.State), m.DNS.Detail)
+	fmt.Fprintf(out, "  n8n (opt):  %-8s  %s\n", strings.ToUpper(m.N8N.State), m.N8N.Detail)
+	fmt.Fprintf(out, "  AI (opt):   %-8s  %s\n", strings.ToUpper(m.AI.State), m.AI.Detail)
+	fmt.Fprintf(out, "  Recovery:   %-8s  %s\n", strings.ToUpper(m.Recovery.State), m.Recovery.Detail)
+	fmt.Fprintf(out, "  Locks:      %-8s  %s\n", strings.ToUpper(m.Locks.State), m.Locks.Detail)
 
 	fmt.Fprintf(out, "\nPerformance Quality (grade=%s objective=%s):\n", m.Quality.Grade, m.Quality.Objective)
 	if m.Quality.DownloadMbps != nil || m.Quality.UploadMbps != nil {
@@ -189,6 +195,7 @@ func runSettingsCLI(out io.Writer, args []string) error {
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 
 	cfgPath := config.Path(*cfgFlag)
+	origBytes, readOrigErr := os.ReadFile(cfgPath)
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return err
@@ -196,7 +203,12 @@ func runSettingsCLI(out io.Writer, args []string) error {
 
 	if sub == "set" {
 		if visited["mode"] {
-			cfg.Operator.AutomationMode = strings.TrimSpace(*modeFlag)
+			m, merr := config.ValidateAutomationMode(*modeFlag)
+			if merr != nil {
+				return merr
+			}
+			cfg.Operator.AutomationMode = m
+			cfg.Automation.Mode = m
 		}
 		if visited["objective"] {
 			cfg.Operator.PerformanceObjective = strings.TrimSpace(*objFlag)
@@ -274,47 +286,75 @@ func runSettingsCLI(out io.Writer, args []string) error {
 				cfg.Operator.Notifications.TelegramBot = &v
 			}
 		}
+		if err := config.Validate(cfg); err != nil {
+			return err
+		}
 		if err := config.Save(cfgPath, cfg); err != nil {
 			return err
 		}
 		// Reload immediately so operator precedence, invariants, and unknown keys stay verified.
 		cfg, err = config.Load(cfgPath)
 		if err != nil {
+			if readOrigErr == nil {
+				_ = os.WriteFile(cfgPath, origBytes, 0o600)
+			}
 			return err
+		}
+		if cfg.Mode == "panel" && (visited["mode"] || visited["objective"]) {
+			if serr := syncSettingsToStore(cfg, cfgPath, visited["mode"], visited["objective"]); serr != nil {
+				if readOrigErr == nil {
+					_ = os.WriteFile(cfgPath, origBytes, 0o600)
+				}
+				return serr
+			}
 		}
 	} else if sub != "show" {
 		return fmt.Errorf("usage: settings [show|set] [flags]")
 	}
 
+	view := cfg.OperatorSettings()
 	var locks struct {
 		EmergencyStop     automation.EmergencyStopState `json:"emergency_stop"`
 		FrozenServices    []string                      `json:"frozen_services,omitempty"`
 		ProtectedInbounds []storage.InboundProtection   `json:"protected_inbounds,omitempty"`
 		PausedFlags       orchestration.PauseFlags      `json:"paused_flags"`
 	}
-	if st, serr := storage.Open(cfg.Storage.DBPath); serr == nil {
-		defer st.Close()
-		locks.PausedFlags = orchestration.ReadPauseFlags(st)
-		if rt, rerr := buildAutomationRuntime(cfg, st); rerr == nil {
-			defer rt.Close()
-			if es, err := rt.Orchestrator.EmergencyStopState(); err == nil {
-				locks.EmergencyStop = es
-			}
-			if s, err := rt.Orchestrator.Status(); err == nil {
-				locks.FrozenServices = s.FrozenServices
-			}
-			if p, err := rt.Orchestrator.ListInboundProtections(); err == nil {
-				locks.ProtectedInbounds = p
+	if cfg.Mode == "panel" {
+		if st, serr := storage.Open(cfg.Storage.DBPath); serr == nil {
+			defer st.Close()
+			locks.PausedFlags = orchestration.ReadPauseFlags(st)
+			if rt, rerr := buildAutomationRuntime(cfg, st); rerr == nil {
+				rt.SetConfigPath(cfgPath)
+				defer rt.Close()
+				ms := rt.Orchestrator.ModeState()
+				view.AutomationMode = ms.EffectiveMode
+				view.ConfigAutomationMode = ms.ConfigMode
+				view.PersistedAutomationMode = ms.PersistedMode
+				view.ModeMismatch = ms.Mismatch
+				view.AuthorizationRevoked = ms.AuthorizationRevoked
+				view.ControlledAutoAuthorized = ms.Authorized
+				view.ControlledAutoAuthorizedBy = ms.AuthorizedBy
+				if es, err := rt.Orchestrator.EmergencyStopState(); err == nil {
+					locks.EmergencyStop = es
+				}
+				if s, err := rt.Orchestrator.Status(); err == nil {
+					locks.FrozenServices = s.FrozenServices
+				}
+				if p, err := rt.Orchestrator.ListInboundProtections(); err == nil {
+					locks.ProtectedInbounds = p
+				}
 			}
 		}
 	}
 
-	view := cfg.OperatorSettings()
 	if *jsonOut {
 		return writeJSONOut(out, map[string]any{"settings": view, "locks": locks})
 	}
 	fmt.Fprintf(out, "CLIVPN Simplified Operator Settings (%s)\n", cfgPath)
-	fmt.Fprintf(out, "  1. Automation Mode:       %s\n", view.AutomationMode)
+	fmt.Fprintf(out, "  1. Automation Mode:       %s (authorized=%v)\n", view.AutomationMode, view.ControlledAutoAuthorized)
+	if view.ModeMismatch || view.AuthorizationRevoked {
+		fmt.Fprintf(out, "     Mode Sync Notice:      config=%s persisted=%s revoked=%v\n", view.ConfigAutomationMode, view.PersistedAutomationMode, view.AuthorizationRevoked)
+	}
 	fmt.Fprintf(out, "  2. Performance Objective: %s\n", view.PerformanceObjective)
 	fmt.Fprintf(out, "  3. Authorized Servers:    %v\n", view.AuthorizedServers)
 	fmt.Fprintf(out, "  4. Authorized Services:   %v\n", view.AuthorizedServices)
@@ -377,6 +417,9 @@ func runInitCLI(out io.Writer, in io.Reader, args []string) error {
 		if ans, _ := r.ReadString('\n'); strings.EqualFold(strings.TrimSpace(ans), "y") {
 			*deployN8N = true
 		}
+		if err := config.Validate(cfg); err != nil {
+			return err
+		}
 		if err := config.Save(cfgPath, cfg); err != nil {
 			return err
 		}
@@ -427,6 +470,31 @@ func runInitCLI(out io.Writer, in io.Reader, args []string) error {
 		}
 	} else {
 		fmt.Fprintln(out, "\nAll required subsystems ready; no manual action needed.")
+	}
+	return nil
+}
+
+func syncSettingsToStore(cfg *config.Config, cfgPath string, syncMode, syncObjective bool) error {
+	st, err := storage.Open(cfg.Storage.DBPath)
+	if err != nil {
+		return fmt.Errorf("persist settings to SQLite: %w", err)
+	}
+	defer st.Close()
+	if syncObjective {
+		if err := st.SetSetting("operator_performance_objective", cfg.Objective()); err != nil {
+			return fmt.Errorf("persist performance objective: %w", err)
+		}
+	}
+	if syncMode {
+		rt, err := buildAutomationRuntime(cfg, st)
+		if err != nil {
+			return err
+		}
+		rt.SetConfigPath(cfgPath)
+		defer rt.Close()
+		if err := rt.Orchestrator.SetMode(cfg.Automation.Mode, "cli-settings"); err != nil {
+			return err
+		}
 	}
 	return nil
 }

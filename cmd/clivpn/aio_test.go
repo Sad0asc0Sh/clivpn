@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,8 +10,11 @@ import (
 	"strings"
 	"testing"
 
+	"clivpn/internal/automation"
 	"clivpn/internal/config"
 	"clivpn/internal/storage"
+
+	_ "modernc.org/sqlite"
 )
 
 func TestAIOEvalDemoJSONContractPreserved(t *testing.T) {
@@ -495,5 +499,114 @@ n8n:
 	}
 	if !strings.Contains(out.String(), `"Safety Invariants"`) {
 		t.Fatalf("init report missing doctor checks: %s", out.String())
+	}
+}
+
+func TestSettingsModeSyncMismatchValidationAndEvalPropagation(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "sync.db")
+	cfgPath := filepath.Join(dir, "config.yaml")
+
+	cfgYAML := fmt.Sprintf(`mode: panel
+storage:
+  db_path: %s
+automation:
+  enabled: true
+  mode: shadow
+  snapshot_key_path: %s
+dns_manager:
+  enabled: true
+  provider: mock
+  allowed_zones:
+    - example.com
+n8n:
+  enabled: false
+`, dbPath, filepath.Join(dir, "snap.key"))
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. settings set --mode controlled_auto without authorizer fails BEFORE modifying YAML on disk.
+	if err := runSettingsCLI(&bytes.Buffer{}, []string{"set", "--config", cfgPath, "--mode", "controlled_auto"}); err == nil {
+		t.Fatal("settings set --mode controlled_auto without authorizer must fail")
+	}
+	afterInvalid, _ := os.ReadFile(cfgPath)
+	if string(afterInvalid) != cfgYAML {
+		t.Fatalf("failed settings validation must leave config.yaml untouched, got:\n%s", string(afterInvalid))
+	}
+
+	// 2. settings set --mode approval updates BOTH YAML and SQLite consistently across CLI views.
+	if err := runSettingsCLI(&bytes.Buffer{}, []string{"set", "--config", cfgPath, "--mode", "approval"}); err != nil {
+		t.Fatalf("settings set --mode approval: %v", err)
+	}
+	st, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, _ := st.Setting(automation.SettingAutomationMode)
+	if persisted != automation.ModeApproval {
+		t.Fatalf("expected SQLite automation_mode=approval after settings set, got %q", persisted)
+	}
+
+	// 3. Simulate YAML vs SQLite mismatch (SQLite=monitor while YAML=approval); CLI commands must agree.
+	_ = st.SetSetting(automation.SettingAutomationMode, automation.ModeMonitor)
+	_ = st.Close()
+
+	var setOut, autoOut, dashOut bytes.Buffer
+	if err := runSettingsCLI(&setOut, []string{"show", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAutomationCLI(&autoOut, []string{"status", "--config", cfgPath, "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runDashboardCLI(&dashOut, []string{"--config", cfgPath, "--json"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(setOut.String(), `"automation_mode": "monitor"`) || !strings.Contains(setOut.String(), `"mode_mismatch": true`) {
+		t.Fatalf("settings show did not report synced mode/mismatch: %s", setOut.String())
+	}
+	if !strings.Contains(autoOut.String(), `"mode": "monitor"`) || !strings.Contains(autoOut.String(), `"mismatch": true`) {
+		t.Fatalf("automation status did not report synced mode/mismatch: %s", autoOut.String())
+	}
+	if !strings.Contains(dashOut.String(), `"mode": "monitor"`) || !strings.Contains(dashOut.String(), `"ModeMismatch": true`) {
+		t.Fatalf("dashboard did not report synced mode/mismatch: %s", dashOut.String())
+	}
+
+	// 4. Persistence failure during settings set restores original YAML bytes.
+	beforeFail, _ := os.ReadFile(cfgPath)
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`CREATE TRIGGER deny_cli_mode BEFORE UPDATE ON settings WHEN NEW.key='automation_mode' BEGIN SELECT RAISE(ABORT, 'disk full'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSettingsCLI(&bytes.Buffer{}, []string{"set", "--config", cfgPath, "--mode", "shadow"}); err == nil {
+		t.Fatal("settings set must fail when SQLite persistence fails")
+	}
+	afterFail, _ := os.ReadFile(cfgPath)
+	if string(afterFail) != string(beforeFail) {
+		t.Fatal("settings set must restore original config.yaml when SQLite persistence fails")
+	}
+	_, _ = rawDB.Exec(`DROP TRIGGER deny_cli_mode;`)
+	_ = rawDB.Close()
+
+	// 5. automation eval propagates evaluation errors and outputs eval_error + Persian status_fa.
+	if err := runDNSCLI(&bytes.Buffer{}, []string{
+		"register-endpoint", "--config", cfgPath, "--id", "svc-cli-err", "--zone", "example.com",
+		"--name", "127.0.0.1", "--dest", "127.0.0.1", "--backups", "203.0.113.20",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rawDB2, _ := sql.Open("sqlite", dbPath)
+	_, _ = rawDB2.Exec(`CREATE TRIGGER fail_cli_inc BEFORE INSERT ON service_incidents BEGIN SELECT RAISE(ABORT, 'incident insert blocked'); END;`)
+	_ = rawDB2.Close()
+
+	var evalOut bytes.Buffer
+	if err := runAutomationCLI(&evalOut, []string{"eval", "--config", cfgPath, "--json"}); err == nil {
+		t.Fatal("expected automation eval to return error when EvaluateObservations fails")
+	}
+	if !strings.Contains(evalOut.String(), `"eval_error"`) || !strings.Contains(evalOut.String(), `"status_fa"`) {
+		t.Fatalf("expected eval_error and status_fa in eval JSON output, got:\n%s", evalOut.String())
 	}
 }
