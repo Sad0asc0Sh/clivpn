@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -23,13 +25,17 @@ const DefaultDedicatedBaseURL = "http://127.0.0.1:5678"
 // DeployOptions configures the operator-approved deployment of a dedicated n8n instance. It is
 // only ever invoked by an explicit operator command.
 type DeployOptions struct {
-	// Dir receives docker-compose.yml, .env and secrets/ (default deploy/n8n).
+	// Dir receives docker-compose.yml, workflow templates, .env and secrets/ (default deploy/n8n).
 	Dir string
 	// Runner executes docker; the compose plugin is driven through `docker compose`.
-	Runner     CommandRunner
-	Actor      string
-	Now        func() time.Time
-	HTTPClient *http.Client
+	Runner           CommandRunner
+	Actor            string
+	Now              func() time.Time
+	HTTPClient       *http.Client
+	Progress         ProgressFunc
+	StreamOutput     io.Writer
+	PullStartTimeout time.Duration
+	ReadyTimeout     time.Duration
 }
 
 // DeployResult reports what the deployment wrote and started. SigningSecret is set only when
@@ -43,7 +49,34 @@ type DeployResult struct {
 	ComposeFileWritten     bool
 	ComposeFileKept        bool
 	Started                bool
+	Ready                  bool
+	TemplatesWritten       []string
+	TemplatesUpdated       []string
+	TemplatesKept          []string
 	Steps                  []SetupStep
+}
+
+// OK reports whether the dedicated n8n deployment started and reached full readiness without failed steps.
+func (r DeployResult) OK() bool {
+	if !r.Started || !r.Ready {
+		return false
+	}
+	for _, s := range r.Steps {
+		if s.Status == StepFail {
+			return false
+		}
+	}
+	return true
+}
+
+// FirstError returns the redacted detail of the first failed deployment step, if any.
+func (r DeployResult) FirstError() string {
+	for _, s := range r.Steps {
+		if s.Status == StepFail && strings.TrimSpace(s.Detail) != "" {
+			return RedactString(s.Detail)
+		}
+	}
+	return ""
 }
 
 // GenerateSecret returns n cryptographically random bytes as lower-case hex.
@@ -56,17 +89,27 @@ func GenerateSecret(n int) (string, error) {
 }
 
 // DeployDedicated performs the operator-approved deployment of the bundled dedicated n8n
-// instance: it writes the hardened compose file, generates the two secrets that do not exist
-// yet, shares the signing secret with the container through .env, and starts the instance. It
-// never replaces an operator-customised compose file or an existing encryption key.
+// instance: it writes the hardened compose file, installs the bundled workflow templates,
+// generates the two secrets that do not exist yet, shares the signing secret with the container
+// through .env, starts the instance, and verifies readiness. It never replaces an
+// operator-customised compose file or an existing encryption key, and returns a non-nil error
+// whenever any step fails.
 func DeployDedicated(ctx context.Context, cfg config.N8NConfig, opts DeployOptions) (DeployResult, error) {
 	run := opts.Runner
 	if run == nil {
-		run = ExecCommandRunner
+		run = StreamingCommandRunner(opts.StreamOutput)
 	}
 	hc := opts.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 10 * time.Second}
+	}
+	pullStartTimeout := opts.PullStartTimeout
+	if pullStartTimeout <= 0 {
+		pullStartTimeout = 10 * time.Minute
+	}
+	readyTimeout := opts.ReadyTimeout
+	if readyTimeout <= 0 {
+		readyTimeout = 180 * time.Second
 	}
 	dir := strings.TrimSpace(opts.Dir)
 	if dir == "" {
@@ -83,52 +126,84 @@ func DeployDedicated(ctx context.Context, cfg config.N8NConfig, opts DeployOptio
 	if res.CallbackURL == "" {
 		res.CallbackURL = defaultCallbackURL(cfg)
 	}
-	step := func(id, title string, err error, okDetail string) bool {
-		if err != nil {
-			res.Steps = append(res.Steps, SetupStep{ID: id, Title: title, Status: StepFail, Detail: err.Error()})
-			return false
-		}
-		res.Steps = append(res.Steps, SetupStep{ID: id, Title: title, Status: StepOK, Detail: okDetail})
-		return true
+	failStep := func(id, title string, err error) (DeployResult, error) {
+		detail := RedactString(err.Error())
+		res.Steps = append(res.Steps, SetupStep{ID: id, Title: title, Status: StepFail, Detail: detail})
+		emitProgress(opts.Progress, "deploy", "%s failed: %s", title, detail)
+		return res, fmt.Errorf("deploy n8n (%s): %w", id, err)
+	}
+	okStep := func(id, title, detail string) {
+		res.Steps = append(res.Steps, SetupStep{ID: id, Title: title, Status: StepOK, Detail: detail})
+		emitProgress(opts.Progress, "deploy", "%s: %s", title, detail)
 	}
 
-	if !step("directory", "Deployment directory", os.MkdirAll(filepath.Join(dir, "secrets"), 0o700), dir) {
-		return res, nil
+	if err := os.MkdirAll(filepath.Join(dir, "secrets"), 0o700); err != nil {
+		return failStep("directory", "Deployment directory", err)
 	}
-	if !step("compose", "Hardened compose file", writeCompose(dir, &res), "docker-compose.yml for n8n "+bundle.Version) {
-		return res, nil
+	okStep("directory", "Deployment directory", dir)
+
+	if err := writeCompose(dir, &res); err != nil {
+		return failStep("compose", "Hardened compose file", err)
 	}
+	okStep("compose", "Hardened compose file", "docker-compose.yml for n8n "+bundle.Version)
+
+	tplRes, err := InstallBundledTemplates(dir, false)
+	res.TemplatesWritten = tplRes.Written
+	res.TemplatesUpdated = tplRes.Updated
+	res.TemplatesKept = tplRes.Kept
+	if err != nil {
+		return failStep("templates", "Bundled workflow templates", err)
+	}
+	okStep("templates", "Bundled workflow templates", fmt.Sprintf("installed=%d current=%d kept=%d in %s", len(tplRes.Written), len(tplRes.Current), len(tplRes.Kept), dir))
+
 	keyGenerated, err := ensureEncryptionKey(filepath.Join(dir, "secrets", "encryption_key"))
 	res.EncryptionKeyGenerated = keyGenerated
-	if !step("encryption-key", "n8n encryption key", err, map[bool]string{true: "generated and stored as secrets/encryption_key (0600)", false: "existing secrets/encryption_key kept"}[keyGenerated]) {
-		return res, nil
+	if err != nil {
+		return failStep("encryption-key", "n8n encryption key", err)
 	}
+	okStep("encryption-key", "n8n encryption key", map[bool]string{true: "generated and stored as secrets/encryption_key (0600)", false: "existing secrets/encryption_key kept"}[keyGenerated])
 
 	secret := ResolveSigningSecret(cfg)
 	if len(secret) < MinSigningSecretBytes {
 		if secret, err = GenerateSecret(32); err != nil {
-			res.Steps = append(res.Steps, SetupStep{ID: "signing-secret", Title: "Shared signing secret", Status: StepFail, Detail: err.Error()})
-			return res, nil
+			return failStep("signing-secret", "Shared signing secret", err)
 		}
 		res.SigningSecret = secret
 	}
-	if !step("env", "Container environment", writeDotEnv(filepath.Join(dir, ".env"), secret, res.CallbackURL),
-		".env written (0600) with the shared signing secret and callback URL") {
-		return res, nil
+	if err := writeDotEnv(filepath.Join(dir, ".env"), secret, res.CallbackURL); err != nil {
+		return failStep("env", "Container environment", err)
 	}
+	okStep("env", "Container environment", ".env written (0600) with the shared signing secret and callback URL")
 
 	composeFile := filepath.Join(dir, "docker-compose.yml")
-	if _, err = run(ctx, "docker", "compose", "-f", composeFile, "up", "-d"); err != nil {
-		res.Steps = append(res.Steps, SetupStep{ID: "start", Title: "Start n8n", Status: StepFail,
-			Detail: fmt.Sprintf("docker compose failed: %v", err)})
-		return res, nil
+	emitProgress(opts.Progress, "deploy", "pulling image / starting dedicated n8n container (timeout %s)...", pullStartTimeout.Round(time.Second))
+	pullCtx, pullCancel := context.WithTimeout(ctx, pullStartTimeout)
+	_, err = run(pullCtx, "docker", "compose", "-f", composeFile, "up", "-d")
+	pullErr := pullCtx.Err()
+	pullCancel()
+	if err != nil {
+		if errors.Is(pullErr, context.DeadlineExceeded) {
+			err = fmt.Errorf("docker compose up -d timed out after %s: %w", pullStartTimeout.Round(time.Second), err)
+		} else {
+			err = fmt.Errorf("docker compose failed: %w", err)
+		}
+		return failStep("start", "Start n8n", err)
 	}
 	res.Started = true
-	if ok, detail := WaitReady(ctx, hc, res.BaseURL, 150*time.Second); ok {
-		res.Steps = append(res.Steps, SetupStep{ID: "health", Title: "Start n8n", Status: StepOK, Detail: detail})
-	} else {
-		res.Steps = append(res.Steps, SetupStep{ID: "health", Title: "Start n8n", Status: StepFail, Detail: detail})
+
+	emitProgress(opts.Progress, "deploy", "container started; waiting up to %s for n8n readiness at %s...", readyTimeout.Round(time.Second), res.BaseURL)
+	readyCtx, readyCancel := context.WithTimeout(ctx, readyTimeout)
+	ok, detail := waitReady(readyCtx, hc, res.BaseURL, readyTimeout, opts.Progress)
+	readyErr := readyCtx.Err()
+	readyCancel()
+	if !ok {
+		if errors.Is(readyErr, context.DeadlineExceeded) {
+			detail = fmt.Sprintf("%s (timed out after %s)", detail, readyTimeout.Round(time.Second))
+		}
+		return failStep("health", "Start n8n", errors.New(detail))
 	}
+	res.Ready = true
+	okStep("health", "Start n8n", detail)
 	return res, nil
 }
 

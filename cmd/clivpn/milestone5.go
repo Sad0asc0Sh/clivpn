@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -703,26 +705,52 @@ func runN8NCLI(out io.Writer, args []string) error {
 	fs := flag.NewFlagSet("n8n "+sub, flag.ContinueOnError)
 	fs.SetOutput(out)
 	cfgFlag := fs.String("config", "", "config path")
-	dirFlag := fs.String("dir", filepath.Join("deploy", "n8n"), "n8n workflow templates dir")
+	dirFlag := fs.String("dir", "", "n8n workflow templates dir")
 	deployFlag := fs.Bool("deploy", false, "deploy or start dedicated n8n container with operator confirmation")
 	installFlag := fs.Bool("install", false, "install/converge bundled workflows onto configured n8n instance")
 	overwriteDrift := fs.Bool("overwrite-drift", false, "overwrite drifted CLIVPN-managed workflows")
+	overwriteFlag := fs.Bool("overwrite", false, "overwrite customized templates when running install-templates")
 	containerFlag := fs.String("container", "", "dedicated n8n container name override")
 	baseURLFlag := fs.String("base-url", "", "n8n base URL override")
 	actorFlag := fs.String("actor", "cli-operator", "operator identity")
 	yesFlag := fs.Bool("yes", false, "approve container deployment without prompt")
+	setupOwnerFlag := fs.Bool("setup-owner", false, "initialize local n8n owner account over loopback")
+	skipOwnerFlag := fs.Bool("skip-owner-setup", false, "skip automatic n8n owner account bootstrap during --deploy")
+	ownerEmailFlag := fs.String("owner-email", "", "initial n8n owner email (default admin@clivpn.local)")
+	ownerCredsFlag := fs.String("owner-creds-file", "", "path to store 0600 n8n owner credentials file")
+	skipReloadFlag := fs.Bool("skip-reload", false, "skip restarting clivpn daemon before callback reachability check")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	reordered := reorderFlagsAndPositional(rest, map[string]bool{
-		"config": true, "dir": true, "container": true, "base-url": true, "actor": true,
+		"config": true, "dir": true, "container": true, "base-url": true,
+		"actor": true, "owner-email": true, "owner-creds-file": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	cfgPath := config.Path(*cfgFlag)
 
 	if sub == "validate" {
-		reports, err := orchestration.ValidateWorkflowTemplates(*dirFlag)
+		targetDir := ""
+		if visited["dir"] {
+			targetDir = *dirFlag
+		} else {
+			repoDir := filepath.Join("deploy", "n8n")
+			cfgN8NDir := filepath.Join(filepath.Dir(cfgPath), "n8n")
+			switch {
+			case orchestration.HasAllBundledTemplates(repoDir):
+				targetDir = repoDir
+			case orchestration.HasAllBundledTemplates(cfgN8NDir):
+				targetDir = cfgN8NDir
+			default:
+				targetDir = "" // embedded bundle
+			}
+		}
+		reports, err := orchestration.ValidateWorkflowTemplates(targetDir)
 		if *jsonOut {
-			_ = writeJSONOut(out, map[string]any{"valid": err == nil, "templates": reports, "error": errString(err)})
+			_ = writeJSONOut(out, map[string]any{"valid": err == nil, "dir": targetDir, "templates": reports, "error": errString(err)})
 			return err
 		}
 		if err != nil {
@@ -734,7 +762,24 @@ func runN8NCLI(out io.Writer, args []string) error {
 		return nil
 	}
 
-	cfgPath := config.Path(*cfgFlag)
+	if sub == "install-templates" {
+		targetDir := filepath.Join(filepath.Dir(cfgPath), "n8n")
+		if visited["dir"] && strings.TrimSpace(*dirFlag) != "" {
+			targetDir = strings.TrimSpace(*dirFlag)
+		}
+		res, err := orchestration.InstallBundledTemplates(targetDir, *overwriteFlag || *overwriteDrift)
+		if *jsonOut {
+			_ = writeJSONOut(out, map[string]any{"ok": err == nil, "result": res, "error": errString(err)})
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "n8n templates installed in %s (written=%d updated=%d current=%d kept=%d)\n",
+			res.Dir, len(res.Written), len(res.Updated), len(res.Current), len(res.Kept))
+		return nil
+	}
+
 	cfg, st, err := loadAIOConfigAndStore(cfgPath)
 	if err != nil {
 		return err
@@ -748,7 +793,23 @@ func runN8NCLI(out io.Writer, args []string) error {
 
 	switch sub {
 	case "setup":
-		return runN8NSetupCLI(out, cfg, cfgPath, st, *dirFlag, *containerFlag, *baseURLFlag, *actorFlag, *deployFlag, *installFlag, *overwriteDrift, *yesFlag, *jsonOut)
+		return runN8NSetupWithOpts(out, cfg, cfgPath, st, n8nSetupCLIOptions{
+			Dir:               *dirFlag,
+			DirExplicit:       visited["dir"],
+			ContainerOverride: *containerFlag,
+			BaseURLOverride:   *baseURLFlag,
+			Actor:             *actorFlag,
+			Deploy:            *deployFlag,
+			Install:           *installFlag,
+			OverwriteDrift:    *overwriteDrift,
+			Yes:               *yesFlag,
+			JSONOut:           *jsonOut,
+			SetupOwner:        *setupOwnerFlag,
+			SkipOwnerSetup:    *skipOwnerFlag,
+			OwnerEmail:        *ownerEmailFlag,
+			OwnerCredsFile:    *ownerCredsFlag,
+			SkipReload:        *skipReloadFlag,
+		})
 
 	case "status":
 		h := rt.N8NHealth(context.Background())
@@ -790,6 +851,24 @@ func runN8NCLI(out io.Writer, args []string) error {
 	}
 }
 
+type n8nSetupCLIOptions struct {
+	Dir               string
+	DirExplicit       bool
+	ContainerOverride string
+	BaseURLOverride   string
+	Actor             string
+	Deploy            bool
+	Install           bool
+	OverwriteDrift    bool
+	Yes               bool
+	JSONOut           bool
+	SetupOwner        bool
+	SkipOwnerSetup    bool
+	OwnerEmail        string
+	OwnerCredsFile    string
+	SkipReload        bool
+}
+
 func runN8NSetupCLI(
 	out io.Writer,
 	cfg *config.Config,
@@ -798,20 +877,54 @@ func runN8NSetupCLI(
 	dir, containerOverride, baseURLOverride, actor string,
 	deploy, install, overwriteDrift, yes, jsonOut bool,
 ) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
+	return runN8NSetupWithOpts(out, cfg, cfgPath, st, n8nSetupCLIOptions{
+		Dir:               dir,
+		DirExplicit:       strings.TrimSpace(dir) != "",
+		ContainerOverride: containerOverride,
+		BaseURLOverride:   baseURLOverride,
+		Actor:             actor,
+		Deploy:            deploy,
+		Install:           install,
+		OverwriteDrift:    overwriteDrift,
+		Yes:               yes,
+		JSONOut:           jsonOut,
+	})
+}
 
+func runN8NSetupWithOpts(
+	out io.Writer,
+	cfg *config.Config,
+	cfgPath string,
+	st *storage.Store,
+	opts n8nSetupCLIOptions,
+) error {
 	nCfg := cfg.N8N
-	if strings.TrimSpace(containerOverride) != "" {
-		nCfg.ContainerName = strings.TrimSpace(containerOverride)
+	if strings.TrimSpace(opts.ContainerOverride) != "" {
+		nCfg.ContainerName = strings.TrimSpace(opts.ContainerOverride)
 	}
-	if strings.TrimSpace(baseURLOverride) != "" {
-		nCfg.BaseURL = strings.TrimSpace(baseURLOverride)
+	if strings.TrimSpace(opts.BaseURLOverride) != "" {
+		nCfg.BaseURL = strings.TrimSpace(opts.BaseURLOverride)
 	}
-	if dir == "" || (dir == filepath.Join("deploy", "n8n") && !pathExists(dir)) {
-		dir = filepath.Join(filepath.Dir(cfgPath), "n8n")
+
+	explicitDir := ""
+	if opts.DirExplicit {
+		explicitDir = opts.Dir
 	}
-	detectedContainer, detectedRunning := orchestration.DetectDedicatedN8NContainer(ctx, nil, nCfg.ContainerName)
+	dir := resolveN8NTemplatesDir(explicitDir, nCfg.TemplateDir, cfgPath)
+
+	var progress orchestration.ProgressFunc
+	var streamOut io.Writer
+	if !opts.JSONOut {
+		progress = func(stage, detail string) {
+			fmt.Fprintf(out, "  [%s] %s\n", stage, detail)
+		}
+		streamOut = out
+	}
+
+	detCtx, detCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	detectedContainer, detectedRunning := orchestration.DetectDedicatedN8NContainer(detCtx, nil, nCfg.ContainerName)
+	detCancel()
+
 	if nCfg.Management == "" || nCfg.Management == "none" {
 		if detectedRunning {
 			nCfg.Management = "docker"
@@ -822,21 +935,41 @@ func runN8NSetupCLI(
 			if isLoopbackRawURL(nCfg.BaseURL) {
 				nCfg.AllowInsecureLoopback = true
 			}
-			if install {
+			if opts.Install {
 				nCfg.Enabled = true
 			}
 		}
 	}
 
+	var tplRes *orchestration.TemplateInstallResult
+	if (opts.Deploy || opts.Install) && (!opts.DirExplicit || !pathExists(dir) || !orchestration.HasAllBundledTemplates(dir)) {
+		installed, terr := orchestration.InstallBundledTemplates(dir, false)
+		tplRes = &installed
+		if terr != nil {
+			errMsg := orchestration.RedactString(terr.Error())
+			if opts.JSONOut {
+				_ = writeJSONOut(out, map[string]any{
+					"ok":                 false,
+					"error":              errMsg,
+					"detected_container": detectedContainer,
+					"detected_running":   detectedRunning,
+					"templates":          tplRes,
+				})
+				return terr
+			}
+			return terr
+		}
+	}
+
 	var deployRes *orchestration.DeployResult
-	if deploy {
-		if !yes {
+	configChanged := false
+	if opts.Deploy {
+		if !opts.Yes {
 			return fmt.Errorf("deploying dedicated n8n container requires --yes (operator approval)")
 		}
 		if strings.TrimSpace(nCfg.BaseURL) == "" {
 			nCfg.BaseURL = orchestration.DefaultDedicatedBaseURL
 		}
-		nCfg.Enabled = true
 		nCfg.Management = "docker"
 		if isLoopbackRawURL(nCfg.BaseURL) {
 			nCfg.AllowInsecureLoopback = true
@@ -844,18 +977,51 @@ func runN8NSetupCLI(
 		if strings.TrimSpace(nCfg.ContainerName) == "" {
 			nCfg.ContainerName = "clivpn-n8n"
 		}
-		d, err := orchestration.DeployDedicated(ctx, nCfg, orchestration.DeployOptions{Dir: dir, Actor: actor})
-		if err != nil {
-			return err
-		}
+		nCfg.TemplateDir = dir
+
+		d, derr := orchestration.DeployDedicated(context.Background(), nCfg, orchestration.DeployOptions{
+			Dir:              dir,
+			Actor:            opts.Actor,
+			Progress:         progress,
+			StreamOutput:     streamOut,
+			PullStartTimeout: 10 * time.Minute,
+			ReadyTimeout:     180 * time.Second,
+		})
 		deployRes = &d
-		if d.SigningSecret != "" {
+		if d.SigningSecret != "" && d.Started {
 			secretPath := filepath.Join(filepath.Dir(cfgPath), "n8n_signing.secret")
-			if err := os.WriteFile(secretPath, []byte(d.SigningSecret+"\n"), 0o600); err != nil {
-				return fmt.Errorf("save n8n signing secret: %w", err)
+			if werr := os.WriteFile(secretPath, []byte(d.SigningSecret+"\n"), 0o600); werr != nil {
+				return fmt.Errorf("save n8n signing secret: %w", werr)
 			}
 			nCfg.SigningSecretFile = secretPath
 		}
+		if derr != nil || !d.OK() {
+			errMsg := d.FirstError()
+			if derr != nil {
+				errMsg = orchestration.RedactString(derr.Error())
+			}
+			if opts.JSONOut {
+				_ = writeJSONOut(out, map[string]any{
+					"ok":                 false,
+					"error":              errMsg,
+					"detected_container": detectedContainer,
+					"detected_running":   detectedRunning,
+					"templates":          tplRes,
+					"deploy":             deployRes,
+				})
+			} else {
+				fmt.Fprintf(out, "n8n Deploy Failed (%s):\n", errMsg)
+				for _, s := range d.Steps {
+					fmt.Fprintf(out, "  [%s] %s: %s\n", strings.ToUpper(s.Status), s.Title, s.Detail)
+				}
+			}
+			if derr != nil {
+				return derr
+			}
+			return fmt.Errorf("dedicated n8n deployment failed: %s", errMsg)
+		}
+
+		nCfg.Enabled = true
 		nCfg.BaseURL = d.BaseURL
 		if isLoopbackRawURL(nCfg.BaseURL) {
 			nCfg.AllowInsecureLoopback = true
@@ -869,14 +1035,19 @@ func runN8NSetupCLI(
 		if err := config.Save(cfgPath, cfg); err != nil {
 			return fmt.Errorf("save config after deploy: %w", err)
 		}
-		if reloaded, rerr := config.Load(cfgPath); rerr != nil {
+		reloaded, rerr := config.Load(cfgPath)
+		if rerr != nil {
 			return fmt.Errorf("reload config after deploy: %w", rerr)
-		} else {
-			*cfg = *reloaded
-			nCfg = cfg.N8N
 		}
-		install = true
-	} else if install && detectedRunning && nCfg.Management == "docker" && (!cfg.N8N.Enabled || cfg.N8N.Management != "docker") {
+		*cfg = *reloaded
+		nCfg = cfg.N8N
+		configChanged = true
+		opts.Install = true
+		if !opts.SkipOwnerSetup {
+			opts.SetupOwner = true
+		}
+	} else if opts.Install && detectedRunning && nCfg.Management == "docker" && (!cfg.N8N.Enabled || cfg.N8N.Management != "docker" || nCfg.TemplateDir == "") {
+		nCfg.TemplateDir = dir
 		cfg.N8N = nCfg
 		trueVal := true
 		cfg.Operator.N8N = &config.OperatorN8NConfig{Enabled: &trueVal, URL: nCfg.BaseURL}
@@ -885,34 +1056,139 @@ func runN8NSetupCLI(
 				if reloaded, rerr := config.Load(cfgPath); rerr == nil {
 					*cfg = *reloaded
 					nCfg = cfg.N8N
+					configChanged = true
 				}
 			}
 		}
 	}
 
+	if !opts.Deploy && opts.Install && dir != "" && strings.TrimSpace(nCfg.TemplateDir) == "" {
+		nCfg.TemplateDir = dir
+	}
+
+	willReload := runtime.GOOS == "linux" && !opts.SkipReload && configChanged && nCfg.Management == "docker" && systemdServiceActive("clivpn")
 	mgr, merr := orchestration.NewWorkflowManager(nCfg, nil)
-	if merr != nil && install {
+	if merr != nil && opts.Install {
 		return fmt.Errorf("n8n workflow manager required for --install: %w", merr)
 	}
-	rep := orchestration.RunSetup(ctx, nCfg, st, mgr, orchestration.SetupOptions{
-		Install:        install,
-		OverwriteDrift: overwriteDrift,
-		Actor:          actor,
+
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	rep := orchestration.RunSetup(setupCtx, nCfg, st, mgr, orchestration.SetupOptions{
+		Install:            opts.Install,
+		OverwriteDrift:     opts.OverwriteDrift,
+		Actor:              opts.Actor,
+		RegistrationWait:   90 * time.Second,
+		ReadyWait:          180 * time.Second,
+		Progress:           progress,
+		SkipCallbackProbe:  willReload,
+		WorkflowRetries:    3,
+		WorkflowRetryDelay: 3 * time.Second,
+		WorkflowTimeout:    2 * time.Minute,
 	})
-	if jsonOut {
-		return writeJSONOut(out, map[string]any{
+	setupCancel()
+
+	var (
+		ownerRes *orchestration.OwnerSetupResult
+		ownerErr error
+	)
+	if opts.SetupOwner && !opts.SkipOwnerSetup && rep.Version != "" {
+		credsPath := strings.TrimSpace(opts.OwnerCredsFile)
+		if credsPath == "" {
+			credsPath = filepath.Join(dir, "secrets", "owner_credentials")
+		}
+		oCtx, oCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		or, oerr := orchestration.EnsureOwnerAccount(oCtx, orchestration.OwnerSetupOptions{
+			BaseURL:         nCfg.BaseURL,
+			CredentialsFile: credsPath,
+			Email:           opts.OwnerEmail,
+			Progress:        progress,
+		})
+		oCancel()
+		ownerRes = &or
+		ownerErr = oerr
+		if oerr == nil {
+			if or.Status == "created" {
+				auditN8NOwnerInitialized(st, opts.Actor, or)
+			}
+			rep.Findings = removeFindingByCode(rep.Findings, "owner-account-missing")
+			refreshSecurityStepStatus(&rep, "")
+		}
+	}
+
+	var cbVerified *bool
+	if willReload {
+		_, _, _, rerr := systemctlRestartOrStart("clivpn", false)
+		if rerr == nil {
+			if dm, ok := mgr.(*orchestration.DockerCLIManager); ok {
+				cbCtx, cbCancel := context.WithTimeout(context.Background(), 25*time.Second)
+				okCB, cbFindings := orchestration.VerifyCallbackReachability(cbCtx, nCfg, dm, 20*time.Second, progress)
+				cbCancel()
+				cbVerified = &okCB
+				updateSecurityStepAfterCallback(&rep, cbFindings)
+			}
+		} else {
+			rep.Findings = append(rep.Findings, orchestration.SetupFinding{
+				Severity: orchestration.FindingRecommended,
+				Code:     "daemon-reload-failed",
+				Message:  orchestration.RedactString(rerr.Error()),
+			})
+		}
+	} else if !opts.Deploy && !opts.Install && !opts.SetupOwner && runtime.GOOS == "linux" && nCfg.Management == "docker" {
+		if dm, ok := mgr.(*orchestration.DockerCLIManager); ok && systemdServiceActive("clivpn") {
+			cbCtx, cbCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			okCB, cbFindings := orchestration.VerifyCallbackReachability(cbCtx, nCfg, dm, 15*time.Second, progress)
+			cbCancel()
+			cbVerified = &okCB
+			if okCB {
+				rep.Findings = removeFindingByCode(rep.Findings, "callback-unreachable")
+				rep.Findings = removeFindingByCode(rep.Findings, "callback-listener-missing")
+			} else {
+				updateSecurityStepAfterCallback(&rep, cbFindings)
+			}
+		}
+	}
+
+	mutating := opts.Deploy || opts.Install || opts.SetupOwner
+	overallOK := rep.OK && ownerErr == nil && (deployRes == nil || deployRes.OK())
+	errSummary := ""
+	if !overallOK && mutating {
+		if ownerErr != nil {
+			errSummary = orchestration.RedactString(ownerErr.Error())
+		} else {
+			errSummary = firstFailedSetupDetail(rep)
+		}
+	}
+
+	if opts.JSONOut {
+		_ = writeJSONOut(out, map[string]any{
+			"ok":                 overallOK,
+			"error":              errSummary,
 			"detected_container": detectedContainer,
 			"detected_running":   detectedRunning,
+			"templates":          tplRes,
 			"deploy":             deployRes,
 			"setup":              rep,
+			"owner":              ownerRes,
+			"callback_verified":  cbVerified,
 		})
+		if mutating && !overallOK {
+			return fmt.Errorf("n8n setup failed: %s", errSummary)
+		}
+		return nil
 	}
 
 	fmt.Fprintf(out, "n8n Zero-Touch Setup (mode=%s min_version=%s detected_container=%q running=%v ok=%v)\n",
-		rep.Mode, rep.MinSupportedVersion, detectedContainer, detectedRunning, rep.OK)
+		rep.Mode, rep.MinSupportedVersion, detectedContainer, detectedRunning, overallOK)
 	if deployRes != nil {
-		fmt.Fprintf(out, "Deploy: dir=%s base_url=%s started=%v compose_written=%v key_generated=%v\n",
-			deployRes.Dir, deployRes.BaseURL, deployRes.Started, deployRes.ComposeFileWritten, deployRes.EncryptionKeyGenerated)
+		fmt.Fprintf(out, "Deploy: dir=%s base_url=%s started=%v ready=%v compose_written=%v key_generated=%v\n",
+			deployRes.Dir, deployRes.BaseURL, deployRes.Started, deployRes.Ready, deployRes.ComposeFileWritten, deployRes.EncryptionKeyGenerated)
+	}
+	if ownerRes != nil {
+		fmt.Fprintf(out, "Owner: status=%s email=%s creds_file=%s (%s)\n",
+			ownerRes.Status, ownerRes.Email, ownerRes.CredentialsFile, ownerRes.Detail)
+	}
+	if cbVerified != nil {
+		fmt.Fprintf(out, "Callback Verified: %v\n", *cbVerified)
 	}
 	for _, s := range rep.Steps {
 		fmt.Fprintf(out, "  [%s] %s: %s\n", strings.ToUpper(s.Status), s.Title, s.Detail)
@@ -921,10 +1197,158 @@ func runN8NSetupCLI(
 		fmt.Fprintf(out, "  FINDING (%s/%s): %s\n", f.Severity, f.Code, f.Message)
 	}
 	for _, w := range rep.Workflows {
-		fmt.Fprintf(out, "  WORKFLOW %-28s state=%-16s published=%v registered=%v %s\n",
-			w.Name, w.State, w.Published, w.Registered, w.Detail)
+		fmt.Fprintf(out, "  WORKFLOW %-28s state=%-16s attempts=%d published=%v registered=%v %s\n",
+			w.Name, w.State, w.Attempts, w.Published, w.Registered, w.Detail)
+	}
+	if mutating && !overallOK {
+		return fmt.Errorf("n8n setup failed: %s", errSummary)
 	}
 	return nil
+}
+
+func resolveN8NTemplatesDir(explicit, configured, cfgPath string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return strings.TrimSpace(explicit)
+	}
+	if strings.TrimSpace(configured) != "" {
+		return strings.TrimSpace(configured)
+	}
+	repoDir := filepath.Join("deploy", "n8n")
+	if orchestration.HasAllBundledTemplates(repoDir) {
+		return repoDir
+	}
+	return filepath.Join(filepath.Dir(cfgPath), "n8n")
+}
+
+func systemdServiceActive(unit string) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", unit).Run() == nil
+}
+
+func systemdUnitInstalled(unit string) bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", "cat", unit).Run() == nil
+}
+
+func systemctlRestartOrStart(unit string, startIfInactive bool) (status, detail string, active bool, err error) {
+	if runtime.GOOS != "linux" {
+		return "inactive", "non-linux host; daemon service check skipped", false, nil
+	}
+	if systemdServiceActive(unit) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		out, rerr := exec.CommandContext(ctx, "systemctl", "restart", unit).CombinedOutput()
+		if rerr != nil {
+			return "warn", fmt.Sprintf("daemon restart failed (%v): %s", rerr, strings.TrimSpace(string(out))), false, rerr
+		}
+		return "ok", fmt.Sprintf("%s systemd service restarted", unit), true, nil
+	}
+	if startIfInactive && systemdUnitInstalled(unit) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		out, serr := exec.CommandContext(ctx, "systemctl", "start", unit).CombinedOutput()
+		if serr != nil {
+			return "warn", fmt.Sprintf("daemon start failed (%v): %s", serr, strings.TrimSpace(string(out))), false, serr
+		}
+		return "ok", fmt.Sprintf("%s systemd service started", unit), true, nil
+	}
+	return "inactive", fmt.Sprintf("systemd service %s inactive (start with 'systemctl start %s')", unit, unit), false, nil
+}
+
+func auditN8NOwnerInitialized(st *storage.Store, actor string, ownerRes orchestration.OwnerSetupResult) {
+	if st == nil {
+		return
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "clivpn"
+	}
+	_ = st.InsertAutomationAuditEvent(storage.AutomationAuditEvent{
+		EventID:        fmt.Sprintf("aud-owner-%d", time.Now().UTC().UnixNano()),
+		Actor:          actor,
+		EventType:      "n8n_owner_initialized",
+		Summary:        fmt.Sprintf("n8n owner account initialized over loopback for %s", ownerRes.Email),
+		DetailRedacted: fmt.Sprintf("credentials_file=%s", ownerRes.CredentialsFile),
+		CreatedAt:      time.Now().UTC(),
+	})
+}
+
+func removeFindingByCode(findings []orchestration.SetupFinding, code string) []orchestration.SetupFinding {
+	out := make([]orchestration.SetupFinding, 0, len(findings))
+	for _, f := range findings {
+		if f.Code == code {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func updateSecurityStepAfterCallback(rep *orchestration.SetupReport, cbFindings []orchestration.SetupFinding) {
+	if rep == nil {
+		return
+	}
+	for _, code := range []string{"callback-url-missing", "callback-url-invalid", "callback-url-differs", "callback-loopback-unreachable", "callback-probe-failed", "callback-unreachable", "callback-listener-missing"} {
+		rep.Findings = removeFindingByCode(rep.Findings, code)
+	}
+	rep.Findings = append(rep.Findings, cbFindings...)
+	refreshSecurityStepStatus(rep, "all checks passed (callback verified)")
+}
+
+func refreshSecurityStepStatus(rep *orchestration.SetupReport, okDetail string) {
+	if rep == nil {
+		return
+	}
+	if strings.TrimSpace(okDetail) == "" {
+		okDetail = "all checks passed"
+	}
+	hasRec := false
+	hasReq := false
+	for _, f := range rep.Findings {
+		switch f.Severity {
+		case orchestration.FindingRequired:
+			hasReq = true
+		case orchestration.FindingRecommended:
+			hasRec = true
+		}
+	}
+	for i := range rep.Steps {
+		if rep.Steps[i].ID != "security" {
+			continue
+		}
+		switch {
+		case hasReq:
+			rep.Steps[i].Status = orchestration.StepFail
+			rep.Steps[i].Detail = "a required security finding is open; fix it before any workflow change"
+		case hasRec:
+			rep.Steps[i].Status = orchestration.StepWarn
+			rep.Steps[i].Detail = "all required checks passed; recommended hardening remains"
+		default:
+			rep.Steps[i].Status = orchestration.StepOK
+			rep.Steps[i].Detail = okDetail
+		}
+	}
+}
+
+func firstFailedSetupDetail(rep orchestration.SetupReport) string {
+	for _, s := range rep.Steps {
+		if s.Status == orchestration.StepFail && strings.TrimSpace(s.Detail) != "" {
+			return s.Title + ": " + orchestration.RedactString(s.Detail)
+		}
+	}
+	for _, w := range rep.Workflows {
+		if w.NeedsAttention && strings.TrimSpace(w.Detail) != "" {
+			return w.Name + ": " + orchestration.RedactString(w.Detail)
+		}
+	}
+	return "n8n setup checks did not pass"
 }
 
 func splitCommaNonEmpty(raw string) []string {

@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -459,6 +461,80 @@ func TestRealSelfHostedN8NIntegration(t *testing.T) {
 	final := setup(orchestration.SetupOptions{HTTPClient: hcHTTP})
 	if !final.OK || final.Changed {
 		t.Fatalf("final verification: ok=%v changed=%v workflows=%+v", final.OK, final.Changed, final.Workflows)
+	}
+
+	// 7. Secure loopback owner bootstrap + idempotency + redaction + live callback reachability.
+	credsFile := filepath.Join(dir, "secrets", "owner_credentials")
+	ownerRes, oerr := orchestration.EnsureOwnerAccount(context.Background(), orchestration.OwnerSetupOptions{
+		BaseURL:         n8nBaseURL,
+		CredentialsFile: credsFile,
+		HTTPClient:      hcHTTP,
+	})
+	if oerr != nil || ownerRes.Status != "created" || ownerRes.Email != orchestration.DefaultOwnerEmail {
+		t.Fatalf("live n8n owner setup failed: res=%+v err=%v\nn8n logs:\n%s", ownerRes, oerr, containerLogs(containerName))
+	}
+	rawCreds, rerr := os.ReadFile(credsFile)
+	if rerr != nil {
+		t.Fatalf("read owner credentials file: %v", rerr)
+	}
+	if !strings.Contains(string(rawCreds), "email="+orchestration.DefaultOwnerEmail) || !strings.Contains(string(rawCreds), "password=") {
+		t.Fatalf("unexpected credentials content: %s", string(rawCreds))
+	}
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(credsFile); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("owner credentials must be 0600, err=%v", err)
+		}
+	}
+	var ownerPw string
+	for _, line := range strings.Split(string(rawCreds), "\n") {
+		if strings.HasPrefix(line, "password=") {
+			ownerPw = strings.TrimPrefix(strings.TrimSpace(line), "password=")
+		}
+	}
+	if ownerPw == "" {
+		t.Fatal("missing password line in owner_credentials")
+	}
+	if state := orchestration.ProbeSettings(context.Background(), hcHTTP, n8nBaseURL); state != orchestration.SettingsProtected {
+		t.Fatalf("expected SettingsProtected after owner setup, got %v", state)
+	}
+
+	ownerAgain, oerr2 := orchestration.EnsureOwnerAccount(context.Background(), orchestration.OwnerSetupOptions{
+		BaseURL:         n8nBaseURL,
+		CredentialsFile: credsFile,
+		HTTPClient:      hcHTTP,
+	})
+	if oerr2 != nil || ownerAgain.Status != "already_configured" {
+		t.Fatalf("expected already_configured on second EnsureOwnerAccount call, got res=%+v err=%v", ownerAgain, oerr2)
+	}
+	afterCreds, _ := os.ReadFile(credsFile)
+	if string(afterCreds) != string(rawCreds) {
+		t.Fatal("existing owner_credentials file must remain untouched on idempotent rerun")
+	}
+
+	afterOwnerSetup := setup(orchestration.SetupOptions{HTTPClient: hcHTTP})
+	if !afterOwnerSetup.OK {
+		t.Fatalf("setup verification after owner creation failed: %+v", afterOwnerSetup)
+	}
+	for _, f := range afterOwnerSetup.Findings {
+		if f.Code == "owner-account-missing" {
+			t.Fatalf("owner-account-missing must clear once owner is configured: %+v", f)
+		}
+	}
+	rawRep, _ := json.Marshal(afterOwnerSetup)
+	if strings.Contains(string(rawRep), ownerPw) {
+		t.Fatal("owner password leaked into SetupReport JSON")
+	}
+	if evs, _ := st.ListAutomationAuditEvents(100); len(evs) > 0 {
+		rawEvs, _ := json.Marshal(evs)
+		if strings.Contains(string(rawEvs), ownerPw) {
+			t.Fatal("owner password leaked into SQLite audit events")
+		}
+	}
+
+	dm := &orchestration.DockerCLIManager{Container: containerName}
+	cbOK, cbFindings := orchestration.VerifyCallbackReachability(context.Background(), cfg.N8N, dm, 20*time.Second, nil)
+	if !cbOK || len(cbFindings) != 0 {
+		t.Fatalf("expected live callback reachability from container, got ok=%v findings=%+v", cbOK, cbFindings)
 	}
 }
 

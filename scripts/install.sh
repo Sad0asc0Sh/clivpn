@@ -103,8 +103,10 @@ node:
 EOF
   chmod 0600 /etc/clivpn/config.yaml
 else
-  # Panel: publish this arch binary for remote-node downloads.
+  # Panel: publish this arch binary for remote-node downloads and install bundled n8n templates.
   install -m 0755 /usr/local/bin/clivpn "/var/lib/clivpn/bin/clivpn-$ARCH"
+  echo "Installing bundled n8n templates to /etc/clivpn/n8n ..."
+  /usr/local/bin/clivpn n8n install-templates --dir /etc/clivpn/n8n
 fi
 
 # --- Systemd unit ---

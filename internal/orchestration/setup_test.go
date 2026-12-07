@@ -31,18 +31,20 @@ type fakeRemote struct {
 // fakeDocker simulates the docker CLI surface used by DockerCLIManager and the private n8n
 // instance behind it. Its CLI output mirrors n8n 3.4.4 as observed in the real-runtime probes.
 type fakeDocker struct {
-	mu        sync.Mutex
-	env       []string
-	image     string
-	running   bool
-	network   string
-	version   string
-	reach     string // output of the reach probe run with node inside the container
-	workflows map[string]fakeRemote
-	staged    map[string][]byte
-	calls     []string
-	imports   int
-	publishes int
+	mu           sync.Mutex
+	env          []string
+	image        string
+	running      bool
+	network      string
+	version      string
+	reach        string // output of the reach probe run with node inside the container
+	workflows    map[string]fakeRemote
+	staged       map[string][]byte
+	calls        []string
+	imports      int
+	publishes    int
+	importErrSeq map[string][]error
+	reachFn      func() string
 }
 
 func newFakeDocker() *fakeDocker {
@@ -127,6 +129,9 @@ func (f *fakeDocker) runner(ctx context.Context, name string, args ...string) ([
 		case "n8n":
 			return f.n8n(args[3:])
 		case "node":
+			if f.reachFn != nil {
+				return []byte(f.reachFn() + "\n"), nil
+			}
 			return []byte(f.reach + "\n"), nil
 		case "rm":
 			delete(f.staged, args[len(args)-1])
@@ -185,6 +190,11 @@ func (f *fakeDocker) n8n(args []string) ([]byte, error) {
 			ID string `json:"id"`
 		}
 		if err := json.Unmarshal(raw, &doc); err != nil {
+			return nil, err
+		}
+		if seq := f.importErrSeq[doc.ID]; len(seq) > 0 {
+			err := seq[0]
+			f.importErrSeq[doc.ID] = seq[1:]
 			return nil, err
 		}
 		name, _ := WorkflowName(raw)
@@ -307,6 +317,12 @@ func (f *setupFixture) run(t *testing.T, opts SetupOptions) SetupReport {
 	}
 	if opts.ReadyWait <= 0 {
 		opts.ReadyWait = 3 * time.Second
+	}
+	if opts.WorkflowRetryDelay <= 0 {
+		opts.WorkflowRetryDelay = 5 * time.Millisecond
+	}
+	if opts.WorkflowTimeout <= 0 {
+		opts.WorkflowTimeout = 10 * time.Second
 	}
 	return RunSetup(context.Background(), f.cfg, f.st, f.mgr, opts)
 }
