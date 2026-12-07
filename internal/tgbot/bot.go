@@ -26,6 +26,7 @@ import (
 	"clivpn/internal/orchestration"
 	"clivpn/internal/remediate"
 	"clivpn/internal/storage"
+	"clivpn/internal/subproxy"
 	"clivpn/internal/tuner"
 )
 
@@ -33,7 +34,7 @@ const (
 	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
 	MaxMessageBytes   = 4096
 	defaultAPIBase    = "https://api.telegram.org"
-	defaultVersion    = "v1.9.1"
+	defaultVersion    = "v1.9.2"
 	planTTL           = 15 * time.Minute
 	defaultPollSecond = 25
 )
@@ -168,6 +169,7 @@ type Dependencies struct {
 	Readiness        func(ctx context.Context) automation.ReadinessReport
 	ConfigPath       string
 	AIConfig         config.AIConfig
+	SubProxyConfig   subproxy.Config
 	Notifications    config.OperatorNotificationView
 }
 
@@ -459,6 +461,12 @@ func commandName(text string) string {
 
 func (b *Bot) handleMessage(ctx context.Context, msg *Message) error {
 	chatID := msg.Chat.ID
+	if looksLikeSecretMessage(msg.Text) {
+		warn := localized(b.cfg.Language,
+			"🔒 <b>هشدار امنیتی:</b> هرگز توکن یا کلید API را در پیام عادی تلگرام ارسال نکنید؛ پیام پردازش یا ذخیره نشد. برای ثبت کلیدها در سرور دستور <code>clivpn init</code> را اجرا کنید.",
+			"🔒 <b>Security warning:</b> Never send API keys or tokens in Telegram chat messages. This message was ignored; configure secrets on the host using <code>clivpn init</code>.")
+		return b.reply(ctx, chatID, 0, warn, backKeyboard(b.cfg.Language), nil)
+	}
 	fields := strings.Fields(strings.TrimSpace(msg.Text))
 	arg := ""
 	if len(fields) > 1 {
@@ -534,8 +542,8 @@ func (b *Bot) handleMessage(ctx context.Context, msg *Message) error {
 	case "/ops":
 		text, keyboard, err := b.uxOpsView(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
-	case "/isp":
-		text, keyboard, err := b.uxISPView(ctx)
+	case "/isp", "/quality":
+		text, keyboard, err := b.uxQualityView(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
 	case "/infra":
 		text, keyboard, err := b.uxInfraView(ctx)
@@ -701,11 +709,18 @@ func (b *Bot) runAI(ctx context.Context, chatID int64) error {
 			return b.edit(ctx, chatID, status.MessageID, b.aiResultView(report), backKeyboard(b.cfg.Language))
 		}
 		analysisCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		if fa, ok := b.deps.Advisor.(interface {
+			AnalyzeOrFallback(context.Context, ai.Input) ai.AnalysisResult
+		}); ok {
+			res := fa.AnalyzeOrFallback(analysisCtx, input)
+			cancel()
+			return b.edit(ctx, chatID, status.MessageID, b.aiResultView(res.Text), backKeyboard(b.cfg.Language))
+		}
 		var report string
 		report, err = b.deps.Advisor.Analyze(analysisCtx, input)
 		cancel()
 		if err != nil {
-			report = ai.DeterministicAnalysisReport(input, b.cfg.Language) + "\n\n<i>" + html.EscapeString(err.Error()) + "</i>"
+			report = ai.DeterministicAnalysisReport(input, b.cfg.Language) + "\n\n<i>" + html.EscapeString(localizeRawText(b.cfg.Language, err.Error())) + "</i>"
 			return b.edit(ctx, chatID, status.MessageID, b.aiResultView(report), backKeyboard(b.cfg.Language))
 		}
 		return b.edit(ctx, chatID, status.MessageID, b.aiResultView(report), backKeyboard(b.cfg.Language))
@@ -948,7 +963,7 @@ func (b *Bot) safetyStatus(ctx context.Context, chatID int64, messageID int) err
 		return b.reply(ctx, chatID, messageID, "", nil, err)
 	}
 	text, keyboard := remediationSafetyView(b.cfg.Language, st)
-	return b.edit(ctx, chatID, messageID, text, keyboard)
+	return b.reply(ctx, chatID, messageID, text, keyboard, nil)
 }
 
 // reconcileOperations resolves interrupted or ambiguous operations against the
@@ -962,7 +977,7 @@ func (b *Bot) reconcileOperations(ctx context.Context, chatID int64, messageID i
 		return b.reply(ctx, chatID, messageID, "", nil, err)
 	}
 	text, keyboard := remediationReconcileView(b.cfg.Language, ops)
-	return b.edit(ctx, chatID, messageID, text, keyboard)
+	return b.reply(ctx, chatID, messageID, text, keyboard, nil)
 }
 
 func (b *Bot) aiResultView(report string) string {

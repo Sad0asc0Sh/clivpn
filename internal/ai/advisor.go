@@ -133,6 +133,8 @@ type ServiceHealthSummary struct {
 	Healthy           int      `json:"healthy"`
 	FrozenServices    int      `json:"frozen_services"`
 	ProtectedInbounds int      `json:"protected_inbounds"`
+	ObservedPorts     int      `json:"observed_ports,omitempty"`
+	TotalNodePPS      float64  `json:"total_node_pps,omitempty"`
 	DegradedReasons   []string `json:"degraded_reasons,omitempty"`
 }
 
@@ -208,6 +210,8 @@ func Sanitize(in Input) Input {
 		r.ISP = redact(r.ISP)
 		r.Province = geoip.CleanProvince(redact(r.Province))
 		r.NodeID = redact(r.NodeID)
+		r.Protocol = redact(r.Protocol)
+		r.Transport = redact(r.Transport)
 		r.Security = redact(r.Security)
 		out.Routes[i] = r
 	}
@@ -499,7 +503,7 @@ func (a *Advisor) Analyze(ctx context.Context, in Input) (string, error) {
 	if len(out.Choices) == 0 {
 		return "", fmt.Errorf("ai response: no choices")
 	}
-	return strings.TrimSpace(out.Choices[0].Message.Content), nil
+	return redact(strings.TrimSpace(out.Choices[0].Message.Content)), nil
 }
 
 // DemoAnalysis is a canned fixture for `clivpn ai-analyze --demo`.

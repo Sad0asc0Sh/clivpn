@@ -41,7 +41,16 @@ type Check struct {
 
 // Run executes all pre-flight checks and returns them in display order.
 func Run(ctx context.Context, cfg *config.Config) []Check {
+	return RunWithStore(ctx, cfg, nil, "")
+}
+
+// RunWithStore executes all pre-flight checks reusing an already-open store when
+// available so SQLite is not double-opened on live panel queries.
+func RunWithStore(ctx context.Context, cfg *config.Config, store *storage.Store, cfgPath string) []Check {
 	var checks []Check
+	if cfg == nil {
+		return checks
+	}
 	add := func(name string, st Status, detail string) {
 		checks = append(checks, Check{Name: name, Status: st, Detail: detail})
 	}
@@ -60,9 +69,8 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 		add("CAP_NET_RAW", cst, cdetail)
 	}
 
-	// Open the store for panel-side checks.
-	var store *storage.Store
-	if cfg.Mode == "panel" {
+	// Open the store for panel-side checks only if caller did not pass one.
+	if store == nil && cfg.Mode == "panel" {
 		if s, err := storage.Open(cfg.Storage.DBPath); err == nil {
 			store = s
 			defer store.Close()
@@ -84,15 +92,20 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 		add("BPF Filter Self-Test", Pass, fmt.Sprintf("filter valid for %d assigned ports", len(ports)))
 	}
 
-	// 3. GeoIP MMDB presence & validity.
+	// 3. GeoIP MMDB presence & validity (verify both ASN and City databases separately).
 	r, err := geoip.NewResolver(cfg.GeoIP.ASNPath, cfg.GeoIP.CityPath)
-	if err == nil {
+	if err == nil && r != nil {
 		defer r.Close()
 	}
-	if err == nil && r.HasData() {
+	switch {
+	case err == nil && r != nil && r.HasASN() && r.HasCity():
 		add("GeoIP MMDB", Pass, "ASN + City databases readable")
-	} else {
-		add("GeoIP MMDB", Warn, "missing/invalid MMDB — collector runs in fallback mode (run geoip-update)")
+	case err == nil && r != nil && r.HasASN():
+		add("GeoIP MMDB", Warn, "ASN database readable, but City MMDB missing — province breakdown limited (run geoip-update)")
+	case err == nil && r != nil && r.HasCity():
+		add("GeoIP MMDB", Warn, "City database readable, but ASN MMDB missing — ISP attribution limited (run geoip-update)")
+	default:
+		add("GeoIP MMDB", Warn, "missing/invalid ASN & City MMDB — collector runs in fallback mode (run geoip-update)")
 	}
 
 	// 3b. Kernel Tuning (BBR/Upload) — checked on both Master and Remote Nodes.
@@ -115,6 +128,8 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 	c, err := xui.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, cfg.Panel.Username, cfg.Panel.Password)
 	if err != nil {
 		add("3x-ui REST API", Fail, err.Error())
+	} else if cerr := c.CheckConnectivity(ctx); cerr != nil {
+		add("3x-ui REST API", Fail, "connectivity: "+cerr.Error())
 	} else if err := c.Login(); err != nil {
 		add("3x-ui REST API", Fail, "login/connect: "+err.Error())
 	} else {
@@ -183,7 +198,7 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 				add("Smart Sub Proxy", Warn, "upstream unreachable: "+err.Error())
 			} else {
 				resp.Body.Close()
-				add("Smart Sub Proxy", Pass, fmt.Sprintf("listening %s, upstream HTTP %d", cfg.SubProxy.ListenAddr, resp.StatusCode))
+				add("Smart Sub Proxy", Pass, fmt.Sprintf("configured %s, upstream HTTP %d", cfg.SubProxy.ListenAddr, resp.StatusCode))
 			}
 		}
 	}
@@ -194,7 +209,7 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 		add("Alert Channels", Pass, fmt.Sprintf("telegram=%v bale=%v lang=%s",
 			cfg.Alerts.Telegram.BotToken != "", cfg.Alerts.Bale.BotToken != "", cfg.Alerts.Language))
 	} else {
-		add("Alert Channels", Warn, "no Telegram/Bale channel configured (menu option 12)")
+		add("Alert Channels", Warn, "no Telegram/Bale channel configured (run: clivpn init)")
 	}
 
 	// 9. Interactive Telegram bot configuration and effective whitelist size.
@@ -206,7 +221,7 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 		if admins == 0 {
 			status = Warn
 		}
-		add("Telegram Bot", status, fmt.Sprintf("running, %d admin(s)", admins))
+		add("Telegram Bot", status, fmt.Sprintf("configured, %d admin(s)", admins))
 	}
 
 	// 10. Remote node heartbeat summary.
@@ -220,19 +235,23 @@ func Run(ctx context.Context, cfg *config.Config) []Check {
 			}
 		}
 		st := Pass
-		if len(nodes) == 0 {
+		if len(nodes) == 0 || online < len(nodes) {
 			st = Warn
 		}
 		add("Node Heartbeats", st, fmt.Sprintf("%d online / %d registered", online, len(nodes)))
 	}
 
-	checks = append(checks, ControlPlaneChecks(ctx, cfg, store)...)
+	checks = append(checks, controlPlaneChecksWithPath(ctx, cfg, store, cfgPath)...)
 	return checks
 }
 
 // ControlPlaneChecks evaluates Milestone 5 & 6 invariants, autopilot state, DNS recovery,
 // zero-touch n8n integration, and advisory AI budget without mutating any state.
 func ControlPlaneChecks(ctx context.Context, cfg *config.Config, store *storage.Store) []Check {
+	return controlPlaneChecksWithPath(ctx, cfg, store, "")
+}
+
+func controlPlaneChecksWithPath(ctx context.Context, cfg *config.Config, store *storage.Store, cfgPath string) []Check {
 	var out []Check
 	if cfg == nil {
 		return out
@@ -259,18 +278,28 @@ func ControlPlaneChecks(ctx context.Context, cfg *config.Config, store *storage.
 	}
 
 	var rt *automation.Runtime
+	var rep automation.ReadinessReport
+	hasRep := false
 	if store != nil {
 		if built, err := automation.NewRuntime(cfg, store); err == nil {
 			rt = built
+			if cfgPath != "" {
+				rt.SetConfigPath(cfgPath)
+			}
+			rep = rt.Readiness(ctx)
+			hasRep = true
 			defer rt.Close()
 		}
 	}
 
-	// Autopilot control plane + emergency stop + manual protections.
+	// Autopilot control plane + emergency stop + manual protections (via shared Readiness policy).
 	if !cfg.Automation.Enabled {
 		out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("disabled (mode=%s, objective=%s)", cfg.Automation.Mode, cfg.Objective())})
 	} else if rt != nil && rt.Orchestrator != nil {
 		ms := rt.Orchestrator.ModeState()
+		if hasRep {
+			ms = rep.Mode
+		}
 		diag := rt.Orchestrator.LastCycleDiagnostic()
 		st, err := rt.Orchestrator.Status()
 		switch {
@@ -284,6 +313,8 @@ func ControlPlaneChecks(ctx context.Context, cfg *config.Config, store *storage.
 			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("mode=%s (%s)", ms.EffectiveMode, ms.ReasonEN)})
 		case diag != nil && diag.Failed > 0:
 			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("mode=%s (%s)", ms.EffectiveMode, diag.SummaryEN)})
+		case hasRep && !rep.ApprovalReady && len(rep.MandatoryMissing) > 0:
+			out = append(out, Check{Name: "Autopilot", Status: Warn, Detail: fmt.Sprintf("mode=%s blocked (%s)", ms.EffectiveMode, strings.Join(rep.MandatoryMissing, ", "))})
 		default:
 			out = append(out, Check{Name: "Autopilot", Status: Pass, Detail: fmt.Sprintf("mode=%s objective=%s pending=%d frozen=%d protected=%d", ms.EffectiveMode, cfg.Objective(), st.PendingPlans, len(st.FrozenServices), st.ProtectedInbounds)})
 		}
@@ -301,7 +332,31 @@ func ControlPlaneChecks(ctx context.Context, cfg *config.Config, store *storage.
 				eps = len(list)
 			}
 		}
-		out = append(out, Check{Name: "Managed DNS", Status: Pass, Detail: fmt.Sprintf("provider=%s endpoints=%d zones=%v", cfg.DNSManager.Provider, eps, cfg.DNSManager.AllowedZones)})
+		dnsPaused := false
+		if st, serr := func() (automation.SafetyState, error) {
+			if rt != nil && rt.Orchestrator != nil {
+				return rt.Orchestrator.Status()
+			}
+			return automation.SafetyState{}, nil
+		}(); serr == nil && st.DNSPaused && !st.EmergencyStop {
+			dnsPaused = true
+		}
+		provider := strings.TrimSpace(cfg.DNSManager.Provider)
+		detail := fmt.Sprintf("provider=%s endpoints=%d zones=%v", provider, eps, cfg.DNSManager.AllowedZones)
+		switch {
+		case provider == "":
+			out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: "provider unconfigured; " + detail})
+		case len(cfg.DNSManager.AllowedZones) == 0:
+			out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: "no authorized zones; " + detail})
+		case dnsPaused:
+			out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: "paused by operator; " + detail})
+		case rt != nil && rt.DNS == nil:
+			out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: "provider credentials missing/invalid; " + detail})
+		case eps == 0 && !strings.EqualFold(provider, "mock"):
+			out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: detail + " (no registered endpoints yet; run: clivpn dns register-endpoint)"})
+		default:
+			out = append(out, Check{Name: "Managed DNS", Status: Pass, Detail: detail})
+		}
 	}
 
 	// Zero-touch n8n integration (strictly read-only review).
@@ -337,6 +392,59 @@ func ControlPlaneChecks(ctx context.Context, cfg *config.Config, store *storage.
 		out = append(out, Check{Name: "AI Supervisor", Status: st, Detail: fmt.Sprintf("model=%s budget=%d/%d per day (advisory-only)", cfg.AI.Model, bs.UsedToday, bs.MaxRequestsPerDay)})
 	} else {
 		out = append(out, Check{Name: "AI Supervisor", Status: Pass, Detail: fmt.Sprintf("model=%s max_per_day=%d (advisory-only)", cfg.AI.Model, cfg.AI.MaxRequestsPerDay)})
+	}
+
+	// Field measurement agents across Iranian target ISPs.
+	agentCount := 0
+	if store != nil {
+		if agents, err := store.ListBenchmarkAgents(); err == nil {
+			for _, ag := range agents {
+				if ag.EnrollmentStatus == "enrolled" {
+					agentCount++
+				}
+			}
+		}
+	}
+	if agentCount == 0 {
+		out = append(out, Check{Name: "Field Agents", Status: Warn, Detail: "0 enrolled agents across TCI/Irancell/MCI/Shatel (external clivpn-bench-agent deployment required)"})
+	} else {
+		out = append(out, Check{Name: "Field Agents", Status: Pass, Detail: fmt.Sprintf("%d enrolled field agent(s)", agentCount)})
+	}
+
+	// Capability & core artifact inventory.
+	invCount := 0
+	if store != nil {
+		if invs, err := store.ListCoreInventory(); err == nil {
+			invCount = len(invs)
+		}
+	}
+	if !cfg.Capability.Enabled || invCount == 0 {
+		out = append(out, Check{Name: "Capability & Cores", Status: Warn, Detail: fmt.Sprintf("enabled=%v inventory=%d (read_only discovery; run: clivpn capability discover)", cfg.Capability.Enabled, invCount)})
+	} else {
+		out = append(out, Check{Name: "Capability & Cores", Status: Pass, Detail: fmt.Sprintf("read_only enabled, %d core inventory record(s)", invCount)})
+	}
+
+	// Isolated laboratory status.
+	profCount, runCount := 0, 0
+	if store != nil {
+		if profs, err := store.ListLabProfiles(); err == nil {
+			profCount = len(profs)
+		}
+		if runs, err := store.ListLabRuns("", 50); err == nil {
+			runCount = len(runs)
+		}
+	}
+	if !cfg.Lab.Enabled {
+		out = append(out, Check{Name: "Isolated Lab", Status: Warn, Detail: fmt.Sprintf("disabled (isolated mode, profiles=%d runs=%d)", profCount, runCount)})
+	} else {
+		out = append(out, Check{Name: "Isolated Lab", Status: Pass, Detail: fmt.Sprintf("isolated mode enabled, %d profile(s), %d run(s)", profCount, runCount)})
+	}
+
+	// Config / database mode consistency warnings.
+	if hasRep && (rep.Mode.Mismatch || rep.Mode.AuthorizationRevoked) {
+		out = append(out, Check{Name: "Config Sync", Status: Warn, Detail: rep.Mode.ReasonEN})
+	} else if hasRep {
+		out = append(out, Check{Name: "Config Sync", Status: Pass, Detail: fmt.Sprintf("YAML and SQLite automation mode aligned (%s)", rep.Mode.EffectiveMode)})
 	}
 
 	return out
@@ -375,12 +483,18 @@ func DemoChecks() []Check {
 		{"3x-ui REST API", Pass, "3 inbounds (2 Direct), 2 nodes"},
 		{"3x-ui MCP", Pass, "enabled, 5 tools"},
 		{"SQLite DB", Pass, "integrity ok, 4.2 MB"},
-		{"Smart Sub Proxy", Pass, "listening :8080, upstream HTTP 200"},
+		{"Smart Sub Proxy", Pass, "configured :8080, upstream HTTP 200"},
 		{"Alert Channels", Pass, "telegram=true bale=false lang=fa"},
+		{"Telegram Bot", Pass, "configured, 1 admin(s)"},
 		{"Node Heartbeats", Warn, "1 online / 2 registered"},
 		{"Safety Invariants", Pass, "shadow/auto_apply=false/isolated-lab/signed-callbacks verified"},
 		{"Autopilot", Pass, "mode=approval objective=balanced pending=0 frozen=0 protected=0"},
+		{"Managed DNS", Pass, "provider=cloudflare endpoints=2 zones=[example.com]"},
 		{"Zero-Touch n8n", Pass, "mode=docker version=3.4.4 templates=4"},
 		{"AI Supervisor", Warn, "disabled — deterministic offline fallback active (advisory-only)"},
+		{"Field Agents", Warn, "0 enrolled agents across TCI/Irancell/MCI/Shatel (external clivpn-bench-agent deployment required)"},
+		{"Capability & Cores", Pass, "read_only enabled, 2 core inventory record(s)"},
+		{"Isolated Lab", Warn, "disabled (isolated mode, profiles=0 runs=0)"},
+		{"Config Sync", Pass, "YAML and SQLite automation mode aligned (approval)"},
 	}
 }

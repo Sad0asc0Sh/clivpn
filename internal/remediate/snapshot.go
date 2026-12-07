@@ -183,11 +183,6 @@ func validateInbound(obj map[string]any, cfg SnapshotConfig) (*Snapshot, error) 
 		}
 	}
 
-	raw, err := json.Marshal(obj)
-	if err != nil {
-		return nil, snapshotErr(CodeMalformedPayload, "re-encode: %v", err)
-	}
-
 	id, err := intField(obj, "id")
 	if err != nil {
 		return nil, snapshotErr(CodeMalformedPayload, "field \"id\": %v", err)
@@ -240,6 +235,13 @@ func validateInbound(obj map[string]any, cfg SnapshotConfig) (*Snapshot, error) 
 	clients, err := validateClients(settings, rule, protocol)
 	if err != nil {
 		return nil, err
+	}
+
+	// Marshal after nestedObject normalization so encrypted before-snapshots and live
+	// re-parses produce identical integrity and revision digests.
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return nil, snapshotErr(CodeMalformedPayload, "re-encode: %v", err)
 	}
 
 	hash, err := SnapshotHash(raw)

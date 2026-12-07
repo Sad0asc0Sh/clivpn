@@ -140,7 +140,7 @@ echo
 echo "Installed clivpn ($MODE mode, $ARCH)."
 echo "Next steps:"
 if [[ "$MODE" == panel ]]; then
-  echo "  1. clivpn            # first-run pairing wizard (3x-ui URL + API token)"
+  echo "  1. clivpn init       # unified guided setup (3x-ui, Cloudflare DNS, AI, n8n, Telegram & readiness)"
   echo "  2. clivpn geoip-update --license-key YOUR_MAXMIND_KEY"
   echo "  3. systemctl start clivpn"
 else

@@ -57,7 +57,7 @@ func TestMilestone4TelegramViewsRequireAdminAndNeverMutateProduction(t *testing.
 		{"m4:runtimes", "باینری‌های هسته آزمایشگاهی"},
 		{"m4:knowledge", "دانش آزمایشگاه پژوهش پروفایل‌ها"},
 		{"m4:mtu", "ارزیابی سازگاری MTU در آزمایشگاه"},
-		{"m4:readiness", "INSUFFICIENT_EVIDENCE"},
+		{"m4:readiness", "بدون اندازه‌گیری واقعی اپراتور"},
 	}
 
 	// Non-admin must receive zero responses.

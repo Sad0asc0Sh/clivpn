@@ -26,6 +26,11 @@ func (c *Client) EnqueueWorkflow(req WorkflowDispatchRequest) (string, error) {
 	if strings.TrimSpace(req.ExecutionID) == "" {
 		req.ExecutionID = newID("wfexec")
 	}
+	if req.Payload != nil {
+		if sanitized, ok := RedactAny(req.Payload).(map[string]any); ok {
+			req.Payload = sanitized
+		}
+	}
 	payloadBytes, err := json.Marshal(req)
 	if err != nil {
 		return "", err
@@ -34,13 +39,14 @@ func (c *Client) EnqueueWorkflow(req WorkflowDispatchRequest) (string, error) {
 		return "", fmt.Errorf("%w: %d bytes > %d", ErrPayloadTooLarge, len(payloadBytes), DefaultMaxBodyBytes)
 	}
 	now := c.now().UTC()
+	redactedPayload := RedactJSON(payloadBytes)
 	rec, _, err := c.store.CreateWorkflowExecutionIdempotent(storage.WorkflowExecutionRecord{
 		ExecutionID:         req.ExecutionID,
 		OperationID:         req.OperationID,
 		WorkflowName:        req.WorkflowName,
 		IdempotencyKey:      req.IdempotencyKey,
 		Status:              "pending",
-		RequestRedactedJSON: RedactJSON(payloadBytes),
+		RequestRedactedJSON: redactedPayload,
 		CreatedAt:           now,
 		UpdatedAt:           now,
 	})
@@ -57,7 +63,7 @@ func (c *Client) EnqueueWorkflow(req WorkflowDispatchRequest) (string, error) {
 		ExecutionID:    rec.ExecutionID,
 		WorkflowName:   rec.WorkflowName,
 		IdempotencyKey: rec.IdempotencyKey,
-		PayloadJSON:    string(payloadBytes),
+		PayloadJSON:    redactedPayload,
 		Status:         "queued",
 		MaxRetries:     maxRetries,
 		NextAttemptAt:  now,

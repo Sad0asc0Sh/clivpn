@@ -363,6 +363,12 @@ func (e *Engine) ClearBlock(ctx context.Context, ref, actor string) (*storage.Op
 	if !IsBlocking(op.State) {
 		return &op, fmt.Errorf("operation %s is %q and does not block its inbound", op.OperationID, op.State)
 	}
+	if op.State == StateRollbackFailed {
+		if err := e.transition(&op, StateManualInterventionNeeded, "operator_escalation_for_clear",
+			fmt.Sprintf("escalated by %s before clearing block", actor)); err != nil {
+			return nil, err
+		}
+	}
 	if err := e.transition(&op, StateAborted, "block_cleared_by_operator",
 		fmt.Sprintf("cleared by %s", actor)); err != nil {
 		return nil, err

@@ -222,6 +222,21 @@ type QualityInput struct {
 	P50RTT        float64
 	P95RTT        float64
 	ProbeScore    int
+	Attempts      int
+	DataPkts      int
+	UpDataPkts    int
+}
+
+// RetransDiagnosis provides sample-aware contextual explanation for observed
+// TCP retransmission levels so low-sample noise or local capture duplication
+// is never presented blindly as ISP throttling.
+type RetransDiagnosis struct {
+	RetransPct       float64 `json:"retrans_pct"`
+	SampleAdequacy   string  `json:"sample_adequacy"`
+	Reliable         bool    `json:"reliable"`
+	LikelyVirtualDup bool    `json:"likely_virtual_dup"`
+	Summary          string  `json:"summary"`
+	Detail           string  `json:"detail"`
 }
 
 // HealthScore computes the bidirectional network health score in [0, 100]
@@ -269,28 +284,150 @@ func ScoreRoute(in QualityInput) float64 {
 
 // ClassifyRoute determines the route's traffic-light status independently from
 // probing risk so a healthy route with high probe_score keeps StatusExcellent
-// alongside a separate probed indicator.
+// alongside a separate probed indicator. When packet/attempt counts are provided,
+// tiny samples are guarded against premature throttling/disruption verdicts.
 func ClassifyRoute(in QualityInput) (level StatusLevel, probed bool) {
 	probed = in.ProbeScore >= 40
-	hs := HealthScore(in)
-	if in.SuccessPct < 60 || in.EarlyDropPct >= 25 {
+	attemptsAdequate := in.Attempts == 0 || in.Attempts >= 5
+	downPktsAdequate := in.DataPkts == 0 || in.DataPkts >= 20
+	upPktsAdequate := in.UpDataPkts == 0 || in.UpDataPkts >= 20
+
+	effective := in
+	if !downPktsAdequate {
+		effective.RetransPct = 0
+	}
+	if !upPktsAdequate {
+		effective.UpRetransPct = 0
+	}
+
+	hs := HealthScore(effective)
+	if attemptsAdequate && (in.SuccessPct < 60 || in.EarlyDropPct >= 25) {
 		return StatusDisrupted, probed
 	}
-	if in.RetransPct < 2 && in.UpRetransPct < 2 && in.ThrottlePct == 0 && in.UpThrottlePct == 0 && in.SuccessPct >= 95 {
+	if effective.RetransPct < 2 && effective.UpRetransPct < 2 && in.ThrottlePct == 0 && in.UpThrottlePct == 0 && (!attemptsAdequate || in.SuccessPct >= 95) {
 		return StatusExcellent, probed
 	}
-	upThrottled := in.UpRetransPct >= 8 || in.UpThrottlePct >= 30
-	downThrottled := in.RetransPct >= 8 || in.ThrottlePct >= 30
+	upThrottled := (upPktsAdequate && effective.UpRetransPct >= 8) || in.UpThrottlePct >= 30
+	downThrottled := (downPktsAdequate && effective.RetransPct >= 8) || in.ThrottlePct >= 30
 	if upThrottled && !downThrottled {
 		return StatusUploadThrottled, probed
 	}
-	if hs < 50 {
+	if attemptsAdequate && hs < 50 {
 		return StatusDisrupted, probed
 	}
-	if downThrottled || upThrottled || hs < 75 {
+	if downThrottled || upThrottled || (attemptsAdequate && hs < 75) {
 		return StatusThrottled, probed
 	}
 	return StatusExcellent, probed
+}
+
+// DiagnoseRetransmission explains observed retransmissions in context of sample
+// size, active goodput, virtual-interface duplication, and network congestion.
+func DiagnoseRetransmission(dataPkts, retransPkts, activeFlows int, goodputKBps float64, direction, lang string) RetransDiagnosis {
+	pct := rate(retransPkts, dataPkts)
+	fa := strings.EqualFold(strings.TrimSpace(lang), "fa")
+	dirLabel := "download"
+	if strings.EqualFold(strings.TrimSpace(direction), "upload") || strings.EqualFold(strings.TrimSpace(direction), "up") {
+		dirLabel = "upload"
+	}
+	dirFA := "دانلود"
+	if dirLabel == "upload" {
+		dirFA = "آپلود"
+	}
+
+	adequacy := "adequate"
+	reliable := true
+	switch {
+	case dataPkts < 20:
+		adequacy = "insufficient"
+		reliable = false
+	case dataPkts < 50:
+		adequacy = "low"
+		reliable = false
+	case dataPkts < 200:
+		adequacy = "moderate"
+	}
+
+	d := RetransDiagnosis{
+		RetransPct:     pct,
+		SampleAdequacy: adequacy,
+		Reliable:       reliable,
+	}
+
+	if dataPkts < 20 {
+		if fa {
+			d.Summary = fmt.Sprintf("نمونه ناکافی برای قضاوت (%d بسته %s)", dataPkts, dirFA)
+			d.Detail = fmt.Sprintf("نرخ ظاهری ارسال مجدد %.1f%% فقط از %d بسته (%d جریان) به دست آمده و برای تایید محدودسازی یا اختلال کافی نیست.", pct, dataPkts, activeFlows)
+		} else {
+			d.Summary = fmt.Sprintf("Insufficient sample (%d %s packets)", dataPkts, dirLabel)
+			d.Detail = fmt.Sprintf("Apparent %.1f%% retransmission is based on only %d packets (%d active flows) and cannot confirm throttling.", pct, dataPkts, activeFlows)
+		}
+		return d
+	}
+
+	if pct >= 25.0 {
+		d.LikelyVirtualDup = true
+		if fa {
+			if goodputKBps >= 500 {
+				d.Summary = fmt.Sprintf("هشدار نرخ غیرعادی %.1f%% هم‌زمان با سرعت سالم (احتمال تکرار کپچر/NAT)", pct)
+				d.Detail = fmt.Sprintf("در حالی که توان عبوری %s %.0f KB/s ثبت شده، نرخ %.1f%% روی %d بسته اغلب ناشی از کپچر هم‌زمان روی اینترفیس مجازی (docker/veth/bridge) یا بازاستفاده پورت CGNAT است؛ پیش از تغییر تنظیمات، وضعیت واقعی را با تست فعال یا اینترفیس مشخص بررسی کنید.", dirFA, goodputKBps, pct, dataPkts)
+			} else {
+				d.Summary = fmt.Sprintf("ارسال مجدد بسیار بالا %.1f%% (%d بسته %s) — نیاز به بررسی زمینه", pct, dataPkts, dirFA)
+				d.Detail = fmt.Sprintf("نرخ %.1f%% روی %d بسته (%d جریان) می‌تواند نشانه تکرار کپچر در پل‌های شبکه لینوکس (docker/veth/br)، عدم تطابق MTU/MSS یا از دست رفتن شدید بسته باشد؛ تنظیم اینترفیس شنود یا بنچمارک فعال توصیه می‌شود.", pct, dataPkts, activeFlows)
+			}
+		} else {
+			if goodputKBps >= 500 {
+				d.Summary = fmt.Sprintf("Anomalous %.1f%% retransmission with healthy goodput (likely capture/NAT artifact)", pct)
+				d.Detail = fmt.Sprintf("Observed %.1f%% over %d %s packets while sustaining %.0f KB/s points toward virtual bridge packet duplication (docker/veth/br), CGNAT port reuse, or packet reordering rather than severe throttling.", pct, dataPkts, dirLabel, goodputKBps)
+			} else {
+				d.Summary = fmt.Sprintf("Extreme %.1f%% %s retransmission over %d packets", pct, dirLabel, dataPkts)
+				d.Detail = fmt.Sprintf("Observed %.1f%% across %d packets (%d flows) suggests virtual bridge duplication (docker/veth/br), MTU/MSS mismatch, or severe packet loss; verify collector interface binding or run an active benchmark.", pct, dataPkts, activeFlows)
+			}
+		}
+		return d
+	}
+
+	if goodputKBps >= 500 && pct >= 5.0 {
+		if fa {
+			d.Summary = fmt.Sprintf("نوسان ترتیب بسته یا بازآرایی %.1f%% در %s بدون افت محسوس سرعت", pct, dirFA)
+			d.Detail = fmt.Sprintf("سرعت %s در سطح %.0f KB/s پایدار است (%d بسته، %d جریان)؛ این مقدار معمولا ناشی از تغییر ترتیب بسته‌ها (reordering) یا فشار بافر در مسیر است تا مسدودسازی شدید.", dirFA, goodputKBps, dataPkts, activeFlows)
+		} else {
+			d.Summary = fmt.Sprintf("Elevated %.1f%% %s retransmissions alongside healthy %.0f KB/s goodput", pct, dirLabel, goodputKBps)
+			d.Detail = fmt.Sprintf("Traffic sustains %.0f KB/s across %d packets (%d flows), indicating path reordering or bufferbloat rather than hard throttling.", goodputKBps, dataPkts, activeFlows)
+		}
+		return d
+	}
+
+	if !reliable && pct >= 5.0 {
+		if fa {
+			d.Summary = fmt.Sprintf("نرخ اولیه %.1f%% در %s با حجم نمونه کم (%d بسته)", pct, dirFA, dataPkts)
+			d.Detail = fmt.Sprintf("به دلیل حجم پایین نمونه (%d بسته و %d جریان) هنوز قطعی نیست؛ پس از ترافیک بیشتر یا تست فعال قابل استناد است.", dataPkts, activeFlows)
+		} else {
+			d.Summary = fmt.Sprintf("Tentative %.1f%% %s retransmission (low sample: %d packets)", pct, dirLabel, dataPkts)
+			d.Detail = fmt.Sprintf("Sample size (%d packets, %d flows) is modest; wait for additional traffic or run an active test before treating this as confirmed degradation.", dataPkts, activeFlows)
+		}
+		return d
+	}
+
+	if pct >= 8.0 {
+		if fa {
+			d.Summary = fmt.Sprintf("ارسال مجدد قابل توجه %.1f%% در مسیر %s (%d بسته، %d جریان)", pct, dirFA, dataPkts, activeFlows)
+			d.Detail = fmt.Sprintf("شواهد کافی وجود دارد که مسیر %s با ازدحام، تلفات بسته یا محدودسازی صف مواجه است و بر پایداری جریان اثر می‌گذارد.", dirFA)
+		} else {
+			d.Summary = fmt.Sprintf("Elevated %s retransmission %.1f%% (%d packets, %d flows)", dirLabel, pct, dataPkts, activeFlows)
+			d.Detail = fmt.Sprintf("Adequate %s sample indicates real path congestion, packet loss, or traffic shaping affecting flow stability.", dirLabel)
+		}
+		return d
+	}
+
+	if fa {
+		d.Summary = fmt.Sprintf("وضعیت بسته‌های %s در محدوده عادی (%.1f%%)", dirFA, pct)
+		d.Detail = fmt.Sprintf("نرخ ارسال مجدد %s روی %d بسته (%d جریان) نرمال است.", dirFA, dataPkts, activeFlows)
+	} else {
+		d.Summary = fmt.Sprintf("Normal %s packet integrity (%.1f%% retrans)", dirLabel, pct)
+		d.Detail = fmt.Sprintf("%s retransmission rate across %d packets (%d flows) is within healthy range.", dirLabel, dataPkts, activeFlows)
+	}
+	return d
 }
 
 // QualityScore is the normalized 0..100 Direct composite score prioritizing

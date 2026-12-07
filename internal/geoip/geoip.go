@@ -57,7 +57,17 @@ func NewResolver(asnPath, cityPath string) (*Resolver, error) {
 
 // HasData reports whether at least one MMDB file was loaded.
 func (r *Resolver) HasData() bool {
-	return r.asnDB != nil || r.cityDB != nil
+	return r != nil && (r.asnDB != nil || r.cityDB != nil)
+}
+
+// HasASN reports whether the ASN MMDB database is loaded.
+func (r *Resolver) HasASN() bool {
+	return r != nil && r.asnDB != nil
+}
+
+// HasCity reports whether the City MMDB database is loaded.
+func (r *Resolver) HasCity() bool {
+	return r != nil && r.cityDB != nil
 }
 
 // Close releases the MMDB readers.

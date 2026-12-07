@@ -775,11 +775,9 @@ func TestV130ExecutiveLocationsUpDownKernelAndISPFilters(t *testing.T) {
 	}
 	kbRaw, _ := json.Marshal(dashKB)
 	for _, cb := range []string{
-		`"callback_data":"ux:dash"`,
 		`"callback_data":"ux:autopilot"`,
+		`"callback_data":"ux:quality"`,
 		`"callback_data":"ux:infra"`,
-		`"callback_data":"ux:isp"`,
-		`"callback_data":"ux:ops"`,
 		`"callback_data":"ux:settings"`,
 		`"callback_data":"ux:estop:confirm"`,
 	} {
@@ -787,12 +785,12 @@ func TestV130ExecutiveLocationsUpDownKernelAndISPFilters(t *testing.T) {
 			t.Fatalf("simplified main keyboard missing %s: %s", cb, kbRaw)
 		}
 	}
-	if len(dashKB.InlineKeyboard) != 4 {
-		t.Fatalf("simplified main keyboard must have 4 rows (6 primary sections + persistent emergency stop), got %d", len(dashKB.InlineKeyboard))
+	if len(dashKB.InlineKeyboard) != 3 {
+		t.Fatalf("simplified main keyboard must have 3 rows (4 primary sections + persistent emergency stop), got %d", len(dashKB.InlineKeyboard))
 	}
 
 	// Verify moved technical views remain reachable through simplified section keyboards.
-	_, ispKB, err := bot.uxISPView(context.Background())
+	_, ispKB, err := bot.uxQualityView(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

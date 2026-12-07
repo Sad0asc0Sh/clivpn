@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -208,6 +209,7 @@ func (o *Orchestrator) SetMode(mode, actor string) error {
 	if cfgExists {
 		rawAuth = o.cfg.Automation.ControlledAutoAuthorizedBy
 	}
+	cfgPath := strings.TrimSpace(o.configPath)
 	o.mu.Unlock()
 
 	if m == ModeControlledAuto {
@@ -226,27 +228,63 @@ func (o *Orchestrator) SetMode(mode, actor string) error {
 		}
 	}
 
+	var (
+		diskCfg   *config.Config
+		origBytes []byte
+		haveOrig  bool
+	)
+	if cfgPath != "" && config.Exists(cfgPath) {
+		if raw, rerr := os.ReadFile(cfgPath); rerr == nil {
+			origBytes = raw
+			haveOrig = true
+		}
+		loaded, lerr := config.Load(cfgPath)
+		if lerr != nil {
+			return fmt.Errorf("%w: load %s: %s", ErrModePersistenceFailed, cfgPath, orchestration.RedactString(lerr.Error()))
+		}
+		loaded.Automation.Mode = m
+		loaded.Operator.AutomationMode = m
+		if verr := config.Validate(loaded); verr != nil {
+			return fmt.Errorf("%w: validate %s: %s", ErrModePersistenceFailed, cfgPath, orchestration.RedactString(verr.Error()))
+		}
+		diskCfg = loaded
+	}
+
 	actorName := firstNonEmpty(actor, "operator")
+	now := o.now().UTC()
+	var (
+		prevMode string
+		prevDown string
+	)
 	if o.store != nil {
-		prevMode, _ := o.store.Setting(SettingAutomationMode)
-		prevDown, _ := o.store.Setting(SettingAutomationModeDowngrade)
-		if err := o.store.SetSetting(SettingAutomationMode, m); err != nil {
-			return fmt.Errorf("%w: %s", ErrModePersistenceFailed, orchestration.RedactString(err.Error()))
-		}
-		if err := o.store.SetSetting(SettingAutomationModeDowngrade, ""); err != nil {
-			_ = o.store.SetSetting(SettingAutomationMode, prevMode)
-			return fmt.Errorf("%w: %s", ErrModePersistenceFailed, orchestration.RedactString(err.Error()))
-		}
-		if err := o.store.InsertAutomationAuditEvent(storage.AutomationAuditEvent{
+		prevMode, _ = o.store.Setting(SettingAutomationMode)
+		prevDown, _ = o.store.Setting(SettingAutomationModeDowngrade)
+		if err := o.store.SetAutomationModeTx(m, "", storage.AutomationAuditEvent{
 			EventID:   newID("aud"),
 			Actor:     actorName,
 			EventType: "automation_mode_changed",
 			Summary:   fmt.Sprintf("automation mode set to %s by %s", m, actorName),
-			CreatedAt: o.now().UTC(),
+			CreatedAt: now,
 		}); err != nil {
-			_ = o.store.SetSetting(SettingAutomationMode, prevMode)
-			_ = o.store.SetSetting(SettingAutomationModeDowngrade, prevDown)
 			return fmt.Errorf("%w: %s", ErrModePersistenceFailed, orchestration.RedactString(err.Error()))
+		}
+	}
+
+	if diskCfg != nil {
+		if serr := config.Save(cfgPath, diskCfg); serr != nil {
+			if haveOrig {
+				_ = os.WriteFile(cfgPath, origBytes, 0o600)
+			}
+			if o.store != nil {
+				_ = o.store.SetAutomationModeTx(prevMode, prevDown, storage.AutomationAuditEvent{
+					EventID:   newID("aud"),
+					Actor:     actorName,
+					EventType: "automation_mode_rollback",
+					Summary:   fmt.Sprintf("reverted SQLite automation mode after YAML save failure: %s", orchestration.RedactString(serr.Error())),
+					CreatedAt: o.now().UTC(),
+				})
+			}
+			return fmt.Errorf("%w: save %s: %s", ErrModePersistenceFailed, cfgPath, orchestration.RedactString(serr.Error()))
 		}
 	}
 
@@ -254,9 +292,37 @@ func (o *Orchestrator) SetMode(mode, actor string) error {
 	if o.cfg != nil {
 		o.cfg.Automation.Mode = m
 		o.lastRuntimeMode = m
+		if diskCfg != nil {
+			o.cfg.Operator.AutomationMode = m
+			o.yamlMode = m
+			o.operatorMode = m
+		}
 	}
 	o.mu.Unlock()
 	return nil
+}
+
+// SyncModeToConfig resolves YAML/SQLite mode inconsistency safely (never escalating to
+// unauthorized controlled_auto) and aligns both SQLite and the config file when present.
+func (o *Orchestrator) SyncModeToConfig(actor string) (ModeState, error) {
+	ms := o.ModeState()
+	target := ms.EffectiveMode
+	if target == "" {
+		target = ModeShadow
+	}
+	if target == ModeControlledAuto && !ms.Authorized {
+		target = ModeApproval
+	}
+	o.mu.Lock()
+	cfgDisabled := o.cfg != nil && !o.cfg.Automation.Enabled
+	o.mu.Unlock()
+	if target == ModeControlledAuto && cfgDisabled {
+		target = ModeApproval
+	}
+	if err := o.SetMode(target, actor); err != nil {
+		return o.ModeState(), err
+	}
+	return o.ModeState(), nil
 }
 
 // ModeState resolves effective mode, YAML/SQLite consistency, and authorization state fail-closed.
@@ -294,15 +360,15 @@ func (o *Orchestrator) ReconcilePersistedMode() (ModeState, error) {
 	if trimmed != "" {
 		pm, perr := config.ValidateAutomationMode(trimmed)
 		if perr != nil {
-			if serr := o.store.SetSetting(SettingAutomationMode, ModeShadow); serr != nil {
-				return o.ModeState(), fmt.Errorf("%w: %w", ErrModePersistenceFailed, serr)
-			}
-			_ = o.store.SetSetting(SettingAutomationModeDowngrade, "invalid:"+trimmed)
-			o.audit(storage.AutomationAuditEvent{
+			if serr := o.store.SetAutomationModeTx(ModeShadow, "invalid:"+trimmed, storage.AutomationAuditEvent{
+				EventID:   newID("aud"),
 				Actor:     "autopilot",
 				EventType: "automation_mode_downgraded_invalid",
 				Summary:   fmt.Sprintf("invalid persisted automation_mode %q reset to %s", trimmed, ModeShadow),
-			})
+				CreatedAt: o.now().UTC(),
+			}); serr != nil {
+				return o.ModeState(), fmt.Errorf("%w: %w", ErrModePersistenceFailed, serr)
+			}
 		} else if pm == ModeControlledAuto {
 			o.mu.Lock()
 			rawAuth := ""
@@ -311,17 +377,15 @@ func (o *Orchestrator) ReconcilePersistedMode() (ModeState, error) {
 			}
 			o.mu.Unlock()
 			if _, aerr := config.ValidateControlledAutoAuthorizer(rawAuth); aerr != nil {
-				if serr := o.store.SetSetting(SettingAutomationMode, ModeApproval); serr != nil {
-					return o.ModeState(), fmt.Errorf("%w: %w", ErrModePersistenceFailed, serr)
-				}
-				if derr := o.store.SetSetting(SettingAutomationModeDowngrade, "revoked_controlled_auto"); derr != nil {
-					return o.ModeState(), fmt.Errorf("%w: %w", ErrModePersistenceFailed, derr)
-				}
-				o.audit(storage.AutomationAuditEvent{
+				if serr := o.store.SetAutomationModeTx(ModeApproval, "revoked_controlled_auto", storage.AutomationAuditEvent{
+					EventID:   newID("aud"),
 					Actor:     "autopilot",
 					EventType: "automation_mode_downgraded_auth_revoked",
 					Summary:   "persisted controlled_auto downgraded to approval because controlled_auto_authorized_by is missing or invalid",
-				})
+					CreatedAt: o.now().UTC(),
+				}); serr != nil {
+					return o.ModeState(), fmt.Errorf("%w: %w", ErrModePersistenceFailed, serr)
+				}
 				o.mu.Lock()
 				if o.cfg != nil && normalizeMode(o.cfg.Automation.Mode) == ModeControlledAuto {
 					o.cfg.Automation.Mode = ModeApproval
@@ -560,6 +624,11 @@ func (o *Orchestrator) EvaluateObservations(
 		}
 	}
 
+	// Build deterministic recovery plan first so policy context (without allowing AI
+	// to influence eligibility) informs the advisory incident report.
+	inboundProtected, protectionReason := o.inboundProtectionFor(ep)
+	plan := BuildRecoveryPlanWithProtection(autoCfg, dnsCfg, ep, inc, now, inboundProtected, protectionReason)
+
 	// Advisory incident brief (strictly non-authorizing). The AI provider is consulted only
 	// when an episode opens or escalates; a steady episode reuses its last brief so a routine
 	// health check never calls the provider.
@@ -567,23 +636,7 @@ func (o *Orchestrator) EvaluateObservations(
 	if inc.ICMPOnly {
 		icmpReach = false
 	}
-	input := ai.IncidentReportInput{
-		IncidentID:         inc.IncidentID,
-		ServiceID:          ep.ServiceID,
-		Category:           inc.Category,
-		Severity:           inc.Severity,
-		Summary:            inc.Summary,
-		EvidenceRefs:       inc.EvidenceRefs,
-		ObservationCount:   det.ObservationsCount,
-		IndependentSources: det.IndependentSources,
-		ICMPReachable:      &icmpReach,
-		AppHealthy:         inc.ICMPOnly,
-		DNSConsistent:      inc.Category != CatDNSRecordInconsistency && inc.Category != CatDNSResolutionFailure,
-		TLSCertValid:       inc.Category != CatTLSCertFailure,
-		AffectedISPs:       det.AffectedISPs,
-		PolicyMode:         autoCfg.Mode,
-		EvidenceAgeSeconds: int64(maxDurationZero(now.Sub(det.LatestObservedAt)).Seconds()),
-	}
+	input := buildSupervisorIncidentInput(o.store, ep, inc, det, fr, nodeHealth, plan, autoCfg.Mode, now, &icmpReach, inboundProtected, protectionReason)
 	if prev == nil || severityRank(inc.Severity) > severityRank(prev.Severity) {
 		adv := o.advisorReport(ctx, input)
 		inc.AISummary = adv.Summary
@@ -609,6 +662,10 @@ func (o *Orchestrator) EvaluateObservations(
 		if err := o.store.UpsertServiceIncident(inc); err != nil {
 			return res, err
 		}
+		healthStatus := classifyEndpointHealth(inc)
+		if herr := o.store.UpdateServiceEndpointHealth(ep.ServiceID, healthStatus, now); herr != nil {
+			return res, herr
+		}
 		if prev == nil {
 			o.audit(storage.AutomationAuditEvent{
 				IncidentID: inc.IncidentID,
@@ -621,10 +678,6 @@ func (o *Orchestrator) EvaluateObservations(
 	}
 	res.Incident = &inc
 
-	// A fresh deterministic plan is built every cycle so current protections are always
-	// reflected (ALL 11 required fields; AI output is never consulted for eligibility).
-	inboundProtected, protectionReason := o.inboundProtectionFor(ep)
-	plan := BuildRecoveryPlanWithProtection(autoCfg, dnsCfg, ep, inc, now, inboundProtected, protectionReason)
 	plan.AIReviewNote = res.AdvisoryReport.Summary
 	if o.store != nil {
 		last, found, perr := o.store.FindLatestRecoveryPlanForIncident(inc.IncidentID)
@@ -954,6 +1007,11 @@ func (o *Orchestrator) closeRecoveredEpisodes(
 	if err != nil {
 		return err
 	}
+	if ep.ServiceID != "" {
+		if herr := o.store.UpdateServiceEndpointHealth(ep.ServiceID, "healthy", now); herr != nil {
+			return herr
+		}
+	}
 	if resolved > 0 {
 		o.audit(storage.AutomationAuditEvent{
 			ServiceID: ep.ServiceID,
@@ -963,6 +1021,100 @@ func (o *Orchestrator) closeRecoveredEpisodes(
 		})
 	}
 	return nil
+}
+
+func classifyEndpointHealth(inc storage.ServiceIncidentRecord) string {
+	if inc.Category == CatInsufficientEvidence || inc.ICMPOnly {
+		return "unknown"
+	}
+	if inc.Severity == "critical" {
+		switch inc.Category {
+		case CatEndpointUnavailable, CatTLSCertFailure, CatDNSResolutionFailure, CatDNSRecordInconsistency, CatNodeOffline, CatAppHealthFailure:
+			return "down"
+		}
+	}
+	return "degraded"
+}
+
+func buildSupervisorIncidentInput(
+	store *storage.Store,
+	ep storage.ServiceEndpointRecord,
+	inc storage.ServiceIncidentRecord,
+	det DetectionResult,
+	fr *benchmark.FieldReadinessReport,
+	nodeHealth []NodeStatusSnapshot,
+	plan storage.RecoveryPlanRecord,
+	mode string,
+	now time.Time,
+	icmpReach *bool,
+	inboundProtected bool,
+	protectionReason string,
+) ai.IncidentReportInput {
+	in := ai.IncidentReportInput{
+		IncidentID:         inc.IncidentID,
+		ServiceID:          ep.ServiceID,
+		Category:           inc.Category,
+		Severity:           inc.Severity,
+		Summary:            inc.Summary,
+		EvidenceRefs:       inc.EvidenceRefs,
+		ObservationCount:   det.ObservationsCount,
+		IndependentSources: det.IndependentSources,
+		ICMPReachable:      icmpReach,
+		AppHealthy:         inc.ICMPOnly,
+		DNSConsistent:      inc.Category != CatDNSRecordInconsistency && inc.Category != CatDNSResolutionFailure,
+		TLSCertValid:       inc.Category != CatTLSCertFailure,
+		ProposedAction:     plan.ProposedAction,
+		AffectedISPs:       det.AffectedISPs,
+		PolicyMode:         mode,
+		EvidenceAgeSeconds: int64(maxDurationZero(now.Sub(det.LatestObservedAt)).Seconds()),
+	}
+	in.EvidenceQuality = "fresh"
+	if inc.Category == CatInsufficientEvidence || det.ObservationsCount == 0 {
+		in.EvidenceQuality = "insufficient"
+	} else if in.EvidenceAgeSeconds > 300 {
+		in.EvidenceQuality = "stale"
+	}
+	if len(nodeHealth) > 0 {
+		online := 0
+		for _, n := range nodeHealth {
+			if n.Online {
+				online++
+			}
+		}
+		in.ResourceUtilization = fmt.Sprintf("%d/%d nodes online", online, len(nodeHealth))
+	}
+	if inboundProtected {
+		in.ExplicitLimitations = append(in.ExplicitLimitations, "protected_inbound:"+protectionReason)
+	}
+	if fr != nil && !fr.AnyISPFieldVerified {
+		in.ExplicitLimitations = append(in.ExplicitLimitations, "zero_field_isp_agents_verified")
+	}
+	if store != nil {
+		if hist, err := store.ListServiceIncidents(ep.ServiceID, 30); err == nil {
+			for _, h := range hist {
+				if h.Category == inc.Category {
+					in.HistoricalFaultCount++
+				}
+			}
+		}
+		if ops, err := store.ListAutomationOperations(ep.ServiceID, 5); err == nil {
+			for idx, op := range ops {
+				if idx == 0 {
+					in.OperationStatus = op.Status
+					in.RollbackVerified = op.RollbackVerified
+				}
+				in.PreviousRecoveries = append(in.PreviousRecoveries, fmt.Sprintf("%s:%s(rollback_verified=%v)", op.Action, op.Status, op.RollbackVerified))
+			}
+		}
+		if invs, err := store.ListCoreInventory(); err == nil {
+			for _, c := range invs {
+				if c.Available {
+					in.KnownCapabilities = append(in.KnownCapabilities, fmt.Sprintf("%s:%s", c.ComponentName, c.Version))
+				}
+			}
+		}
+	}
+	return in
 }
 
 func severityRank(severity string) int {

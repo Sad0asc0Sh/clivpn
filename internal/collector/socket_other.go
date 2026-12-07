@@ -13,3 +13,7 @@ type packetSocket interface {
 func openSocket(ports []uint16) (packetSocket, error) {
 	return nil, errors.New("the passive AF_PACKET collector requires Linux")
 }
+
+func openSocketWithInterface(ports []uint16, ifaceName string) (packetSocket, error) {
+	return openSocket(ports)
+}

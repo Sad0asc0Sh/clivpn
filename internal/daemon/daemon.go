@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"clivpn/internal/automation"
 	"clivpn/internal/benchmark/evidence"
 	"clivpn/internal/benchmark/scheduler"
+	"clivpn/internal/capability"
 	"clivpn/internal/collector"
 	"clivpn/internal/config"
 	"clivpn/internal/dashboard"
@@ -146,7 +148,7 @@ func PanelExternalURL(cfg *config.Config) string {
 // RunPanel runs the master-panel daemon. The optional version is displayed in
 // the Telegram dashboard and defaults to the current release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.9.1"
+	panelVersion := "v1.9.2"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}
@@ -247,6 +249,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	if cfg.Panel.LocalCollect {
 		inbs, _ := store.Inbounds()
 		col = collector.New(nodeID, resolver, metasFor(inbs, nodeID))
+		col.SetInterface(cfg.Collector.Interface)
 		col.SetCountryFilter(cfg.Collector.TargetCountries, cfg.Collector.IncludeAllCountries)
 		col.OnFlush = func(buckets []collector.BucketSnapshot, events []collector.ProbeEvent, st collector.Stats) {
 			_ = store.MergeBuckets(toStorageBuckets(buckets))
@@ -310,11 +313,28 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 
 	// NewRuntime attaches the shared remediation and benchmark pause hooks to orch.
 
-	// Startup reconciliation only runs while the operator keeps DNS management enabled.
+	// Startup reconciliation and stuck-outbox recovery on panel boot.
 	if cfg.Automation.Enabled && cfg.DNSManager.Enabled && rt.DNS != nil {
 		if rerr := orch.Reconcile(ctx); rerr != nil {
 			fmt.Fprintf(os.Stderr, "warning: automation startup reconciliation: %v\n", rerr)
 		}
+	}
+	if cfg.N8N.Enabled {
+		if nRec, rerr := store.RecoverStuckOutbox(time.Now().UTC(), 5*time.Minute); rerr != nil {
+			fmt.Fprintf(os.Stderr, "warning: outbox startup recovery: %v\n", rerr)
+		} else if nRec > 0 {
+			fmt.Fprintf(os.Stderr, "recovered %d stuck n8n outbox dispatch(es)\n", nRec)
+		}
+	}
+	if cfg.Automation.Enabled {
+		go func() {
+			if _, aerr := orch.RunCycle(ctx); aerr != nil {
+				fmt.Fprintf(os.Stderr, "startup automation cycle: %s\n", orchestration.RedactString(aerr.Error()))
+			}
+		}()
+	}
+	if cfg.Capability.Enabled {
+		go runStartupCapabilityDiscovery(ctx, cfg, store, mcpClient)
 	}
 
 	if rt.N8N != nil && cfg.N8N.Enabled && strings.TrimSpace(cfg.N8N.CallbackListen) != "" {
@@ -342,10 +362,16 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		botCfg := tgbot.FromConfig(cfg)
 		botCfg.Version = panelVersion
 		bot, botErr := tgbot.New(botCfg, tgbot.Dependencies{
-			Store:            store,
-			Remediation:      recoveryEngine,
-			Advisor:          advisor,
-			AIInput:          func() (ai.Input, error) { return BuildAIInput(store, time.Hour), nil },
+			Store:       store,
+			Remediation: recoveryEngine,
+			Advisor:     advisor,
+			AIInput: func() (ai.Input, error) {
+				obj, _ := store.Setting("operator_performance_objective")
+				if strings.TrimSpace(obj) == "" {
+					obj = cfg.Objective()
+				}
+				return automation.BuildAIInput(store, time.Hour, obj), nil
+			},
 			Dashboard:        func(ctx context.Context) dashboard.Model { return rt.BuildDashboard(ctx, panelVersion) },
 			Objective:        cfg.Objective(),
 			BenchmarkConfig:  cfg.Benchmark,
@@ -360,12 +386,20 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			Readiness:        rt.Readiness,
 			ConfigPath:       cfgPath,
 			AIConfig:         cfg.AI,
+			SubProxyConfig:   cfg.SubProxy,
 			Notifications:    cfg.OperatorSettings().Notifications,
-			Doctor:           func(ctx context.Context) []doctor.Check { return doctor.Run(ctx, cfg) },
+			Doctor:           func(ctx context.Context) []doctor.Check { return doctor.RunWithStore(ctx, cfg, store, cfgPath) },
 			Sync:             syncNow,
 			MCPStatus: func(ctx context.Context) string {
 				if _, err := mcpClient.Initialize(ctx); err != nil {
-					return "disabled"
+					switch {
+					case errors.Is(err, mcp.ErrDisabled):
+						return "disabled"
+					case errors.Is(err, mcp.ErrUnauthorized):
+						return "unauthorized"
+					default:
+						return "error"
+					}
 				}
 				return "enabled"
 			},
@@ -411,6 +445,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	}
 	if cfg.Automation.RetentionDays > 0 {
 		_ = store.PruneMilestone5(cfg.Automation.RetentionDays, time.Now().UTC())
+		_ = store.PruneMilestone6(cfg.Automation.RetentionDays, time.Now().UTC())
 	}
 	_, _ = store.RecoverInterruptedLabJobs(time.Now().UTC())
 
@@ -439,7 +474,9 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			}
 		case <-outboxTick.C:
 			if rt.N8N != nil && cfg.N8N.Enabled {
-				_, _, _, _ = rt.N8N.ProcessOutboxOnce(ctx, 10)
+				if _, _, _, oerr := rt.N8N.ProcessOutboxOnce(ctx, 10); oerr != nil {
+					fmt.Fprintf(os.Stderr, "n8n outbox dispatch: %s\n", orchestration.RedactString(oerr.Error()))
+				}
 			}
 		case <-analyzeTick.C:
 			RunAnalysis(store, az, notifier)
@@ -473,6 +510,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			}
 			if cfg.Automation.RetentionDays > 0 {
 				_ = store.PruneMilestone5(cfg.Automation.RetentionDays, time.Now().UTC())
+				_ = store.PruneMilestone6(cfg.Automation.RetentionDays, time.Now().UTC())
 			}
 		}
 	}
@@ -496,6 +534,7 @@ func RunNode(ctx context.Context, cfg *config.Config) error {
 		})
 	}
 	col := collector.New(cfg.Node.NodeID, resolver, metas)
+	col.SetInterface(cfg.Collector.Interface)
 	col.SetCountryFilter(cfg.Collector.TargetCountries, cfg.Collector.IncludeAllCountries)
 
 	var mu sync.Mutex
@@ -596,27 +635,176 @@ func toStorageEvents(es []collector.ProbeEvent) []storage.ProbeEvent {
 }
 
 // BuildAIInput assembles the anonymized aggregated snapshot for the AI advisor
-// using the unified automation snapshot builder.
+// using the unified automation snapshot builder and active objective setting.
 func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
-	return automation.BuildAIInput(store, since, "")
+	obj := ""
+	if store != nil {
+		obj, _ = store.Setting("operator_performance_objective")
+	}
+	return automation.BuildAIInput(store, since, obj)
 }
 
-// RunAIDigest queries the shared advisor and delivers the analysis to alert channels. The
-// advisor's request budget applies; an exhausted or failing provider only skips the digest.
+// RunAIDigest queries the shared advisor and delivers the analysis (or deterministic
+// fallback brief) to alert channels inside the configured request budget.
 func RunAIDigest(ctx context.Context, advisor *ai.Advisor, store *storage.Store, notifier *notify.Notifier) {
 	if advisor == nil {
 		return
 	}
-	text, err := advisor.Analyze(ctx, BuildAIInput(store, time.Hour))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "ai digest: %v\n", err)
+	res := advisor.AnalyzeOrFallback(ctx, BuildAIInput(store, 24*time.Hour))
+	if strings.TrimSpace(res.Text) == "" {
 		return
 	}
-	for _, r := range notifier.SendText(text) {
+	for _, r := range notifier.SendText(res.Text) {
 		if !r.OK {
 			fmt.Fprintf(os.Stderr, "ai digest delivery %s: status=%d err=%v\n", r.Channel, r.StatusCode, r.Err)
 		}
 	}
+}
+
+type daemonPanelReader struct {
+	cfg *config.Config
+	mc  *mcp.Client
+}
+
+func (r daemonPanelReader) ReadPanelMetadata(ctx context.Context) (capability.PanelSnapshotMeta, error) {
+	meta := capability.PanelSnapshotMeta{PanelName: "3x-ui", PanelVersion: "unknown"}
+	if r.cfg == nil || strings.TrimSpace(r.cfg.Panel.XUIURL) == "" {
+		meta.Detail = "panel.xui_url_unconfigured"
+		return meta, nil
+	}
+	xc, err := xui.NewClient(r.cfg.Panel.XUIURL, r.cfg.Panel.APIToken, r.cfg.Panel.Username, r.cfg.Panel.Password)
+	if err != nil {
+		return meta, err
+	}
+	if err := xc.Login(); err != nil {
+		return meta, err
+	}
+	inbs, err := xc.ListInbounds()
+	if err != nil {
+		return meta, err
+	}
+	meta.Available = true
+	for _, inb := range inbs {
+		meta.Inbounds = append(meta.Inbounds, capability.PanelInboundMeta{
+			NodeID:    r.cfg.Panel.NodeID,
+			InboundID: inb.ID,
+			Protocol:  inb.Protocol,
+			Transport: inb.Transport,
+			Security:  inb.Security,
+		})
+	}
+	if r.mc != nil {
+		if initRes, merr := r.mc.Initialize(ctx); merr == nil {
+			if sv, ok := initRes.ServerInfo["version"].(string); ok && strings.TrimSpace(sv) != "" {
+				meta.PanelVersion = strings.TrimSpace(sv)
+			}
+			if tools, terr := r.mc.ListTools(ctx); terr == nil {
+				for _, t := range tools {
+					meta.MCPToolNames = append(meta.MCPToolNames, t.Name)
+				}
+			}
+		}
+	}
+	return meta, nil
+}
+
+func runStartupCapabilityDiscovery(ctx context.Context, cfg *config.Config, store *storage.Store, mc *mcp.Client) {
+	if cfg == nil || store == nil {
+		return
+	}
+	now := time.Now().UTC()
+	if invs, err := store.ListCoreInventory(); err == nil && len(invs) > 0 {
+		for _, inv := range invs {
+			if inv.Available && !inv.ExpiresAt.IsZero() && now.Before(inv.ExpiresAt) {
+				return
+			}
+		}
+	}
+	timeout := time.Duration(cfg.Capability.DiscoveryTimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cacheTTL := time.Duration(cfg.Capability.CacheTTLHours) * time.Hour
+	if cacheTTL <= 0 {
+		cacheTTL = 24 * time.Hour
+	}
+
+	reg := capability.DefaultRegistry(now)
+	saveInv := func(inv capability.CoreInventory) {
+		reg.AddInventory(inv)
+		_ = store.UpsertCoreInventory(storage.CoreInventoryRecord{
+			InventoryID:        inv.InventoryID,
+			ComponentKind:      inv.ComponentKind,
+			CoreFamily:         string(inv.CoreFamily),
+			ComponentName:      inv.ComponentName,
+			Version:            inv.Version,
+			BinaryPath:         inv.BinaryPath,
+			BinarySHA256:       inv.BinarySHA256,
+			DigestVerified:     inv.DigestVerified,
+			PanelVersion:       inv.PanelVersion,
+			ClientVersion:      inv.ClientVersion,
+			ExposedProtocols:   inv.ExposedProtocols,
+			ExposedTransports:  inv.ExposedTransports,
+			ExposedMCPTools:    inv.ExposedMCPTools,
+			EvidenceSource:     string(inv.EvidenceSource),
+			VerificationMethod: inv.VerificationMethod,
+			Confidence:         inv.Confidence,
+			Available:          inv.Available,
+			UnavailableReason:  inv.UnavailableReason,
+			DiscoveredAt:       inv.DiscoveredAt,
+			ExpiresAt:          inv.ExpiresAt,
+		})
+	}
+
+	for _, spec := range []capability.BinarySpec{
+		{CoreFamily: capability.CoreXray, Path: cfg.Capability.XrayBinaryPath, ExpectedSHA256: cfg.Capability.XrayExpectedSHA256},
+		{CoreFamily: capability.CoreSingBox, Path: cfg.Capability.SingBoxBinaryPath, ExpectedSHA256: cfg.Capability.SingBoxExpectedSHA256},
+	} {
+		if strings.TrimSpace(spec.Path) == "" {
+			continue
+		}
+		if inv, err := capability.DiscoverBinaryWithTTL(dctx, spec, timeout, cacheTTL, now); err == nil {
+			saveInv(inv)
+		}
+	}
+	if panelInv, err := capability.DiscoverPanelWithTTL(dctx, daemonPanelReader{cfg: cfg, mc: mc}, cacheTTL, now); err == nil {
+		saveInv(panelInv)
+	}
+	for _, def := range reg.ListDefinitions() {
+		defJSON, _ := json.Marshal(def)
+		_ = store.UpsertCapabilityDefinition(storage.CapabilityDefinitionRecord{
+			CapabilityID:       def.CapabilityID,
+			SchemaVersion:      def.SchemaVersion,
+			CoreFamily:         string(def.CoreFamily),
+			MinCoreVersion:     def.MinCoreVersion,
+			MaxCoreVersion:     def.MaxCoreVersion,
+			Protocol:           string(def.Protocol),
+			Transport:          string(def.Transport),
+			SpecState:          string(def.SpecState),
+			DeprecatedSince:    def.DeprecatedSince,
+			DeprecationNote:    def.DeprecationNote,
+			ClientMinVersion:   def.ClientMinVersion,
+			PayloadJSON:        string(defJSON),
+			EvidenceSource:     string(def.EvidenceSource),
+			VerificationMethod: def.VerificationMethod,
+			Confidence:         def.Confidence,
+			DiscoveredAt:       def.DiscoveredAt,
+			ExpiresAt:          def.ExpiresAt,
+			DigestSHA256:       def.DigestSHA256,
+		})
+	}
+	rev := reg.BuildRevision(now)
+	_ = store.SaveCapabilityRegistryRevision(storage.CapabilityRegistryRevisionRecord{
+		RevisionID:       rev.RevisionID,
+		SchemaVersion:    rev.SchemaVersion,
+		DefinitionCount:  rev.DefinitionCount,
+		InventoryCount:   rev.InventoryCount,
+		ObservationCount: rev.ObservationCount,
+		DigestSHA256:     rev.DigestSHA256,
+		GeneratedAt:      rev.GeneratedAt,
+	})
 }
 
 // refreshUpdateCache queries the latest GitHub release (best effort) and

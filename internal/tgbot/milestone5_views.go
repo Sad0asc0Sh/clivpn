@@ -43,8 +43,8 @@ func milestone5MenuKeyboard(lang string, state automation.SafetyState) *InlineKe
 
 func milestone5BackKeyboard(lang, refresh string) *InlineKeyboardMarkup {
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
-		{button(localized(lang, "🤖 مرکز اتوماسیون", "🤖 Automation Center"), "auto:menu"), button(localized(lang, "♻️ بروزرسانی", "♻️ Refresh"), refresh)},
-		{button(localized(lang, "🏠 منوی اصلی", "🏠 Main Menu"), "menu")},
+		{button(localized(lang, "🤖 اتوپایلت هوشمند", "🤖 Smart Autopilot"), "ux:autopilot"), button(localized(lang, "♻️ بروزرسانی", "♻️ Refresh"), refresh)},
+		{button(localized(lang, "🏠 بازگشت به داشبورد", "🏠 Dashboard"), "ux:dash")},
 	}}
 }
 
@@ -68,6 +68,25 @@ func (b *Bot) handleMilestone5Callback(ctx context.Context, chatID int64, messag
 		text, keyboard, err = b.autoN8NView(ctx)
 	case data == "auto:mode":
 		text, keyboard, err = b.autoModeView(ctx)
+	case data == "auto:syncmode":
+		if syncer, ok := b.deps.Automation.(interface {
+			SyncModeToConfig(string) (automation.ModeState, error)
+		}); ok {
+			ms, serr := syncer.SyncModeToConfig(actor)
+			if serr != nil {
+				notice := "⚠️ " + html.EscapeString(localizeAutomationError(b.cfg.Language, serr))
+				text, keyboard, err = b.autoModeViewWithNotice(ctx, notice)
+			} else {
+				notice := localized(b.cfg.Language,
+					fmt.Sprintf("✅ حالت پیکربندی و پایگاه‌داده روی <code>%s</code> همگام شد.", html.EscapeString(ms.EffectiveMode)),
+					fmt.Sprintf("✅ Config and SQLite mode synchronized to <code>%s</code>.", html.EscapeString(ms.EffectiveMode)))
+				text, keyboard, err = b.autoModeViewWithNotice(ctx, notice)
+			}
+		} else {
+			text, keyboard, err = b.autoModeViewWithNotice(ctx, localized(b.cfg.Language,
+				"⚠️ همگام‌سازی خودکار حالت در این کنترل‌کننده پشتیبانی نمی‌شود؛ دستور <code>clivpn settings set --mode ...</code> را اجرا کنید.",
+				"⚠️ Direct mode sync is unavailable on this controller; run <code>clivpn settings set --mode ...</code>."))
+		}
 	case strings.HasPrefix(data, "auto:modeinfo:"):
 		target := strings.TrimPrefix(data, "auto:modeinfo:")
 		text, keyboard, err = b.autoModeInfoView(ctx, target)
@@ -274,8 +293,8 @@ func (b *Bot) autoMenuView(ctx context.Context) (string, *InlineKeyboardMarkup, 
 	fmt.Fprintf(&sb, "<b>🤖 مرکز اتوماسیون، بازیابی سرویس و DNS (%s)</b>\n\n", html.EscapeString(nonEmptyStr(b.cfg.Version, defaultVersion)))
 	fmt.Fprintf(&sb, "• حالت سیاست: <code>%s</code> | آمادگی: <b>%s</b> | DNS: <code>%s</code>\n",
 		html.EscapeString(mode), html.EscapeString(readinessStateLabelFA(rep.OverallState)), html.EscapeString(nonEmptyStr(b.deps.DNSConfig.Provider, "disabled")))
-	fmt.Fprintf(&sb, "• توقف سراسری: <code>%v</code> | توقف DNS: <code>%v</code> | توقف n8n: <code>%v</code>\n",
-		state.GlobalPaused, state.DNSPaused, state.N8NPaused)
+	fmt.Fprintf(&sb, "• توقف سراسری: <b>%s</b> | توقف DNS: <b>%s</b> | توقف n8n: <b>%s</b>\n",
+		localizeYesNo(b.cfg.Language, state.GlobalPaused), localizeYesNo(b.cfg.Language, state.DNSPaused), localizeYesNo(b.cfg.Language, state.N8NPaused))
 	fmt.Fprintf(&sb, "• حوادث باز: <b>%d</b> | طرح‌های در انتظار تایید: <b>%d</b> | عملیات فعال: <b>%d</b>\n",
 		state.OpenIncidents, state.PendingPlans, state.ActiveOperations)
 	if rep.Mode.AuthorizationRevoked || rep.Mode.Mismatch {
@@ -377,9 +396,9 @@ func (b *Bot) autoDNSView(_ context.Context) (string, *InlineKeyboardMarkup, err
 		sb.WriteString("سرویس مدیریت‌شده‌ای در رجیستری ثبت نشده است.\n")
 	} else {
 		for _, ep := range eps {
-			fmt.Fprintf(&sb, "• <b>%s</b> (<code>%s</code> -> <code>%s</code>)\n  مالکیت: <code>%v</code> | گواهی سازگار: <code>%v</code> | فریز: <code>%v</code>\n",
+			fmt.Fprintf(&sb, "• <b>%s</b> (<code>%s</code> -> <code>%s</code>)\n  مالکیت: <b>%s</b> | گواهی سازگار: <b>%s</b> | فریز: <b>%s</b>\n",
 				html.EscapeString(ep.ServiceID), html.EscapeString(ep.RecordName), html.EscapeString(ep.CurrentDestination),
-				ep.OwnershipVerified, ep.CertCompatible, ep.Frozen)
+				localizeYesNo(b.cfg.Language, ep.OwnershipVerified), localizeYesNo(b.cfg.Language, ep.CertCompatible), localizeYesNo(b.cfg.Language, ep.Frozen))
 			if len(rows) < 4 {
 				if ep.Frozen {
 					rows = append(rows, []InlineKeyboardButton{button("🔥 رفع فریز "+ep.ServiceID, "auto:unfreeze:"+ep.ServiceID)})
@@ -413,7 +432,8 @@ func (b *Bot) autoN8NView(ctx context.Context) (string, *InlineKeyboardMarkup, e
 	obx, _ := b.deps.Store.ListOutbox(8)
 	var sb strings.Builder
 	sb.WriteString("<b>🔗 وضعیت یکپارچه‌سازی n8n خودمیزبان</b>\n")
-	fmt.Fprintf(&sb, "• فعال: <code>%v</code> | متوقف: <code>%v</code> | دسترس‌پذیر: <code>%v</code>\n", h.Enabled, h.Paused, h.Reachable)
+	fmt.Fprintf(&sb, "• فعال: <b>%s</b> | متوقف: <b>%s</b> | دسترس‌پذیر: <b>%s</b>\n",
+		localizeYesNo(b.cfg.Language, h.Enabled), localizeYesNo(b.cfg.Language, h.Paused), localizeYesNo(b.cfg.Language, h.Reachable))
 	fmt.Fprintf(&sb, "• صف Outbox: <b>%d</b> | ناموفق دائمی: <b>%d</b>\n\n", len(obx), h.OutboxDeadLetter)
 	for _, w := range execs {
 		fmt.Fprintf(&sb, "• <code>%s</code> | %s | <b>%s</b>\n",
@@ -621,8 +641,15 @@ func (b *Bot) autoModeViewWithNotice(ctx context.Context, notice string) (string
 	rows := [][]InlineKeyboardButton{
 		{modeBtn(automation.ModeMonitor, "👁️ monitor"), modeBtn(automation.ModeShadow, "🌒 shadow")},
 		{modeBtn(automation.ModeApproval, "✋ approval"), caBtn},
-		{button(localized(b.cfg.Language, "🔙 بازگشت به اتوپایلت", "🔙 Back to Autopilot"), "ux:autopilot"), button(localized(b.cfg.Language, "♻️ بروزرسانی", "♻️ Refresh"), "auto:mode")},
 	}
+	if rep.Mode.Mismatch {
+		rows = append(rows, []InlineKeyboardButton{
+			button(localized(b.cfg.Language, "🔄 همگام‌سازی حالت فایل و دیتابیس", "🔄 Sync YAML & DB Mode"), "auto:syncmode"),
+		})
+	}
+	rows = append(rows, []InlineKeyboardButton{
+		button(localized(b.cfg.Language, "🔙 بازگشت به اتوپایلت", "🔙 Back to Autopilot"), "ux:autopilot"), button(localized(b.cfg.Language, "♻️ بروزرسانی", "♻️ Refresh"), "auto:mode"),
+	})
 	rows = append(rows, b.uxSectionNavRows(ctx)...)
 	return sb.String(), &InlineKeyboardMarkup{InlineKeyboard: rows}, nil
 }

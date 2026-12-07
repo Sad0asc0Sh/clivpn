@@ -3,6 +3,7 @@ package collector
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,7 @@ type Collector struct {
 	mu    sync.Mutex
 	metas []InboundMeta
 	sock  packetSocket
+	iface string
 
 	packets atomic.Uint64
 }
@@ -47,6 +49,14 @@ func New(nodeID string, resolver *geoip.Resolver, metas []InboundMeta) *Collecto
 	}
 	c.tracker = NewFlowTracker(metas, resolver.Resolve, probes)
 	return c
+}
+
+// SetInterface configures an optional network interface name to bind the
+// passive raw socket onto instead of listening across all interfaces.
+func (c *Collector) SetInterface(iface string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.iface = strings.TrimSpace(iface)
 }
 
 // SetCountryFilter enables target-country isolation on the flow tracker.
@@ -82,7 +92,12 @@ func portsOf(metas []InboundMeta) []uint16 {
 
 // Run opens the AF_PACKET socket and processes packets until ctx is done.
 func (c *Collector) Run(ctx context.Context) error {
-	sock, err := openSocket(portsOf(c.metas))
+	c.mu.Lock()
+	metas := make([]InboundMeta, len(c.metas))
+	copy(metas, c.metas)
+	iface := c.iface
+	c.mu.Unlock()
+	sock, err := openSocketWithInterface(portsOf(metas), iface)
 	if err != nil {
 		return fmt.Errorf("passive collector: %w", err)
 	}

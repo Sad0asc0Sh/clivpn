@@ -586,6 +586,17 @@ func (s *Store) GetServiceEndpoint(serviceID string) (ServiceEndpointRecord, err
 	return scanServiceEndpoint(row)
 }
 
+// UpdateServiceEndpointHealth updates observed service endpoint health without mutating ownership or configuration.
+func (s *Store) UpdateServiceEndpointHealth(serviceID, healthStatus string, verifiedAt time.Time) error {
+	if strings.TrimSpace(serviceID) == "" {
+		return errors.New("service_id is required")
+	}
+	ts := unixOrZero(verifiedAt)
+	_, err := s.db.Exec(`UPDATE service_endpoints SET health_status=?, last_verified_at=?, updated_at=? WHERE service_id=?`,
+		firstNonEmptyStr(healthStatus, "unknown"), ts, ts, strings.TrimSpace(serviceID))
+	return err
+}
+
 func (s *Store) ListServiceEndpoints() ([]ServiceEndpointRecord, error) {
 	rows, err := s.db.Query(`SELECT service_id,display_name,node_id,inbound_id,dns_zone,record_id,record_name,record_type,
 		current_destination,approved_backups_json,approved_alternates_json,cert_sni,cert_valid_until,cert_compatible,
@@ -1385,6 +1396,21 @@ func (s *Store) UpdateOutboxStatus(outboxID, status string, retryCount int, next
 	_, err := s.db.Exec(`UPDATE automation_outbox SET status=?, retry_count=?, next_attempt_at=?, last_error=?, updated_at=? WHERE outbox_id=?`,
 		status, retryCount, unixOrZero(nextAttemptAt), lastError, unixOrZero(now), outboxID)
 	return err
+}
+
+// RecoverStuckOutbox returns outbox rows left in 'sending' after a crash back to 'queued' once staleAfter has elapsed.
+func (s *Store) RecoverStuckOutbox(now time.Time, staleAfter time.Duration) (int64, error) {
+	if staleAfter <= 0 {
+		staleAfter = 5 * time.Minute
+	}
+	cutoff := now.Add(-staleAfter).Unix()
+	nowUnix := unixOrZero(now)
+	res, err := s.db.Exec(`UPDATE automation_outbox SET status='queued', next_attempt_at=?, updated_at=? WHERE status='sending' AND updated_at<=?`,
+		nowUnix, nowUnix, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (s *Store) ListOutbox(limit int) ([]AutomationOutboxRecord, error) {

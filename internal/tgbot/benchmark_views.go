@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"sort"
 	"strings"
 	"time"
 
@@ -30,7 +31,7 @@ func benchmarkSubmenuKeyboard(language string) *InlineKeyboardMarkup {
 		{button("⬇️⬆️ کیفیت دانلود و آپلود", "bench:speed"), button("🎮 کیفیت Gaming", "bench:gaming")},
 		{button("🛡️ اعتبار داده‌ها", "bench:validity"), button("📜 تاریخچه آزمایش‌ها", "bench:history")},
 		{button("📊 مصرف منابع آزمایش‌ها", "bench:resources"), button("🛑 توقف آزمایش‌های فعال", "bench:stop_confirm")},
-		{button("🧬 رجیستری و آزمایشگاه (M3)", "m3:menu")},
+		{button("🧬 قابلیت‌ها و آزمایشگاه", "m3:menu")},
 		{button("🏠 منوی اصلی", "menu")},
 	}}
 }
@@ -100,19 +101,19 @@ func (b *Bot) benchMenuView(_ context.Context) (string, *InlineKeyboardMarkup, e
 	activeJobs, _ := b.deps.Store.ActiveBenchmarkJobs()
 	var sb strings.Builder
 	if b.cfg.Language == "en" {
-		sb.WriteString("<b>🧪 CLIVPN AIO Measurement Foundation (Shadow Mode)</b>\n\n")
-		fmt.Fprintf(&sb, "Benchmark subsystem enabled: <code>%v</code> | Scheduler: <code>%v</code>\n",
-			b.deps.BenchmarkConfig.Enabled, b.deps.BenchmarkConfig.Scheduler.Enabled)
-		fmt.Fprintf(&sb, "Paused: <code>%v</code> | Registered agents: <b>%d</b> | Active jobs: <b>%d</b>\n",
-			paused, len(agents), len(activeJobs))
-		sb.WriteString("Production auto-apply: <code>false</code> (read-only evidence only)\n")
+		sb.WriteString("<b>🧪 CLIVPN Active Measurement Foundation (Read-Only)</b>\n\n")
+		fmt.Fprintf(&sb, "Benchmark subsystem enabled: <b>%s</b> | Scheduler: <b>%s</b>\n",
+			localizeYesNo("en", b.deps.BenchmarkConfig.Enabled), localizeYesNo("en", b.deps.BenchmarkConfig.Scheduler.Enabled))
+		fmt.Fprintf(&sb, "Paused: <b>%s</b> | Registered agents: <b>%d</b> | Active jobs: <b>%d</b>\n",
+			localizeYesNo("en", paused), len(agents), len(activeJobs))
+		sb.WriteString("Production auto-apply: <b>no</b> (read-only evidence only)\n")
 	} else {
-		sb.WriteString("<b>🧪 سامانه اندازه‌گیری هوشمند AIO (حالت فقط‌خواندنی Shadow)</b>\n\n")
-		fmt.Fprintf(&sb, "زیرسیستم آزمایش: <code>%v</code> | زمان‌بند خودکار: <code>%v</code>\n",
-			b.deps.BenchmarkConfig.Enabled, b.deps.BenchmarkConfig.Scheduler.Enabled)
-		fmt.Fprintf(&sb, "توقف دستی (Pause): <code>%v</code> | آزمایشگرهای ثبت‌شده: <b>%d</b> | کارهای فعال: <b>%d</b>\n",
-			paused, len(agents), len(activeJobs))
-		sb.WriteString("تغییر خودکار اینباندهای تولیدی: <code>false</code> (صرفاً جمع‌آوری شواهد)\n")
+		sb.WriteString("<b>🧪 سامانه اندازه‌گیری هوشمند (حالت فقط‌خواندنی)</b>\n\n")
+		fmt.Fprintf(&sb, "زیرسیستم آزمایش فعال: <b>%s</b> | زمان‌بند خودکار: <b>%s</b>\n",
+			localizeYesNo("fa", b.deps.BenchmarkConfig.Enabled), localizeYesNo("fa", b.deps.BenchmarkConfig.Scheduler.Enabled))
+		fmt.Fprintf(&sb, "توقف دستی: <b>%s</b> | آزمایشگرهای ثبت‌شده: <b>%d</b> | کارهای فعال: <b>%d</b>\n",
+			localizeYesNo("fa", paused), len(agents), len(activeJobs))
+		sb.WriteString("تغییر خودکار اینباندهای تولیدی: <b>خیر</b> (صرفاً جمع‌آوری شواهد)\n")
 	}
 	return sb.String(), benchmarkSubmenuKeyboard(b.cfg.Language), nil
 }
@@ -129,8 +130,8 @@ func (b *Bot) benchAgentsView(_ context.Context) (string, *InlineKeyboardMarkup,
 	var sb strings.Builder
 	sb.WriteString("<b>🤖 وضعیت آزمایشگرها</b>\n\n")
 	if len(agents) == 0 {
-		sb.WriteString("هیچ آزمایشگر (Benchmark Agent) ثبت نشده است.\n")
-		sb.WriteString("وضعیت پوشش اپراتورهای واقعی: <code>INSUFFICIENT_EVIDENCE</code>\n")
+		sb.WriteString("هیچ آزمایشگر میدانی (Benchmark Agent) ثبت نشده است.\n")
+		sb.WriteString("وضعیت پوشش اپراتورهای واقعی: " + missingMeasurementFA + "\n")
 		return sb.String(), benchmarkBackKeyboard(b.cfg.Language, "bench:agents"), nil
 	}
 	for _, a := range agents {
@@ -140,14 +141,14 @@ func (b *Bot) benchAgentsView(_ context.Context) (string, *InlineKeyboardMarkup,
 		}
 		obsISP := a.ObservedISP
 		if obsISP == "" {
-			obsISP = "unknown"
+			obsISP = "نامشخص"
 		}
 		fmt.Fprintf(&sb, "• <code>%s</code> (%s) — <b>%s</b>\n",
 			html.EscapeString(a.AgentID), html.EscapeString(a.Name), html.EscapeString(a.EnrollmentStatus))
 		fmt.Fprintf(&sb, "  ISP موردانتظار: %s | ISP مشاهده‌شده: %s (AS%d)\n",
 			html.EscapeString(a.ExpectedISP), html.EscapeString(obsISP), a.ObservedASN)
-		fmt.Fprintf(&sb, "  دسترسی: <code>%s</code> (تاییدشده=%v) | منطقه: %s | آخرین تپش: %s\n",
-			html.EscapeString(a.AccessType), a.AccessTypeVerified, html.EscapeString(a.Region), hb)
+		fmt.Fprintf(&sb, "  دسترسی: <code>%s</code> (تاییدشده: %s) | منطقه: %s | آخرین تپش: %s\n",
+			html.EscapeString(a.AccessType), localizeYesNo(b.cfg.Language, a.AccessTypeVerified), html.EscapeString(a.Region), hb)
 		if !a.RevokedAt.IsZero() {
 			fmt.Fprintf(&sb, "  ⛔ لغو اعتبار: %s (%s)\n", a.RevokedAt.UTC().Format(time.RFC3339), html.EscapeString(a.RevokedReason))
 		}
@@ -166,7 +167,7 @@ func (b *Bot) benchCoverageView(_ context.Context) (string, *InlineKeyboardMarku
 	var sb strings.Builder
 	sb.WriteString("<b>📡 پوشش اندازه‌گیری اپراتورها</b>\n\n")
 	for _, c := range covs {
-		sb.WriteString(html.EscapeString(evidence.FormatISPReportFA(c)))
+		sb.WriteString(html.EscapeString(localizeRawText(b.cfg.Language, evidence.FormatISPReportFA(c))))
 		sb.WriteString("\n────────────\n")
 	}
 	return sb.String(), benchmarkBackKeyboard(b.cfg.Language, "bench:coverage"), nil
@@ -184,7 +185,7 @@ func (b *Bot) benchSpeedView(_ context.Context) (string, *InlineKeyboardMarkup, 
 
 	var sb strings.Builder
 	sb.WriteString("<b>⬇️⬆️ کیفیت دانلود و آپلود (AIO Speed Shadow)</b>\n")
-	sb.WriteString("تاکید: صرفاً گودپوت کاربردی تاییدشده (Mbps)؛ جریمه کاذب مسافت جغرافیایی اعمال نمی‌شود و مجوز اعمال خودکار <code>false</code> است.\n\n")
+	sb.WriteString("تاکید: صرفاً گودپوت کاربردی تاییدشده (Mbps)؛ جریمه کاذب مسافت جغرافیایی اعمال نمی‌شود و اعمال خودکار غیرفعال است.\n\n")
 
 	var activeAggs []aggregate.Aggregate
 	for _, a := range aggs {
@@ -193,22 +194,22 @@ func (b *Bot) benchSpeedView(_ context.Context) (string, *InlineKeyboardMarkup, 
 		}
 	}
 	if len(activeAggs) == 0 {
-		sb.WriteString("شواهد فعال اندازه‌گیری دانلود/آپلود موجود نیست (<code>INSUFFICIENT_EVIDENCE</code>).\n")
+		sb.WriteString(missingMeasurementFA + " (شواهد فعال دانلود/آپلود ثبت نشده است).\n")
 		return sb.String(), benchmarkBackKeyboard(b.cfg.Language, "bench:speed"), nil
 	}
 	for _, a := range activeAggs {
-		dlStr := "INSUFFICIENT_EVIDENCE"
+		dlStr := missingMeasurementFA
 		if a.DownloadMbps.State == optimizer.MetricMeasured {
 			dlStr = fmt.Sprintf("%.2f Mbps (IQR=%.2f, n=%d)", a.DownloadMbps.Median, a.DownloadMbps.IQR, a.DownloadMbps.Count)
 		}
-		ulStr := "INSUFFICIENT_EVIDENCE"
+		ulStr := missingMeasurementFA
 		if a.UploadMbps.State == optimizer.MetricMeasured {
 			ulStr = fmt.Sprintf("%.2f Mbps (IQR=%.2f, n=%d)", a.UploadMbps.Median, a.UploadMbps.IQR, a.UploadMbps.Count)
 		}
 		fmt.Fprintf(&sb, "• <b>%s</b> | <code>%s#%d</code> (%s)\n",
-			html.EscapeString(a.Key.ISPFamily), html.EscapeString(a.Key.NodeID), a.Key.InboundID, html.EscapeString(string(a.CoverageStatus)))
+			html.EscapeString(a.Key.ISPFamily), html.EscapeString(a.Key.NodeID), a.Key.InboundID, html.EscapeString(localizeCoverageStatus(b.cfg.Language, string(a.CoverageStatus))))
 		fmt.Fprintf(&sb, "  DL میانه: %s\n  UL میانه: %s\n  تلاش=%d | عامل مستقل=%d | پنجره=%d | کیفیت=%s\n",
-			dlStr, ulStr, a.TotalAttempts, a.IndependentAgents, a.IndependentWindows, html.EscapeString(a.EvidenceQuality))
+			dlStr, ulStr, a.TotalAttempts, a.IndependentAgents, a.IndependentWindows, html.EscapeString(localizeCoverageStatus(b.cfg.Language, a.EvidenceQuality)))
 	}
 	for _, code := range []string{"IR", "MO", "MCL", "SH"} {
 		grp := optimizer.PreviewPurposeEvidence(code, evItems, optimizer.DefaultPurposeEvidencePolicy())
@@ -236,29 +237,29 @@ func (b *Bot) benchGamingView(_ context.Context) (string, *InlineKeyboardMarkup,
 			continue
 		}
 		shown++
-		p50 := "INSUFFICIENT_EVIDENCE"
+		p50 := missingMeasurementFA
 		if a.RTTP50Ms.State == optimizer.MetricMeasured {
 			p50 = fmt.Sprintf("%.1f ms", a.RTTP50Ms.Median)
 		}
-		p95 := "INSUFFICIENT_EVIDENCE"
+		p95 := missingMeasurementFA
 		if a.RTTP95Ms.State == optimizer.MetricMeasured {
 			p95 = fmt.Sprintf("%.1f ms", a.RTTP95Ms.Median)
 		}
-		jit := "INSUFFICIENT_EVIDENCE"
+		jit := missingMeasurementFA
 		if a.JitterMs.State == optimizer.MetricMeasured {
 			jit = fmt.Sprintf("%.2f ms (IPDV)", a.JitterMs.Median)
 		}
-		loss := string(a.PacketLossRate.State)
+		loss := localizeCoverageStatus(b.cfg.Language, string(a.PacketLossRate.State))
 		if a.PacketLossRate.State == optimizer.MetricMeasured {
 			loss = fmt.Sprintf("%.2f%%", a.PacketLossRate.Median*100)
 		}
 		fmt.Fprintf(&sb, "• <b>%s</b> | مقصد: <code>%s</code> | مسیر: <code>%s#%d</code>\n",
 			html.EscapeString(a.Key.ISPFamily), html.EscapeString(a.Key.EndpointID), html.EscapeString(a.Key.NodeID), a.Key.InboundID)
-		fmt.Fprintf(&sb, "  P50: %s | P95: %s | جیتر: %s | Packet Loss: <code>%s</code>\n",
+		fmt.Fprintf(&sb, "  P50: %s | P95: %s | جیتر: %s | Packet Loss: <b>%s</b>\n",
 			p50, p95, jit, html.EscapeString(loss))
 	}
 	if shown == 0 {
-		sb.WriteString("اندازه‌گیری فعالی برای کیفیت Gaming ثبت نشده است (<code>INSUFFICIENT_EVIDENCE</code>).\n")
+		sb.WriteString(missingMeasurementFA + " (اندازه‌گیری فعالی برای Gaming ثبت نشده است).\n")
 	}
 	return sb.String(), benchmarkBackKeyboard(b.cfg.Language, "bench:gaming"), nil
 }
@@ -303,17 +304,22 @@ func (b *Bot) benchValidityView(_ context.Context) (string, *InlineKeyboardMarku
 	var sb strings.Builder
 	sb.WriteString("<b>🛡️ اعتبار داده‌ها و سلامت شواهد</b>\n\n")
 	fmt.Fprintf(&sb, "کل رکوردهای ثبت‌شده: <b>%d</b>\n", len(rows))
-	fmt.Fprintf(&sb, "• معتبر (valid): <b>%d</b>\n", validCnt)
-	fmt.Fprintf(&sb, "• علامت‌خورده (flagged): <b>%d</b>\n", flaggedCnt)
-	fmt.Fprintf(&sb, "• ردشده (rejected): <b>%d</b>\n", rejectedCnt)
-	fmt.Fprintf(&sb, "• ابطال‌شده دستی (invalidated): <b>%d</b>\n", invalidCnt)
-	fmt.Fprintf(&sb, "• غیرعملیاتی (synthetic/fixture/passive): <b>%d</b>\n", nonOpCnt)
+	fmt.Fprintf(&sb, "• معتبر: <b>%d</b>\n", validCnt)
+	fmt.Fprintf(&sb, "• نیازمند بررسی: <b>%d</b>\n", flaggedCnt)
+	fmt.Fprintf(&sb, "• نامعتبر / ردشده: <b>%d</b>\n", rejectedCnt)
+	fmt.Fprintf(&sb, "• ابطال‌شده دستی: <b>%d</b>\n", invalidCnt)
+	fmt.Fprintf(&sb, "• غیرعملیاتی (مصنوعی/تست/غیرفعال): <b>%d</b>\n", nonOpCnt)
 	fmt.Fprintf(&sb, "• سرور خارجی/VPS: <b>%d</b>\n", foreignCnt)
 	fmt.Fprintf(&sb, "• منقضی (&gt;24h): <b>%d</b>\n", staleCnt)
 	if len(flagCounts) > 0 {
 		sb.WriteString("\n<b>پرچم‌های ثبت‌شده:</b>\n")
-		for fl, c := range flagCounts {
-			fmt.Fprintf(&sb, "• <code>%s</code>: %d\n", html.EscapeString(fl), c)
+		keys := make([]string, 0, len(flagCounts))
+		for fl := range flagCounts {
+			keys = append(keys, fl)
+		}
+		sort.Strings(keys)
+		for _, fl := range keys {
+			fmt.Fprintf(&sb, "• %s: %d\n", html.EscapeString(localizeRawText(b.cfg.Language, fl)), flagCounts[fl])
 		}
 	}
 	return sb.String(), benchmarkBackKeyboard(b.cfg.Language, "bench:validity"), nil
@@ -372,8 +378,8 @@ func (b *Bot) benchResourcesView(_ context.Context) (string, *InlineKeyboardMark
 		b.deps.BenchmarkConfig.Scheduler.MaxConcurrentGlobal,
 		b.deps.BenchmarkConfig.Scheduler.MaxConcurrentPerAgent,
 		b.deps.BenchmarkConfig.Scheduler.MaxConcurrentPerEndpoint)
-	fmt.Fprintf(&sb, "وضعیت توقف (Pause): <code>%v</code> | نگهداری داده: <b>%d روز</b>\n",
-		strings.TrimSpace(pausedVal) == "1", retDays)
+	fmt.Fprintf(&sb, "وضعیت توقف (Pause): <b>%s</b> | نگهداری داده: <b>%d روز</b>\n",
+		localizeYesNo(b.cfg.Language, strings.TrimSpace(pausedVal) == "1"), retDays)
 	return sb.String(), benchmarkBackKeyboard(b.cfg.Language, "bench:resources"), nil
 }
 

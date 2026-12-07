@@ -52,7 +52,7 @@ func NewRuntime(cfg *config.Config, store *storage.Store) (*Runtime, error) {
 	rt.Advisor = ai.New(ai.Config{
 		Enabled:                      cfg.AI.Enabled,
 		APIBaseURL:                   cfg.AI.APIBaseURL,
-		APIKey:                       cfg.AI.APIKey,
+		APIKey:                       cfg.AI.ResolveAPIKey(),
 		Model:                        cfg.AI.Model,
 		Language:                     cfg.AI.Language,
 		DailyDigest:                  cfg.AI.DailyDigest,
@@ -313,6 +313,43 @@ func (rt *Runtime) BuildDashboard(ctx context.Context, version string) dashboard
 		aiFacts.OfflineFallback = !bs.Enabled || (bs.MaxRequestsPerDay > 0 && bs.UsedToday >= bs.MaxRequestsPerDay) || (!lastAt.IsZero() && !lastOK)
 	}
 
+	truth := dashboard.TruthFlags{
+		MonitoringEnabled: rt.cfg.Panel.LocalCollect || rt.cfg.Automation.Enabled || rt.cfg.Mode == "panel",
+		IntegrationsTotal: 4,
+	}
+	if rt.Store != nil {
+		now := time.Now().UTC()
+		if nodes, err := rt.Store.Nodes(); err == nil {
+			for _, n := range nodes {
+				if n.Online && now.Sub(n.LastHeartbeat) < 15*time.Minute {
+					truth.IntegrationsConnected++
+					break
+				}
+			}
+		}
+		if agents, err := rt.Store.ListBenchmarkAgents(); err == nil {
+			truth.BenchmarkAgents = len(agents)
+		}
+		if invs, err := rt.Store.ListCoreInventory(); err == nil {
+			truth.CoreInventoryCount = len(invs)
+		}
+		if profs, err := rt.Store.ListLabProfiles(); err == nil {
+			truth.LabProfiles = len(profs)
+		}
+		if runs, err := rt.Store.ListLabRuns("", 50); err == nil {
+			truth.LabRuns = len(runs)
+		}
+	}
+	if rt.cfg.DNSManager.Enabled && rt.DNS != nil && len(rt.cfg.DNSManager.AllowedZones) > 0 {
+		truth.IntegrationsConnected++
+	}
+	if n8nFacts.Enabled && n8nFacts.Reachable {
+		truth.IntegrationsConnected++
+	}
+	if aiFacts.Enabled && !aiFacts.OfflineFallback {
+		truth.IntegrationsConnected++
+	}
+
 	return dashboard.Build(ctx, dashboard.Sources{
 		Version:   version,
 		Mode:      mode,
@@ -323,6 +360,7 @@ func (rt *Runtime) BuildDashboard(ctx context.Context, version string) dashboard
 		N8N:       n8nFacts,
 		AI:        aiFacts,
 		DNS:       dnsFacts,
+		Truth:     truth,
 	})
 }
 

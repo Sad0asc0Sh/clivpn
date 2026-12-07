@@ -54,7 +54,8 @@ func TestMilestone6SixSectionUXEmergencyStopLocksAndAuth(t *testing.T) {
 		N8NConfig:        cfg.N8N,
 		N8NHealth:        rt.N8NHealth,
 		AIConfig:         cfg.AI,
-		Dashboard:        func(ctx context.Context) dashboard.Model { return rt.BuildDashboard(ctx, "v1.9.0") },
+		Dashboard:        func(ctx context.Context) dashboard.Model { return rt.BuildDashboard(ctx, "v1.9.2") },
+		MCPStatus:        func(context.Context) string { return "enabled" },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +76,7 @@ func TestMilestone6SixSectionUXEmergencyStopLocksAndAuth(t *testing.T) {
 		t.Fatalf("unauthorized requests caused %d Telegram calls, want 0", mock.hit.Load())
 	}
 
-	// 2. Main dashboard renders ONLY the 6 primary menu sections + persistent Emergency Stop.
+	// 2. Main dashboard renders ONLY the 4 primary menu sections + persistent Emergency Stop.
 	if err := bot.HandleUpdate(context.Background(), Update{
 		UpdateID: 10, Message: &Message{MessageID: 10, Chat: Chat{ID: 42}, Text: "/start"},
 	}); err != nil {
@@ -85,7 +86,7 @@ func TestMilestone6SixSectionUXEmergencyStopLocksAndAuth(t *testing.T) {
 	last := reqs[len(reqs)-1]
 	kbBytes, _ := json.Marshal(last.body["reply_markup"])
 	kbStr := string(kbBytes)
-	for _, wantLabel := range []string{"داشبورد", "اتوپایلت هوشمند", "اینباندها و سرورها", "کیفیت اپراتورها", "گزارش عملیات", "تنظیمات", "توقف اضطراری"} {
+	for _, wantLabel := range []string{"اتوپایلت هوشمند", "کیفیت و سلامت", "اینباندها و سرورها", "تنظیمات", "توقف اضطراری"} {
 		if !strings.Contains(kbStr, wantLabel) {
 			t.Fatalf("main keyboard missing primary section %q: %s", wantLabel, kbStr)
 		}
@@ -96,17 +97,20 @@ func TestMilestone6SixSectionUXEmergencyStopLocksAndAuth(t *testing.T) {
 		}
 	}
 
-	// 3. Every one of the 6 primary sections + contextual advanced view works cleanly without leaking secrets.
+	// 3. Every one of the 4 primary sections + secondary sub-views work cleanly without leaking secrets or raw internal codes.
 	views := []struct {
 		cb   string
 		want string
 	}{
-		{"ux:dash", "پنل مدیریت یکپارچه"},
+		{"ux:dash", "متصل / فعال"},
 		{"ux:autopilot", "اتوپایلت هوشمند و بازیابی سرویس"},
 		{"ux:infra", "اینباندها، سرورها و قفل‌های حفاظتی"},
-		{"ux:isp", "کیفیت اپراتورها و شواهد عملکردی"},
+		{"ux:quality", "کیفیت و سلامت شبکه"},
 		{"ux:ops", "گزارش یکپارچه عملیات و رویدادها"},
 		{"ux:settings", "تنظیمات ساده اپراتور"},
+		{"ux:subproxy", "اشتراک هوشمند"},
+		{"ux:integrations", "وضعیت و راهنمای یکپارچه‌سازی‌ها"},
+		{"ux:notifications", "تنظیمات اعلان و گزارش‌ها"},
 		{"ux:advanced", "نمای پیشرفته و ابزارهای عیب‌یابی فنی"},
 	}
 	for _, v := range views {
@@ -117,6 +121,9 @@ func TestMilestone6SixSectionUXEmergencyStopLocksAndAuth(t *testing.T) {
 		txt := fmt.Sprint(allReqs[len(allReqs)-1].body["text"])
 		if !strings.Contains(txt, v.want) {
 			t.Fatalf("view %s missing %q in:\n%s", v.cb, v.want, txt)
+		}
+		if strings.Contains(txt, "INSUFFICIENT_EVIDENCE") || strings.Contains(txt, "RuntimeUnavailable") || strings.Contains(txt, "ValidationRejected") {
+			t.Fatalf("view %s leaked raw internal identifier:\n%s", v.cb, txt)
 		}
 		if strings.Contains(txt, "sk-secret-api-key") || strings.Contains(txt, "n8n-signing-secret") || strings.Contains(txt, "198.51.100.1") {
 			t.Fatalf("view %s leaked secret or node IP:\n%s", v.cb, txt)
@@ -156,5 +163,18 @@ func TestMilestone6SixSectionUXEmergencyStopLocksAndAuth(t *testing.T) {
 	}
 	if es, _ := rt.Orchestrator.EmergencyStopState(); es.Engaged {
 		t.Fatal("emergency stop must be released after ux:estop:release")
+	}
+
+	// 5. Ordinary message containing a secret token receives warning and never echoes the secret.
+	secretInput := "my api key sk-supersecret1234567890"
+	if err := bot.HandleUpdate(context.Background(), Update{
+		UpdateID: 88, Message: &Message{MessageID: 88, Chat: Chat{ID: 42}, Text: secretInput},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	secReqs := mock.requests()
+	secResp := fmt.Sprint(secReqs[len(secReqs)-1].body["text"])
+	if !strings.Contains(secResp, "هشدار امنیتی") || strings.Contains(secResp, "sk-supersecret1234567890") {
+		t.Fatalf("expected secret chat warning without echoing token, got:\n%s", secResp)
 	}
 }

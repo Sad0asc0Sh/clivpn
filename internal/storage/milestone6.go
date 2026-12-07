@@ -357,3 +357,56 @@ func (s *Store) PruneMilestone6(retentionDays int, now time.Time) error {
 	_, err := s.db.Exec(`DELETE FROM ai_request_log WHERE created_at < ?`, cutoff)
 	return err
 }
+
+// SetAutomationModeTx atomically persists automation_mode, automation_mode_downgrade, and an
+// accompanying audit event inside one SQLite transaction.
+func (s *Store) SetAutomationModeTx(mode, downgradeReason string, ev AutomationAuditEvent) error {
+	if strings.TrimSpace(ev.EventID) == "" {
+		return errors.New("event_id is required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		"automation_mode", mode); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		"automation_mode_downgrade", downgradeReason); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO automation_audit_events
+		(event_id,incident_id,operation_id,service_id,actor,event_type,summary,detail_redacted,created_at)
+		VALUES (?,?,?,?,?,?,?,?,?)`,
+		ev.EventID, ev.IncidentID, ev.OperationID, ev.ServiceID, ev.Actor, ev.EventType, ev.Summary, ev.DetailRedacted, unixOrZero(ev.CreatedAt)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetSettingWithAuditTx atomically updates a settings key and records an audit event inside one transaction.
+func (s *Store) SetSettingWithAuditTx(key, value string, ev AutomationAuditEvent) error {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(ev.EventID) == "" {
+		return errors.New("key and event_id are required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		key, value); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO automation_audit_events
+		(event_id,incident_id,operation_id,service_id,actor,event_type,summary,detail_redacted,created_at)
+		VALUES (?,?,?,?,?,?,?,?,?)`,
+		ev.EventID, ev.IncidentID, ev.OperationID, ev.ServiceID, ev.Actor, ev.EventType, ev.Summary, ev.DetailRedacted, unixOrZero(ev.CreatedAt)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
