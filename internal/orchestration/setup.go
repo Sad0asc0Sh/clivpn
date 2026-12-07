@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,6 +49,16 @@ const MinSigningSecretBytes = 32
 // registrationWait bounds how long a published webhook may take to answer.
 const registrationWait = 45 * time.Second
 
+// ProgressFunc receives live, redacted progress updates during long-running setup operations.
+type ProgressFunc func(stage, detail string)
+
+func emitProgress(fn ProgressFunc, stage, format string, args ...any) {
+	if fn == nil {
+		return
+	}
+	fn(stage, RedactString(fmt.Sprintf(format, args...)))
+}
+
 // SetupOptions controls what RunSetup may change. Without Install the run is strictly read-only.
 type SetupOptions struct {
 	// Install converges the bundled workflows onto the instance (docker management only).
@@ -62,6 +73,17 @@ type SetupOptions struct {
 	RegistrationWait time.Duration
 	// ReadyWait bounds how long n8n may take to finish starting (default 120s).
 	ReadyWait time.Duration
+	// Progress receives live step/retry status messages while setup executes.
+	Progress ProgressFunc
+	// SkipCallbackProbe skips the live container-to-daemon callback reachability network probe
+	// during RunSetup when the daemon has not yet started or reloaded (static checks still run).
+	SkipCallbackProbe bool
+	// WorkflowRetries sets total attempts per workflow on retryable errors when Install=true (default 3).
+	WorkflowRetries int
+	// WorkflowRetryDelay sets the base backoff between workflow retry attempts (default 3s).
+	WorkflowRetryDelay time.Duration
+	// WorkflowTimeout sets an independent timeout per workflow installation attempt (default 2m).
+	WorkflowTimeout time.Duration
 }
 
 // SetupStep is one guided setup stage.
@@ -91,6 +113,7 @@ type WorkflowSetupResult struct {
 	Registered bool   `json:"registered"`
 	// NeedsAttention marks a workflow the operator has to act on.
 	NeedsAttention bool   `json:"needs_attention"`
+	Attempts       int    `json:"attempts,omitempty"`
 	Detail         string `json:"detail,omitempty"`
 }
 
@@ -159,6 +182,7 @@ func RunSetup(ctx context.Context, cfg config.N8NConfig, store *storage.Store, m
 		rep.Mode = mgr.Mode()
 	}
 
+	emitProgress(opts.Progress, "templates", "validating bundled workflow templates...")
 	templates, err := LoadWorkflowTemplates(cfg.TemplateDir)
 	if err != nil {
 		rep.add(SetupStep{ID: "templates", Title: "Bundled workflows", Status: StepFail, Detail: err.Error()})
@@ -177,14 +201,17 @@ func RunSetup(ctx context.Context, cfg config.N8NConfig, store *storage.Store, m
 		rep.add(SetupStep{ID: "connection", Title: "Connection", Status: StepFail, Detail: err.Error()})
 		return rep
 	}
-	if ok, detail := WaitReady(ctx, hc, rep.BaseURL, opts.ReadyWait); ok {
+	emitProgress(opts.Progress, "connection", "checking n8n readiness at %s...", rep.BaseURL)
+	if ok, detail := waitReady(ctx, hc, rep.BaseURL, opts.ReadyWait, opts.Progress); ok {
 		rep.add(SetupStep{ID: "connection", Title: "Connection", Status: StepOK, Detail: detail})
 	} else {
 		rep.add(SetupStep{ID: "connection", Title: "Connection", Status: StepFail, Detail: detail})
 		return rep
 	}
 
-	ver, detail := readVersion(ctx, cfg, mgr)
+	verCtx, verCancel := context.WithTimeout(ctx, 30*time.Second)
+	ver, detail := readVersion(verCtx, cfg, mgr)
+	verCancel()
 	if detail != "" {
 		rep.add(SetupStep{ID: "version", Title: "Supported version", Status: StepFail, Detail: detail})
 		return rep
@@ -197,7 +224,11 @@ func RunSetup(ctx context.Context, cfg config.N8NConfig, store *storage.Store, m
 	}
 	rep.add(step)
 
-	if reviewSecurity(ctx, cfg, mgr, hc, &rep) {
+	emitProgress(opts.Progress, "security", "reviewing n8n container and callback security...")
+	secCtx, secCancel := context.WithTimeout(ctx, 30*time.Second)
+	blocked := reviewSecurity(secCtx, cfg, mgr, hc, opts, &rep)
+	secCancel()
+	if blocked {
 		rep.add(SetupStep{ID: "security", Title: "Security requirements", Status: StepFail,
 			Detail: "a required security finding is open; fix it before any workflow change"})
 		rep.add(SetupStep{ID: "workflows", Title: "Workflows", Status: StepSkipped,
@@ -297,7 +328,7 @@ func unvalidatedRelease(ver string) string {
 
 // reviewSecurity appends the security findings and reports whether a required one blocks all
 // changes. Secret values are compared but never reported.
-func reviewSecurity(ctx context.Context, cfg config.N8NConfig, mgr WorkflowManager, hc *http.Client, rep *SetupReport) bool {
+func reviewSecurity(ctx context.Context, cfg config.N8NConfig, mgr WorkflowManager, hc *http.Client, opts SetupOptions, rep *SetupReport) bool {
 	if dm, ok := mgr.(*DockerCLIManager); ok {
 		ins, err := dm.Inspect(ctx)
 		if err != nil {
@@ -306,14 +337,14 @@ func reviewSecurity(ctx context.Context, cfg config.N8NConfig, mgr WorkflowManag
 		}
 		rep.Findings = append(rep.Findings, ReviewContainer(ins)...)
 		rep.Findings = append(rep.Findings, reviewSharedAuth(cfg, ins)...)
-		rep.Findings = append(rep.Findings, reviewCallback(ctx, cfg, dm, ins)...)
+		rep.Findings = append(rep.Findings, reviewCallback(ctx, cfg, dm, ins, opts.SkipCallbackProbe, opts.Progress)...)
 	} else {
 		rep.Findings = append(rep.Findings, SetupFinding{Severity: FindingRecommended, Code: "review-read-only",
 			Message: "api management is read-only: the hardening of the external instance cannot be reviewed from here"})
 	}
 	if ProbeSettings(ctx, hc, rep.BaseURL) == SettingsPendingOwner {
 		rep.Findings = append(rep.Findings, SetupFinding{Severity: FindingRecommended, Code: "owner-account-missing",
-			Message: "the n8n owner account has not been created yet, so the editor is open to whoever reaches it first. Create the owner account in the n8n editor once (the only manual UI step) and keep the editor on loopback"})
+			Message: "the n8n owner account has not been created yet, so the editor is open to whoever reaches it first. Initialize it over loopback via 'clivpn n8n setup --setup-owner' (or an SSH tunnel on 127.0.0.1:5678) and keep the editor private"})
 	}
 	return hasSeverity(rep.Findings, FindingRequired)
 }
@@ -347,17 +378,32 @@ func reviewSharedAuth(cfg config.N8NConfig, ins *ContainerInspect) []SetupFindin
 }
 
 // reviewCallback checks that workflows know the daemon callback listener and that the listener
-// is reachable from inside the container.
-func reviewCallback(ctx context.Context, cfg config.N8NConfig, dm *DockerCLIManager, ins *ContainerInspect) []SetupFinding {
+// is reachable from inside the container unless skipNetworkProbe is true.
+func reviewCallback(ctx context.Context, cfg config.N8NConfig, dm *DockerCLIManager, ins *ContainerInspect, skipNetworkProbe bool, progress ProgressFunc) []SetupFinding {
+	out, probe := staticCallbackFindings(cfg, ins)
+	if probe == "" {
+		return out
+	}
+	if skipNetworkProbe {
+		emitProgress(progress, "security", "callback reachability probe deferred until clivpn service starts/reloads")
+		return out
+	}
+	if f := probeCallbackOnce(ctx, dm, probe); f != nil {
+		out = append(out, *f)
+	}
+	return out
+}
+
+func staticCallbackFindings(cfg config.N8NConfig, ins *ContainerInspect) ([]SetupFinding, string) {
 	cb := strings.TrimSpace(ins.Env["CLIVPN_CALLBACK_URL"])
 	if cb == "" {
 		return []SetupFinding{{Severity: FindingRecommended, Code: "callback-url-missing",
-			Message: "the n8n container does not receive CLIVPN_CALLBACK_URL; workflows would accept dispatches but never post signed callbacks"}}
+			Message: "the n8n container does not receive CLIVPN_CALLBACK_URL; workflows would accept dispatches but never post signed callbacks"}}, ""
 	}
 	u, err := url.Parse(cb)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return []SetupFinding{{Severity: FindingRecommended, Code: "callback-url-invalid",
-			Message: "CLIVPN_CALLBACK_URL in the container is not a valid URL"}}
+			Message: "CLIVPN_CALLBACK_URL in the container is not a valid URL"}}, ""
 	}
 	var out []SetupFinding
 	if expected := ExpectedCallbackURL(cfg); expected != "" && strings.TrimRight(cb, "/") != strings.TrimRight(expected, "/") {
@@ -368,19 +414,73 @@ func reviewCallback(ctx context.Context, cfg config.N8NConfig, dm *DockerCLIMana
 		out = append(out, SetupFinding{Severity: FindingRecommended, Code: "callback-loopback-unreachable",
 			Message: "the n8n container cannot reach a loopback callback URL over the docker bridge; use host networking, or the docker host address with n8n.callback_listen bound to it"})
 	}
-	probe := u.Scheme + "://" + u.Host + "/healthz"
+	return out, u.Scheme + "://" + u.Host + "/healthz"
+}
+
+func probeCallbackOnce(ctx context.Context, dm *DockerCLIManager, probe string) *SetupFinding {
 	status, networkErr, err := dm.ReachURL(ctx, probe)
 	switch {
 	case err != nil:
-		out = append(out, SetupFinding{Severity: FindingRecommended, Code: "callback-probe-failed", Message: err.Error()})
+		return &SetupFinding{Severity: FindingRecommended, Code: "callback-probe-failed", Message: err.Error()}
 	case networkErr != "":
-		out = append(out, SetupFinding{Severity: FindingRecommended, Code: "callback-unreachable",
-			Message: fmt.Sprintf("the CLIVPN callback listener is not reachable from the n8n container (%s at %s); start the daemon, or bind n8n.callback_listen to an address the container can reach", networkErr, probe)})
+		return &SetupFinding{Severity: FindingRecommended, Code: "callback-unreachable",
+			Message: fmt.Sprintf("the CLIVPN callback listener is not reachable from the n8n container (%s at %s); start the daemon, or bind n8n.callback_listen to an address the container can reach", networkErr, probe)}
 	case status != http.StatusOK:
-		out = append(out, SetupFinding{Severity: FindingRecommended, Code: "callback-listener-missing",
-			Message: fmt.Sprintf("something answers %s but it is not the CLIVPN callback listener (expected 200)", probe)})
+		return &SetupFinding{Severity: FindingRecommended, Code: "callback-listener-missing",
+			Message: fmt.Sprintf("something answers %s but it is not the CLIVPN callback listener (expected 200)", probe)}
+	default:
+		return nil
 	}
-	return out
+}
+
+// VerifyCallbackReachability checks from inside the n8n container that the CLIVPN callback
+// listener is serving /healthz (polling up to wait after daemon start or restart).
+func VerifyCallbackReachability(ctx context.Context, cfg config.N8NConfig, dm *DockerCLIManager, wait time.Duration, progress ProgressFunc) (bool, []SetupFinding) {
+	if dm == nil {
+		return false, []SetupFinding{{Severity: FindingRecommended, Code: "container-unavailable",
+			Message: "docker container manager unavailable for callback reachability check"}}
+	}
+	if wait <= 0 {
+		wait = 15 * time.Second
+	}
+	insCtx, insCancel := context.WithTimeout(ctx, 15*time.Second)
+	ins, err := dm.Inspect(insCtx)
+	insCancel()
+	if err != nil {
+		return false, []SetupFinding{{Severity: FindingRecommended, Code: "container-unavailable", Message: err.Error()}}
+	}
+	staticFindings, probe := staticCallbackFindings(cfg, ins)
+	if probe == "" {
+		return false, staticFindings
+	}
+	emitProgress(progress, "callback", "verifying n8n -> clivpn callback listener at %s...", probe)
+	deadline := time.Now().Add(wait)
+	var lastFinding *SetupFinding
+	for {
+		pCtx, pCancel := context.WithTimeout(ctx, 8*time.Second)
+		f := probeCallbackOnce(pCtx, dm, probe)
+		pCancel()
+		if f == nil {
+			emitProgress(progress, "callback", "callback listener verified reachable from n8n (%s returned HTTP 200)", probe)
+			return len(staticFindings) == 0, staticFindings
+		}
+		lastFinding = f
+		if !time.Now().Before(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			out := append([]SetupFinding(nil), staticFindings...)
+			out = append(out, *lastFinding)
+			return false, out
+		case <-time.After(1 * time.Second):
+		}
+	}
+	out := append([]SetupFinding(nil), staticFindings...)
+	if lastFinding != nil {
+		out = append(out, *lastFinding)
+	}
+	return false, out
 }
 
 // SettingsState is what the public settings endpoint reveals about an instance.
@@ -402,6 +502,9 @@ const (
 
 // ProbeSettings reads the public settings endpoint once.
 func ProbeSettings(ctx context.Context, hc *http.Client, base string) SettingsState {
+	if hc == nil {
+		hc = &http.Client{Timeout: 10 * time.Second}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/rest/settings", nil)
 	if err != nil {
 		return SettingsUnreachable
@@ -445,33 +548,53 @@ const settingsGrace = 10 * time.Second
 // WaitReady waits until n8n has finished starting. /healthz alone is not enough: n8n keeps
 // initialising its database after it answers, and CLI commands run in that window fail.
 func WaitReady(ctx context.Context, hc *http.Client, base string, budget time.Duration) (bool, string) {
+	return waitReady(ctx, hc, base, budget, nil)
+}
+
+func waitReady(ctx context.Context, hc *http.Client, base string, budget time.Duration, progress ProgressFunc) (bool, string) {
 	if budget <= 0 {
 		budget = 120 * time.Second
 	}
-	deadline := time.Now().Add(budget)
+	started := time.Now()
+	deadline := started.Add(budget)
 	detail := fmt.Sprintf("n8n did not become ready at %s", base)
 	var answered time.Time
+	lastPhase := ""
+	lastNotice := started.Add(-10 * time.Second)
+	notify := func(phase, msg string) {
+		now := time.Now()
+		if phase != lastPhase || now.Sub(lastNotice) >= 10*time.Second {
+			lastPhase = phase
+			lastNotice = now
+			emitProgress(progress, "ready", "%s (%s/%s)", msg, now.Sub(started).Round(time.Second), budget.Round(time.Second))
+		}
+	}
 	for {
 		if ok, d := probeHealth(ctx, hc, base); !ok {
 			detail = d
 			answered = time.Time{}
+			notify("health", fmt.Sprintf("waiting for n8n HTTP health at %s", base))
 		} else {
 			if answered.IsZero() {
 				answered = time.Now()
 			}
 			switch ProbeSettings(ctx, hc, base) {
 			case SettingsPendingOwner, SettingsProtected:
+				emitProgress(progress, "ready", "n8n is ready at %s (%s)", base, time.Since(started).Round(time.Second))
 				return true, fmt.Sprintf("n8n is ready at %s", base)
 			case SettingsStarting, SettingsUnreachable:
 				detail = fmt.Sprintf("n8n is still starting up at %s", base)
+				notify("starting", detail)
 			default:
 				// n8n 3.4.4 answers 404 for about a second between its "starting up" banner and
 				// the real settings. A layout change in a future release would also land here,
 				// so the instance is accepted once the answer clearly is not transient.
 				if time.Since(answered) > settingsGrace {
+					emitProgress(progress, "ready", "n8n is ready at %s (%s)", base, time.Since(started).Round(time.Second))
 					return true, fmt.Sprintf("n8n is ready at %s (its owner-account state could not be read)", base)
 				}
 				detail = fmt.Sprintf("n8n is still starting up at %s", base)
+				notify("settling", detail)
 			}
 		}
 		if !time.Now().Before(deadline) {
@@ -594,35 +717,62 @@ func WebhookRegistered(ctx context.Context, hc *http.Client, baseURL, path strin
 }
 
 type reconciler struct {
-	ctx       context.Context
-	cfg       config.N8NConfig
-	store     *storage.Store
-	mgr       WorkflowManager
-	hc        *http.Client
-	now       func() time.Time
-	actor     string
-	canChange bool
-	overwrite bool
-	byID      map[string]RemoteWorkflow
-	byName    map[string][]RemoteWorkflow
-	registry  map[string]storage.N8NInstalledWorkflow
-	changed   bool
-	wait      time.Duration
+	ctx        context.Context
+	cfg        config.N8NConfig
+	store      *storage.Store
+	mgr        WorkflowManager
+	hc         *http.Client
+	now        func() time.Time
+	actor      string
+	canChange  bool
+	overwrite  bool
+	byID       map[string]RemoteWorkflow
+	byName     map[string][]RemoteWorkflow
+	registry   map[string]storage.N8NInstalledWorkflow
+	changed    bool
+	wait       time.Duration
+	progress   ProgressFunc
+	retries    int
+	retryDelay time.Duration
+	wfTimeout  time.Duration
 }
 
 // reconcileWorkflows brings every bundled workflow to its reviewed definition without ever
 // touching a workflow CLIVPN cannot prove it installed.
 func reconcileWorkflows(ctx context.Context, cfg config.N8NConfig, store *storage.Store, mgr WorkflowManager,
 	templates []WorkflowTemplate, opts SetupOptions, hc *http.Client, now func() time.Time, rep *SetupReport) {
-	remote, err := mgr.List(ctx)
+	listCtx, listCancel := context.WithTimeout(ctx, 30*time.Second)
+	remote, err := mgr.List(listCtx)
+	listCancel()
 	if err != nil {
 		rep.add(SetupStep{ID: "workflows", Title: "Workflows", Status: StepFail, Detail: err.Error()})
 		return
 	}
+	canChange := opts.Install && mgr.Mode() == "docker"
+	retries := opts.WorkflowRetries
+	if retries <= 0 {
+		if canChange {
+			retries = 3
+		} else {
+			retries = 1
+		}
+	}
+	if !canChange {
+		retries = 1
+	}
+	retryDelay := opts.WorkflowRetryDelay
+	if retryDelay <= 0 {
+		retryDelay = 3 * time.Second
+	}
+	wfTimeout := opts.WorkflowTimeout
+	if wfTimeout <= 0 {
+		wfTimeout = 2 * time.Minute
+	}
 	r := &reconciler{
 		ctx: ctx, cfg: cfg, store: store, mgr: mgr, hc: hc, now: now,
-		actor: opts.Actor, canChange: opts.Install && mgr.Mode() == "docker", overwrite: opts.OverwriteDrift,
-		wait: opts.RegistrationWait,
+		actor: opts.Actor, canChange: canChange, overwrite: opts.OverwriteDrift,
+		wait: opts.RegistrationWait, progress: opts.Progress,
+		retries: retries, retryDelay: retryDelay, wfTimeout: wfTimeout,
 		byID: map[string]RemoteWorkflow{}, byName: map[string][]RemoteWorkflow{}, registry: map[string]storage.N8NInstalledWorkflow{},
 	}
 	for _, w := range remote {
@@ -641,8 +791,8 @@ func reconcileWorkflows(ctx context.Context, cfg config.N8NConfig, store *storag
 	}
 
 	problems := 0
-	for _, tpl := range templates {
-		res := r.reconcile(tpl)
+	for i, tpl := range templates {
+		res := r.reconcileWithRetry(i+1, len(templates), tpl)
 		if res.NeedsAttention {
 			problems++
 		}
@@ -665,16 +815,73 @@ func reconcileWorkflows(ctx context.Context, cfg config.N8NConfig, store *storag
 	rep.add(step)
 }
 
-func (r *reconciler) reconcile(tpl WorkflowTemplate) WorkflowSetupResult {
+func isRetryableWorkflowError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return !errors.Is(err, ErrInvalidWorkflowID) && !errors.Is(err, ErrReadOnlyManagement)
+}
+
+func (r *reconciler) reconcileWithRetry(idx, total int, tpl WorkflowTemplate) WorkflowSetupResult {
+	emitProgress(r.progress, "workflows", "[%d/%d] reconciling workflow %q...", idx, total, tpl.Name)
+	maxAttempts := r.retries
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	var res WorkflowSetupResult
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		wfCtx, wfCancel := context.WithTimeout(r.ctx, r.wfTimeout)
+		var retryable bool
+		res, retryable = r.reconcileAttempt(wfCtx, tpl)
+		wfErr := wfCtx.Err()
+		wfCancel()
+		res.Attempts = attempt
+		if errors.Is(wfErr, context.DeadlineExceeded) && res.NeedsAttention && !strings.Contains(strings.ToLower(res.Detail), "timed out") {
+			res.Detail = fmt.Sprintf("%s (timed out after %s)", res.Detail, r.wfTimeout.Round(time.Second))
+		}
+		if !res.NeedsAttention {
+			if attempt > 1 {
+				emitProgress(r.progress, "workflows", "[%d/%d] %q succeeded on attempt %d/%d (%s)", idx, total, tpl.Name, attempt, maxAttempts, res.State)
+			} else {
+				emitProgress(r.progress, "workflows", "[%d/%d] %q ready (state=%s)", idx, total, tpl.Name, res.State)
+			}
+			return res
+		}
+		if !r.canChange || !retryable || attempt == maxAttempts || r.ctx.Err() != nil {
+			if maxAttempts > 1 && r.canChange && retryable && !strings.Contains(res.Detail, "failed after") {
+				res.Detail = fmt.Sprintf("%s (failed after %d attempts)", res.Detail, attempt)
+			}
+			if r.canChange && retryable {
+				r.audit("n8n_workflow_failed", tpl.File, res.Detail, res.RemoteID)
+			}
+			emitProgress(r.progress, "workflows", "[%d/%d] %q failed: %s", idx, total, tpl.Name, res.Detail)
+			return res
+		}
+		delay := r.retryDelay * time.Duration(attempt)
+		if delay > 10*time.Second {
+			delay = 10 * time.Second
+		}
+		emitProgress(r.progress, "workflows", "[%d/%d] %q attempt %d/%d failed (%s); retrying in %s...", idx, total, tpl.Name, attempt, maxAttempts, res.Detail, delay.Round(time.Millisecond))
+		select {
+		case <-r.ctx.Done():
+			res.Detail = fmt.Sprintf("%s (cancelled after %d attempts)", res.Detail, attempt)
+			return res
+		case <-time.After(delay):
+		}
+	}
+	return res
+}
+
+func (r *reconciler) reconcileAttempt(ctx context.Context, tpl WorkflowTemplate) (WorkflowSetupResult, bool) {
 	res := WorkflowSetupResult{File: tpl.File, Name: tpl.Name, TemplateID: tpl.ID, State: WorkflowStateMissing}
 
 	// A same-name workflow only belongs to CLIVPN when it carries the provenance tag.
 	ours := map[string][]byte{}
 	for _, rw := range r.byName[tpl.Name] {
-		raw, err := r.mgr.Export(r.ctx, rw.ID)
+		raw, err := r.mgr.Export(ctx, rw.ID)
 		if err != nil {
 			res.RemoteID, res.Detail, res.NeedsAttention = rw.ID, fmt.Sprintf("reading workflow %q failed: %v", rw.Name, err), true
-			return res
+			return res, isRetryableWorkflowError(err)
 		}
 		if HasCLIVPNTag(raw) {
 			ours[rw.ID] = raw
@@ -686,7 +893,7 @@ func (r *reconciler) reconcile(tpl WorkflowTemplate) WorkflowSetupResult {
 		res.State, res.RemoteID = WorkflowStateForeign, other.ID
 		res.Detail, res.NeedsAttention = fmt.Sprintf("another workflow (%q) uses the CLIVPN identity %q and was left untouched", other.Name, tpl.ID), true
 		r.audit("n8n_workflow_conflict", tpl.File, res.Detail, other.ID)
-		return res
+		return res, false
 	}
 
 	// Converge on the identity recorded at the last install, else the deterministic id, else
@@ -716,25 +923,25 @@ func (r *reconciler) reconcile(tpl WorkflowTemplate) WorkflowSetupResult {
 			res.State, res.RemoteID = WorkflowStateForeign, r.byName[tpl.Name][0].ID
 			res.Detail, res.NeedsAttention = fmt.Sprintf("a workflow named %q exists that CLIVPN did not install; rename or remove it before installing the bundled one", tpl.Name), true
 			r.audit("n8n_workflow_conflict", tpl.File, res.Detail, res.RemoteID)
-			return res
+			return res, false
 		}
 		if !r.canChange {
 			res.Detail, res.NeedsAttention = "not installed", true
-			return res
+			return res, false
 		}
-		return r.apply(tpl, res, tpl.ID, tpl.Raw, nil, "installed")
+		return r.apply(ctx, tpl, res, tpl.ID, tpl.Raw, nil, "installed")
 	}
 
 	raw := ours[targetID]
 	sum, err := DefinitionChecksum(raw)
 	if err != nil {
 		res.RemoteID, res.Detail, res.NeedsAttention = targetID, fmt.Sprintf("workflow %q has an unreadable definition: %v", tpl.Name, err), true
-		return res
+		return res, false
 	}
 	info, err := parseExport(raw)
 	if err != nil {
 		res.RemoteID, res.Detail, res.NeedsAttention = targetID, fmt.Sprintf("workflow %q has an unreadable export: %v", tpl.Name, err), true
-		return res
+		return res, false
 	}
 	res.RemoteID, res.Published = targetID, info.active
 	reg, registered := r.registry[tpl.Name]
@@ -762,78 +969,80 @@ func (r *reconciler) reconcile(tpl WorkflowTemplate) WorkflowSetupResult {
 		if !r.canChange || !r.overwrite {
 			res.Detail, res.NeedsAttention = "changed outside CLIVPN since its last install and was left untouched; rerun with --overwrite-drift to replace it", true
 			r.audit("n8n_workflow_drift", tpl.File, res.Detail, targetID)
-			return res
+			return res, false
 		}
-		return r.apply(tpl, res, targetID, withID(tpl.Raw, targetID), duplicates, "replaced")
+		return r.apply(ctx, tpl, res, targetID, withID(tpl.Raw, targetID), duplicates, "replaced")
 	case WorkflowStateUpdate:
 		if !r.canChange {
 			res.Detail, res.NeedsAttention = "an update to the bundled definition is available; rerun the installer", true
-			return res
+			return res, false
 		}
-		return r.apply(tpl, res, targetID, withID(tpl.Raw, targetID), duplicates, "updated")
+		return r.apply(ctx, tpl, res, targetID, withID(tpl.Raw, targetID), duplicates, "updated")
 	}
 
 	// Current: publish when needed, retire duplicates, and record the verification.
 	if !info.active {
 		if !r.canChange {
 			res.Detail, res.NeedsAttention = "not published", true
-			return res
+			return res, false
 		}
-		if err := r.mgr.Publish(r.ctx, targetID); err != nil {
+		if err := r.mgr.Publish(ctx, targetID); err != nil {
 			res.Detail, res.NeedsAttention = fmt.Sprintf("publishing workflow %q failed: %v", tpl.Name, err), true
-			return res
+			return res, isRetryableWorkflowError(err)
 		}
 		r.changed = true
 		res.Published, res.Action = true, "published"
 		r.audit("n8n_workflow_published", tpl.File, "published", targetID)
 	}
-	if res.Registered = r.waitUntilRegistered(tpl); !res.Registered {
+	if res.Registered = r.waitUntilRegistered(ctx, tpl); !res.Registered {
 		res.Detail, res.NeedsAttention = "published but its webhook is not answering", true
-		return res
+		return res, true
 	}
-	if !r.retireDuplicates(tpl, duplicates, &res) {
-		return res
+	if !r.retireDuplicates(ctx, tpl, duplicates, &res) {
+		return res, r.canChange
 	}
 	if err := r.record(tpl, targetID); err != nil {
 		res.Detail, res.NeedsAttention = err.Error(), true
+		return res, false
 	}
-	return res
+	return res, false
 }
 
 // apply imports and publishes one definition, then proves identity and registration.
-func (r *reconciler) apply(tpl WorkflowTemplate, res WorkflowSetupResult, id string, definition []byte, duplicates []RemoteWorkflow, action string) WorkflowSetupResult {
-	if err := r.mgr.Import(r.ctx, id, definition); err != nil {
+func (r *reconciler) apply(ctx context.Context, tpl WorkflowTemplate, res WorkflowSetupResult, id string, definition []byte, duplicates []RemoteWorkflow, action string) (WorkflowSetupResult, bool) {
+	if err := r.mgr.Import(ctx, id, definition); err != nil {
 		res.Detail, res.NeedsAttention = fmt.Sprintf("importing workflow %q failed: %v", tpl.Name, err), true
-		return res
+		return res, isRetryableWorkflowError(err)
 	}
-	if err := r.mgr.Publish(r.ctx, id); err != nil {
+	if err := r.mgr.Publish(ctx, id); err != nil {
 		res.Detail, res.NeedsAttention = fmt.Sprintf("publishing workflow %q failed: %v", tpl.Name, err), true
-		return res
+		return res, isRetryableWorkflowError(err)
 	}
 	r.changed = true
 	res.RemoteID, res.Published, res.Action = id, true, action
-	if res.Registered = r.waitUntilRegistered(tpl); !res.Registered {
+	if res.Registered = r.waitUntilRegistered(ctx, tpl); !res.Registered {
 		res.Detail, res.NeedsAttention = "imported and published but its webhook is not answering", true
-		return res
+		return res, true
 	}
-	raw, err := r.mgr.Export(r.ctx, id)
+	raw, err := r.mgr.Export(ctx, id)
 	if err != nil {
 		res.Detail, res.NeedsAttention = fmt.Sprintf("workflow %q was imported but cannot be read back: %v", tpl.Name, err), true
-		return res
+		return res, isRetryableWorkflowError(err)
 	}
 	if sum, err := DefinitionChecksum(raw); err != nil || sum != tpl.Checksum {
 		res.Detail, res.NeedsAttention = fmt.Sprintf("workflow %q does not match the bundled definition after the import", tpl.Name), true
-		return res
+		return res, true
 	}
 	res.State = WorkflowStateCurrent
-	if !r.retireDuplicates(tpl, duplicates, &res) {
-		return res
+	if !r.retireDuplicates(ctx, tpl, duplicates, &res) {
+		return res, r.canChange
 	}
 	if err := r.record(tpl, id); err != nil {
 		res.Detail, res.NeedsAttention = err.Error(), true
+		return res, false
 	}
 	r.audit("n8n_workflow_"+action, tpl.File, action, id)
-	return res
+	return res, false
 }
 
 func withID(raw []byte, id string) []byte {
@@ -846,14 +1055,14 @@ func withID(raw []byte, id string) []byte {
 
 // waitUntilRegistered waits for the production webhook to answer: a published workflow only
 // serves once n8n has registered it. Read-only runs probe once.
-func (r *reconciler) waitUntilRegistered(tpl WorkflowTemplate) bool {
+func (r *reconciler) waitUntilRegistered(ctx context.Context, tpl WorkflowTemplate) bool {
 	wait := r.wait
 	if wait <= 0 {
 		wait = registrationWait
 	}
 	deadline := time.Now().Add(wait)
 	for {
-		ok, err := WebhookRegistered(r.ctx, r.hc, r.cfg.BaseURL, tpl.WebhookPath)
+		ok, err := WebhookRegistered(ctx, r.hc, r.cfg.BaseURL, tpl.WebhookPath)
 		if err == nil && ok {
 			return true
 		}
@@ -861,7 +1070,7 @@ func (r *reconciler) waitUntilRegistered(tpl WorkflowTemplate) bool {
 			return false
 		}
 		select {
-		case <-r.ctx.Done():
+		case <-ctx.Done():
 			return false
 		case <-time.After(2 * time.Second):
 		}
@@ -871,7 +1080,7 @@ func (r *reconciler) waitUntilRegistered(tpl WorkflowTemplate) bool {
 // retireDuplicates unpublishes older same-name copies left by earlier releases. n8n has no CLI
 // deletion, so they are reported for removal in the editor. It reports whether the caller may
 // continue.
-func (r *reconciler) retireDuplicates(tpl WorkflowTemplate, duplicates []RemoteWorkflow, res *WorkflowSetupResult) bool {
+func (r *reconciler) retireDuplicates(ctx context.Context, tpl WorkflowTemplate, duplicates []RemoteWorkflow, res *WorkflowSetupResult) bool {
 	if len(duplicates) == 0 {
 		return true
 	}
@@ -881,7 +1090,7 @@ func (r *reconciler) retireDuplicates(tpl WorkflowTemplate, duplicates []RemoteW
 	}
 	var retired []string
 	for _, dup := range duplicates {
-		if err := r.mgr.Unpublish(r.ctx, dup.ID); err != nil {
+		if err := r.mgr.Unpublish(ctx, dup.ID); err != nil {
 			res.Detail, res.NeedsAttention = fmt.Sprintf("duplicate workflow %q could not be unpublished: %v", tpl.Name, err), true
 			return false
 		}

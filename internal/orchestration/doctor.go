@@ -340,3 +340,86 @@ func WorkflowName(raw []byte) (string, error) {
 	}
 	return strings.TrimSpace(doc.Name), nil
 }
+
+// TemplateInstallResult summarizes installing embedded n8n workflow templates to disk.
+type TemplateInstallResult struct {
+	Dir     string   `json:"dir"`
+	Written []string `json:"written,omitempty"`
+	Updated []string `json:"updated,omitempty"`
+	Current []string `json:"current,omitempty"`
+	Kept    []string `json:"kept,omitempty"`
+}
+
+// HasAllBundledTemplates reports whether dir exists and holds all bundled workflow JSON files.
+func HasAllBundledTemplates(dir string) bool {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return false
+	}
+	for _, fn := range templateFiles() {
+		st, err := os.Stat(filepath.Join(trimmed, fn))
+		if err != nil || st.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// InstallBundledTemplates writes the embedded n8n workflow templates (and .env.example) to dir
+// and validates the resulting templates on disk. Operator-modified files are preserved unless
+// overwrite is true.
+func InstallBundledTemplates(dir string, overwrite bool) (TemplateInstallResult, error) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return TemplateInstallResult{}, errors.New("n8n template target directory is required")
+	}
+	res := TemplateInstallResult{Dir: trimmed}
+	if err := os.MkdirAll(trimmed, 0o755); err != nil {
+		return res, fmt.Errorf("create n8n template directory %s: %w", trimmed, err)
+	}
+
+	type templateEntry struct {
+		name string
+		data []byte
+	}
+	var entries []templateEntry
+	for _, fn := range templateFiles() {
+		raw, err := bundle.Template(fn)
+		if err != nil {
+			return res, fmt.Errorf("load embedded template %s: %w", fn, err)
+		}
+		entries = append(entries, templateEntry{name: fn, data: raw})
+	}
+	if envRaw, err := bundle.EnvExample(); err == nil {
+		entries = append(entries, templateEntry{name: ".env.example", data: envRaw})
+	}
+
+	norm := func(b []byte) []byte { return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n")) }
+	for _, ent := range entries {
+		dst := filepath.Join(trimmed, ent.name)
+		existing, readErr := os.ReadFile(dst)
+		switch {
+		case errors.Is(readErr, os.ErrNotExist):
+			if err := os.WriteFile(dst, ent.data, 0o644); err != nil {
+				return res, fmt.Errorf("write n8n template %s: %w", dst, err)
+			}
+			res.Written = append(res.Written, ent.name)
+		case readErr != nil:
+			return res, fmt.Errorf("read existing n8n template %s: %w", dst, readErr)
+		case bytes.Equal(norm(existing), norm(ent.data)):
+			res.Current = append(res.Current, ent.name)
+		case !overwrite:
+			res.Kept = append(res.Kept, ent.name)
+		default:
+			if err := os.WriteFile(dst, ent.data, 0o644); err != nil {
+				return res, fmt.Errorf("update n8n template %s: %w", dst, err)
+			}
+			res.Updated = append(res.Updated, ent.name)
+		}
+	}
+
+	if _, err := ValidateWorkflowTemplates(trimmed); err != nil {
+		return res, fmt.Errorf("validate installed n8n templates in %s: %w", trimmed, err)
+	}
+	return res, nil
+}

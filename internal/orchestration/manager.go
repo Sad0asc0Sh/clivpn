@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"clivpn/internal/config"
@@ -64,18 +65,77 @@ type CommandRunner func(ctx context.Context, name string, args ...string) ([]byt
 
 // ExecCommandRunner is the real CommandRunner.
 func ExecCommandRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = strings.TrimSpace(stdout.String())
+	return StreamingCommandRunner(nil)(ctx, name, args...)
+}
+
+// StreamingCommandRunner runs one command, captures stdout/stderr, and optionally tees
+// line-buffered redacted progress output live to stream while the command executes.
+func StreamingCommandRunner(stream io.Writer) CommandRunner {
+	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, name, args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		var lw *redactingLineWriter
+		if stream != nil {
+			lw = &redactingLineWriter{dst: stream}
+			cmd.Stdout = io.MultiWriter(&stdout, lw)
+			cmd.Stderr = io.MultiWriter(&stderr, lw)
 		}
-		return stdout.Bytes(), fmt.Errorf("%s %s: %w%s", name, firstArg(args), err, suffix(commandDetail(detail)))
+		err := cmd.Run()
+		if lw != nil {
+			lw.Flush()
+		}
+		if err != nil {
+			detail := strings.TrimSpace(stderr.String())
+			if detail == "" {
+				detail = strings.TrimSpace(stdout.String())
+			}
+			return stdout.Bytes(), fmt.Errorf("%s %s: %w%s", name, firstArg(args), err, suffix(commandDetail(detail)))
+		}
+		return stdout.Bytes(), nil
 	}
-	return stdout.Bytes(), nil
+}
+
+type redactingLineWriter struct {
+	mu  sync.Mutex
+	dst io.Writer
+	buf []byte
+}
+
+func (w *redactingLineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = append(w.buf, p...)
+	w.drainLocked(false)
+	return len(p), nil
+}
+
+func (w *redactingLineWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.drainLocked(true)
+}
+
+func (w *redactingLineWriter) drainLocked(flushRemainder bool) {
+	for {
+		idx := bytes.IndexAny(w.buf, "\r\n")
+		if idx < 0 {
+			break
+		}
+		line := strings.TrimSpace(string(w.buf[:idx]))
+		w.buf = w.buf[idx+1:]
+		if line != "" {
+			_, _ = fmt.Fprintf(w.dst, "  [n8n] %s\n", RedactString(line))
+		}
+	}
+	if flushRemainder && len(w.buf) > 0 {
+		line := strings.TrimSpace(string(w.buf))
+		w.buf = nil
+		if line != "" {
+			_, _ = fmt.Fprintf(w.dst, "  [n8n] %s\n", RedactString(line))
+		}
+	}
 }
 
 // commandDetail condenses command output for an error message. CLI tools such as n8n print the
@@ -174,11 +234,30 @@ func (m *DockerCLIManager) n8n(ctx context.Context, args ...string) ([]byte, err
 }
 
 // isTransientCLIError reports whether an n8n CLI call failed because the server momentarily
-// holds the database (observed on a freshly started instance).
+// holds the database or is still finishing startup / socket setup.
 func isTransientCLIError(err error) bool {
+	if err == nil {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked") ||
-		strings.Contains(msg, "starting up")
+	for _, needle := range []string{
+		"sqlite_busy",
+		"sqlite_locked",
+		"database is locked",
+		"cannot connect to the database",
+		"starting up",
+		"ebusy",
+		"econnreset",
+		"econnrefused",
+		"socket hang up",
+		"resource temporarily unavailable",
+		"timed out",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 var versionTokenRe = regexp.MustCompile(`(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`)

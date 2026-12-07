@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,13 +71,16 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 	aiKeyEnv := fs.String("ai-key-env", "", "AI API key environment variable name")
 	aiKeyFile := fs.String("ai-key-file", "", "AI API key file path")
 	aiBudget := fs.Int("ai-daily-budget", 0, "max advisory AI requests per day")
+	ownerEmail := fs.String("owner-email", "", "initial n8n owner email (default admin@clivpn.local)")
+	skipOwnerSetup := fs.Bool("skip-owner-setup", false, "skip automatic loopback n8n owner account initialization")
 	skipSync := fs.Bool("skip-sync", false, "skip initial read-only 3x-ui inventory sync")
-	skipReload := fs.Bool("skip-reload", false, "skip systemd clivpn daemon restart after save")
+	skipReload := fs.Bool("skip-reload", false, "skip systemd clivpn daemon restart/start after save")
 
 	reordered := reorderFlagsAndPositional(args, map[string]bool{
 		"config": true, "mode": true, "objective": true, "xui-url": true,
 		"cf-zones": true, "cf-token-env": true, "cf-token-file": true,
 		"ai-url": true, "ai-model": true, "ai-key-env": true, "ai-key-file": true, "ai-daily-budget": true,
+		"owner-email": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		return err
@@ -84,10 +88,21 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 
+	var (
+		modeSelected bool
+		selectedMode string
+	)
+	if visited["mode"] {
+		m, merr := config.ValidateAutomationMode(*modeFlag)
+		if merr != nil {
+			return merr
+		}
+		modeSelected = true
+		selectedMode = m
+	}
+
 	cfgPath := config.Path(*cfgFlag)
 	cfgDir := filepath.Dir(cfgPath)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 
 	var (
 		steps      []initStepResult
@@ -96,10 +111,18 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 		resumed    bool
 		checkpoint initCheckpoint
 	)
+	emitInitProgress := func(stage, detail string) {
+		if !*jsonOut {
+			fmt.Fprintf(out, "  [%s] %s\n", stage, detail)
+		}
+	}
 	recordStep := func(num int, id, title, status, detail string) {
 		steps = append(steps, initStepResult{
 			Step: num, ID: id, Title: title, Status: status, Detail: detail,
 		})
+		if !*jsonOut {
+			fmt.Fprintf(out, "[%2d/13] [%-7s] %s — %s\n", num, strings.ToUpper(status), title, detail)
+		}
 	}
 	addPrereq := func(msg string) {
 		msg = strings.TrimSpace(msg)
@@ -191,18 +214,24 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 	if rtPreErr == nil && rtPre.Orchestrator != nil {
 		rtPre.SetConfigPath(cfgPath)
 		ms := rtPre.Orchestrator.ModeState()
-		if ms.Mismatch || ms.AuthorizationRevoked {
+		switch {
+		case modeSelected:
+			recordStep(2, "preserve_settings", "Preserve credentials & reconcile mode", "ok",
+				fmt.Sprintf("existing credentials preserved; operator requested mode=%q (preserving choice)", selectedMode))
+		case ms.Mismatch || ms.AuthorizationRevoked:
 			synced, serr := rtPre.Orchestrator.SyncModeToConfig("clivpn-init")
 			if serr != nil {
 				addPrereq("Resolve automation mode conflict: " + serr.Error())
 				recordStep(2, "preserve_settings", "Preserve credentials & reconcile mode", "warn",
 					"mode conflict reconcile failed: "+orchestration.RedactString(serr.Error()))
 			} else {
-				cfg, _ = config.Load(cfgPath)
+				if lcfg, lerr := config.Load(cfgPath); lerr == nil {
+					cfg = lcfg
+				}
 				recordStep(2, "preserve_settings", "Preserve credentials & reconcile mode", "warn",
 					fmt.Sprintf("reconciled YAML/SQLite automation mode cleanly to %q (authorized=%v); preserved=%v", synced.EffectiveMode, synced.Authorized, preserved))
 			}
-		} else {
+		default:
 			detail := "existing credentials preserved; automation mode consistent (" + ms.EffectiveMode + ")"
 			if len(preserved) == 0 {
 				detail = "fresh profile initialized without stored secrets; mode=" + ms.EffectiveMode
@@ -219,7 +248,9 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 	interactive := !*nonInteractive && in != nil
 	if interactive {
 		reader = bufio.NewReader(in)
-		fmt.Fprintf(out, "CLIVPN %s Guided Setup (config: %s)\n", version, cfgPath)
+		if !*jsonOut {
+			fmt.Fprintf(out, "CLIVPN %s Guided Setup (config: %s)\n", version, cfgPath)
+		}
 		if visited["xui-url"] {
 			cfg.Panel.XUIURL = strings.TrimSpace(*xuiURL)
 		}
@@ -231,10 +262,22 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 		if ans := readTrimmedLine(reader); ans != "" {
 			cfg.Operator.PerformanceObjective = ans
 		}
-		fmt.Fprintf(out, "Automation mode [monitor/shadow/approval/controlled_auto] (%s): ", cfg.Automation.Mode)
+		promptDefaultMode := cfg.Automation.Mode
+		if modeSelected {
+			promptDefaultMode = selectedMode
+		}
+		fmt.Fprintf(out, "Automation mode [monitor/shadow/approval/controlled_auto] (%s): ", promptDefaultMode)
 		if ans := readTrimmedLine(reader); ans != "" {
-			cfg.Operator.AutomationMode = ans
-			cfg.Automation.Mode = ans
+			m, merr := config.ValidateAutomationMode(ans)
+			if merr != nil {
+				return merr
+			}
+			selectedMode = m
+			modeSelected = true
+		}
+		if modeSelected {
+			cfg.Operator.AutomationMode = selectedMode
+			cfg.Automation.Mode = selectedMode
 		}
 		if !cfg.Automation.Enabled {
 			fmt.Fprintf(out, "Enable continuous monitoring & autopilot lifecycle (read-only/approval-gated)? [Y/n]: ")
@@ -250,13 +293,17 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 		if visited["objective"] {
 			cfg.Operator.PerformanceObjective = strings.TrimSpace(*objFlag)
 		}
-		if visited["mode"] {
-			m := strings.TrimSpace(*modeFlag)
-			cfg.Operator.AutomationMode = m
-			cfg.Automation.Mode = m
+		if modeSelected {
+			cfg.Operator.AutomationMode = selectedMode
+			cfg.Automation.Mode = selectedMode
 		}
 		if visited["enable-automation"] {
 			cfg.Automation.Enabled = *enableAuto
+		}
+	}
+	if modeSelected && selectedMode == automation.ModeControlledAuto {
+		if _, authErr := config.ValidateControlledAutoAuthorizer(cfg.Automation.ControlledAutoAuthorizedBy); authErr != nil {
+			return fmt.Errorf("cannot select automation mode controlled_auto: %w (configure automation.controlled_auto_authorized_by in %s first)", authErr, cfgPath)
 		}
 	}
 
@@ -267,17 +314,18 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 		recordStep(3, "validate_xui_mcp", "Validate 3x-ui & MCP", "warn", "3x-ui URL not configured yet")
 		addPrereq("Configure panel.xui_url and 3x-ui API credentials")
 	} else {
+		xCtx, xCancel := context.WithTimeout(context.Background(), 20*time.Second)
 		xc, cerr := xui.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, cfg.Panel.Username, cfg.Panel.Password)
 		if cerr != nil {
 			recordStep(3, "validate_xui_mcp", "Validate 3x-ui & MCP", "warn", "3x-ui client init failed: "+orchestration.RedactString(cerr.Error()))
 			addPrereq("Fix 3x-ui URL or credentials")
-		} else if kerr := xc.CheckConnectivity(ctx); kerr != nil {
+		} else if kerr := xc.CheckConnectivity(xCtx); kerr != nil {
 			recordStep(3, "validate_xui_mcp", "Validate 3x-ui & MCP", "warn", "3x-ui unreachable/unauthorized: "+orchestration.RedactString(kerr.Error()))
 			addPrereq("Ensure 3x-ui panel API is reachable and credentials are valid")
 		} else {
 			xuiOK = true
 			mc := mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
-			if _, merr := mc.Initialize(ctx); merr != nil {
+			if _, merr := mc.Initialize(xCtx); merr != nil {
 				switch {
 				case errors.Is(merr, mcp.ErrDisabled):
 					mcpState = "disabled"
@@ -289,7 +337,7 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 				}
 				recordStep(3, "validate_xui_mcp", "Validate 3x-ui & MCP", "warn", "3x-ui REST API connected; MCP="+mcpState)
 			} else {
-				tools, terr := mc.ListTools(ctx)
+				tools, terr := mc.ListTools(xCtx)
 				mcpState = fmt.Sprintf("enabled (%d tools)", len(tools))
 				if terr != nil {
 					mcpState = "enabled (tools list failed)"
@@ -297,6 +345,7 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 				recordStep(3, "validate_xui_mcp", "Validate 3x-ui & MCP", "ok", "3x-ui REST API & MCP "+mcpState)
 			}
 		}
+		xCancel()
 	}
 	saveCheckpoint("validate_xui_mcp", false)
 
@@ -396,11 +445,16 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 		if cferr != nil {
 			recordStep(5, "configure_telegram_cloudflare", "Cloudflare DNS & Telegram setup", "warn", "Cloudflare credentials incomplete: "+orchestration.RedactString(cferr.Error()))
 			addPrereq("Configure valid Cloudflare API token (cloudflare_token_file or env)")
-		} else if zerr := cf.ValidateZoneAuthorization(ctx, cfg.DNSManager.AllowedZones[0]); zerr != nil {
-			recordStep(5, "configure_telegram_cloudflare", "Cloudflare DNS & Telegram setup", "warn", "Cloudflare zone check failed: "+orchestration.RedactString(zerr.Error()))
-			addPrereq("Verify Cloudflare zone ownership/network access")
 		} else {
-			recordStep(5, "configure_telegram_cloudflare", "Cloudflare DNS & Telegram setup", "ok", fmt.Sprintf("Cloudflare authorized zones verified=%v (secrets not logged)", cfg.DNSManager.AllowedZones))
+			cfCtx, cfCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			zerr := cf.ValidateZoneAuthorization(cfCtx, cfg.DNSManager.AllowedZones[0])
+			cfCancel()
+			if zerr != nil {
+				recordStep(5, "configure_telegram_cloudflare", "Cloudflare DNS & Telegram setup", "warn", "Cloudflare zone check failed: "+orchestration.RedactString(zerr.Error()))
+				addPrereq("Verify Cloudflare zone ownership/network access")
+			} else {
+				recordStep(5, "configure_telegram_cloudflare", "Cloudflare DNS & Telegram setup", "ok", fmt.Sprintf("Cloudflare authorized zones verified=%v (secrets not logged)", cfg.DNSManager.AllowedZones))
+			}
 		}
 	default:
 		recordStep(5, "configure_telegram_cloudflare", "Cloudflare DNS & Telegram setup", "ok", fmt.Sprintf("provider=%s zones=%v", cfg.DNSManager.Provider, cfg.DNSManager.AllowedZones))
@@ -497,30 +551,130 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 	}
 	saveCheckpoint("configure_ai", false)
 
-	// Step 7: Detect or deploy approved dedicated n8n instance.
+	// Step 7: Detect or deploy approved dedicated n8n instance & initialize loopback owner securely.
 	if interactive && !*deployN8N && !cfg.N8N.Enabled {
 		fmt.Fprintf(out, "Deploy dedicated n8n workflow container? [y/N]: ")
 		if strings.EqualFold(readTrimmedLine(reader), "y") {
 			*deployN8N = true
 		}
 	}
-	n8nDir := cfg.N8N.TemplateDir
-	if strings.TrimSpace(n8nDir) == "" {
-		n8nDir = filepath.Join("deploy", "n8n")
-		if !pathExists(n8nDir) {
-			n8nDir = filepath.Join(cfgDir, "n8n")
-		}
+	n8nDir := resolveN8NTemplatesDir("", cfg.N8N.TemplateDir, cfgPath)
+	detCtx, detCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	detectedName, detectedRunning := orchestration.DetectDedicatedN8NContainer(detCtx, nil, cfg.N8N.ContainerName)
+	detCancel()
+
+	var (
+		n8nDeployFailed bool
+		ownerRes        *orchestration.OwnerSetupResult
+		ownerCredsFile  = filepath.Join(n8nDir, "secrets", "owner_credentials")
+		streamOut       io.Writer
+	)
+	if !*jsonOut {
+		streamOut = out
 	}
-	detectedName, detectedRunning := orchestration.DetectDedicatedN8NContainer(ctx, nil, cfg.N8N.ContainerName)
+
+	ensureOwnerIfNeeded := func(baseURL string, failOnErr bool) (string, bool) {
+		if *skipOwnerSetup || !isLoopbackRawURL(baseURL) {
+			return "", true
+		}
+		targetEmail := strings.TrimSpace(*ownerEmail)
+		pCtx, pCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		pState := orchestration.ProbeSettings(pCtx, &http.Client{Timeout: 10 * time.Second}, baseURL)
+		pCancel()
+		if pState == orchestration.SettingsPendingOwner && interactive && !visited["owner-email"] {
+			fmt.Fprintf(out, "n8n owner email (%s): ", orchestration.DefaultOwnerEmail)
+			if ans := readTrimmedLine(reader); ans != "" {
+				targetEmail = ans
+			}
+		}
+		oCtx, oCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		or, oerr := orchestration.EnsureOwnerAccount(oCtx, orchestration.OwnerSetupOptions{
+			BaseURL:         baseURL,
+			CredentialsFile: ownerCredsFile,
+			Email:           targetEmail,
+			Progress:        emitInitProgress,
+		})
+		oCancel()
+		ownerRes = &or
+		if oerr != nil {
+			msg := orchestration.RedactString(oerr.Error())
+			addPrereq("Initialize n8n owner account over loopback: clivpn n8n setup --setup-owner")
+			if failOnErr {
+				return "owner setup failed: " + msg, false
+			}
+			return "owner check warning: " + msg, true
+		}
+		if or.Status == "created" {
+			auditN8NOwnerInitialized(st, "clivpn-init", or)
+			return fmt.Sprintf("owner initialized over loopback (%s, creds=%s)", or.Email, or.CredentialsFile), true
+		}
+		return "owner=" + or.Status, true
+	}
+
 	switch {
 	case *deployN8N:
-		if derr := runN8NSetupCLI(out, cfg, cfgPath, st, n8nDir, "", "", "clivpn-init", true, true, false, true, false); derr != nil {
-			recordStep(7, "detect_or_deploy_n8n", "Detect or deploy n8n", "warn", "n8n deploy failed: "+orchestration.RedactString(derr.Error()))
-			addPrereq("Run 'clivpn n8n setup --deploy --install --yes' with Docker running")
-		} else {
-			cfg, _ = config.Load(cfgPath)
-			recordStep(7, "detect_or_deploy_n8n", "Detect or deploy n8n", "ok", fmt.Sprintf("deployed & configured dedicated n8n container (%s)", cfg.N8N.BaseURL))
+		nCfg := cfg.N8N
+		if strings.TrimSpace(nCfg.BaseURL) == "" {
+			nCfg.BaseURL = orchestration.DefaultDedicatedBaseURL
 		}
+		nCfg.Management = "docker"
+		if isLoopbackRawURL(nCfg.BaseURL) {
+			nCfg.AllowInsecureLoopback = true
+		}
+		if strings.TrimSpace(nCfg.ContainerName) == "" {
+			nCfg.ContainerName = "clivpn-n8n"
+		}
+		nCfg.TemplateDir = n8nDir
+
+		d, derr := orchestration.DeployDedicated(context.Background(), nCfg, orchestration.DeployOptions{
+			Dir:              n8nDir,
+			Actor:            "clivpn-init",
+			Progress:         emitInitProgress,
+			StreamOutput:     streamOut,
+			PullStartTimeout: 10 * time.Minute,
+			ReadyTimeout:     180 * time.Second,
+		})
+		if d.SigningSecret != "" && d.Started {
+			secretPath := filepath.Join(cfgDir, "n8n_signing.secret")
+			if werr := os.WriteFile(secretPath, []byte(d.SigningSecret+"\n"), 0o600); werr != nil {
+				n8nDeployFailed = true
+				addPrereq("Fix permissions to write n8n_signing.secret and rerun 'clivpn init --deploy-n8n --resume'")
+				recordStep(7, "detect_or_deploy_n8n", "Detect or deploy n8n", "fail", "save n8n signing secret failed: "+werr.Error())
+				break
+			}
+			nCfg.SigningSecretFile = secretPath
+		}
+		if derr != nil || !d.OK() {
+			n8nDeployFailed = true
+			detail := d.FirstError()
+			if derr != nil {
+				detail = orchestration.RedactString(derr.Error())
+			}
+			addPrereq("Ensure Docker is running and retry 'clivpn init --deploy-n8n --resume' (or 'clivpn n8n setup --deploy --install --yes')")
+			recordStep(7, "detect_or_deploy_n8n", "Detect or deploy n8n", "fail", "n8n deploy failed: "+detail)
+			break
+		}
+		nCfg.Enabled = true
+		nCfg.BaseURL = d.BaseURL
+		if isLoopbackRawURL(nCfg.BaseURL) {
+			nCfg.AllowInsecureLoopback = true
+		}
+		cfg.N8N = nCfg
+		trueVal := true
+		cfg.Operator.N8N = &config.OperatorN8NConfig{Enabled: &trueVal, URL: d.BaseURL}
+
+		ownerDetail, ownerOK := ensureOwnerIfNeeded(nCfg.BaseURL, true)
+		if !ownerOK {
+			n8nDeployFailed = true
+			recordStep(7, "detect_or_deploy_n8n", "Detect or deploy n8n", "fail", fmt.Sprintf("deployed n8n (%s), %s", nCfg.BaseURL, ownerDetail))
+		} else {
+			msg := fmt.Sprintf("deployed & ready (%s)", nCfg.BaseURL)
+			if ownerDetail != "" {
+				msg += "; " + ownerDetail
+			}
+			recordStep(7, "detect_or_deploy_n8n", "Detect or deploy n8n", "ok", msg)
+		}
+
 	case detectedRunning:
 		if cfg.N8N.Management == "" || cfg.N8N.Management == "none" {
 			cfg.N8N.Management = "docker"
@@ -533,34 +687,88 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 			cfg.N8N.AllowInsecureLoopback = true
 		}
 		cfg.N8N.Enabled = true
-		recordStep(7, "detect_or_deploy_n8n", "Detect or deploy n8n", "ok", fmt.Sprintf("detected running n8n container %q at %s", detectedName, cfg.N8N.BaseURL))
+		if strings.TrimSpace(cfg.N8N.TemplateDir) == "" {
+			cfg.N8N.TemplateDir = n8nDir
+		}
+		ownerDetail, _ := ensureOwnerIfNeeded(cfg.N8N.BaseURL, false)
+		msg := fmt.Sprintf("detected running n8n container %q at %s", detectedName, cfg.N8N.BaseURL)
+		if ownerDetail != "" {
+			msg += "; " + ownerDetail
+		}
+		recordStep(7, "detect_or_deploy_n8n", "Detect or deploy n8n", "ok", msg)
+
 	case cfg.N8N.Enabled:
 		if isLoopbackRawURL(cfg.N8N.BaseURL) {
 			cfg.N8N.AllowInsecureLoopback = true
 		}
 		recordStep(7, "detect_or_deploy_n8n", "Detect or deploy n8n", "ok", fmt.Sprintf("existing n8n configuration retained (mode=%s)", cfg.N8N.Management))
+
 	default:
 		recordStep(7, "detect_or_deploy_n8n", "Detect or deploy n8n", "skipped", "optional n8n disabled; local deterministic automation works without n8n")
 	}
 	saveCheckpoint("detect_or_deploy_n8n", false)
 
-	// Step 8: Import and verify bundled n8n workflows automatically.
-	if !cfg.N8N.Enabled {
+	// Step 8: Install templates on disk, validate, and import/publish bundled n8n workflows with retries.
+	if n8nDeployFailed {
+		recordStep(8, "verify_n8n_workflows", "Verify & import bundled n8n workflows", "skipped", "skipped because n8n deployment failed in step 7")
+	} else if !cfg.N8N.Enabled {
 		recordStep(8, "verify_n8n_workflows", "Verify & import bundled n8n workflows", "skipped", "n8n disabled")
-	} else if tpls, terr := orchestration.ValidateWorkflowTemplates(n8nDir); terr != nil {
-		recordStep(8, "verify_n8n_workflows", "Verify & import bundled n8n workflows", "warn", "bundled templates invalid: "+terr.Error())
-		addPrereq("Verify bundled n8n workflows via 'clivpn n8n validate'")
 	} else {
-		mgr, _ := orchestration.NewWorkflowManager(cfg.N8N, nil)
-		srep := orchestration.RunSetup(ctx, cfg.N8N, st, mgr, orchestration.SetupOptions{
-			Install: cfg.N8N.Management == "docker",
-			Actor:   "clivpn-init",
-		})
-		if srep.OK {
-			recordStep(8, "verify_n8n_workflows", "Verify & import bundled n8n workflows", "ok", fmt.Sprintf("%d bundled workflows verified/current", len(tpls)))
+		var installErr error
+		if strings.TrimSpace(cfg.N8N.TemplateDir) == "" || !orchestration.HasAllBundledTemplates(n8nDir) {
+			if !pathExists(n8nDir) || !orchestration.HasAllBundledTemplates(n8nDir) {
+				_, installErr = orchestration.InstallBundledTemplates(n8nDir, false)
+			}
+			if installErr == nil {
+				cfg.N8N.TemplateDir = n8nDir
+			}
+		}
+		if installErr != nil {
+			addPrereq("Install valid n8n templates via 'clivpn n8n install-templates'")
+			recordStep(8, "verify_n8n_workflows", "Verify & import bundled n8n workflows", "fail", "template install failed: "+orchestration.RedactString(installErr.Error()))
+		} else if tpls, terr := orchestration.ValidateWorkflowTemplates(cfg.N8N.TemplateDir); terr != nil {
+			status := "warn"
+			if *deployN8N {
+				status = "fail"
+			}
+			recordStep(8, "verify_n8n_workflows", "Verify & import bundled n8n workflows", status, "bundled templates invalid: "+terr.Error())
+			addPrereq("Verify bundled n8n workflows via 'clivpn n8n validate'")
 		} else {
-			recordStep(8, "verify_n8n_workflows", "Verify & import bundled n8n workflows", "warn", fmt.Sprintf("templates valid (%d), instance verification incomplete: run 'clivpn n8n setup --install --yes'", len(tpls)))
-			addPrereq("Verify live n8n workflows via 'clivpn n8n setup'")
+			mgr, _ := orchestration.NewWorkflowManager(cfg.N8N, nil)
+			wCtx, wCancel := context.WithTimeout(context.Background(), 8*time.Minute)
+			srep := orchestration.RunSetup(wCtx, cfg.N8N, st, mgr, orchestration.SetupOptions{
+				Install:            cfg.N8N.Management == "docker",
+				Actor:              "clivpn-init",
+				RegistrationWait:   90 * time.Second,
+				ReadyWait:          180 * time.Second,
+				Progress:           emitInitProgress,
+				SkipCallbackProbe:  true,
+				WorkflowRetries:    3,
+				WorkflowRetryDelay: 3 * time.Second,
+				WorkflowTimeout:    2 * time.Minute,
+			})
+			wCancel()
+			if srep.OK {
+				retried := 0
+				for _, wf := range srep.Workflows {
+					if wf.Attempts > 1 {
+						retried++
+					}
+				}
+				detail := fmt.Sprintf("%d bundled workflows verified/current", len(tpls))
+				if retried > 0 {
+					detail = fmt.Sprintf("%s (%d recovered after retry)", detail, retried)
+				}
+				recordStep(8, "verify_n8n_workflows", "Verify & import bundled n8n workflows", "ok", detail)
+			} else {
+				status := "warn"
+				if cfg.N8N.Management == "docker" && (*deployN8N || detectedRunning) {
+					status = "fail"
+				}
+				recordStep(8, "verify_n8n_workflows", "Verify & import bundled n8n workflows", status,
+					fmt.Sprintf("%s; run 'clivpn n8n setup --install --yes'", firstFailedSetupDetail(srep)))
+				addPrereq("Verify live n8n workflows via 'clivpn n8n setup --install --yes'")
+			}
 		}
 	}
 	saveCheckpoint("verify_n8n_workflows", false)
@@ -568,7 +776,8 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 	// Step 9: Discover approved local core artifacts and isolated lab capabilities.
 	now := time.Now().UTC()
 	var discoveredCores int
-	labDockerOK := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").Run() == nil
+	labCtx, labCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	labDockerOK := exec.CommandContext(labCtx, "docker", "info", "--format", "{{.ServerVersion}}").Run() == nil
 	if cfg.Capability.Enabled || strings.TrimSpace(cfg.Capability.XrayBinaryPath) != "" || strings.TrimSpace(cfg.Capability.SingBoxBinaryPath) != "" || xuiOK {
 		timeout := time.Duration(cfg.Capability.DiscoveryTimeoutSeconds) * time.Second
 		if timeout <= 0 {
@@ -585,18 +794,19 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 			if strings.TrimSpace(spec.Path) == "" {
 				continue
 			}
-			if inv, derr := capability.DiscoverBinaryWithTTL(ctx, spec, timeout, ttl, now); derr == nil && inv.Available {
+			if inv, derr := capability.DiscoverBinaryWithTTL(labCtx, spec, timeout, ttl, now); derr == nil && inv.Available {
 				discoveredCores++
 				_ = st.UpsertCoreInventory(coreInventoryToRecord(inv))
 			}
 		}
 		if xuiOK {
-			if pInv, perr := capability.DiscoverPanelWithTTL(ctx, panelMetadataAdapter{cfg: cfg.Panel}, ttl, now); perr == nil && pInv.Available {
+			if pInv, perr := capability.DiscoverPanelWithTTL(labCtx, panelMetadataAdapter{cfg: cfg.Panel}, ttl, now); perr == nil && pInv.Available {
 				discoveredCores++
 				_ = st.UpsertCoreInventory(coreInventoryToRecord(pInv))
 			}
 		}
 	}
+	labCancel()
 	invs, _ := st.ListCoreInventory()
 	availCount := 0
 	for _, iv := range invs {
@@ -664,15 +874,12 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 	}
 	saveCheckpoint("external_field_agents", false)
 
-	// Step 12: Validate, atomically save YAML, reconcile SQLite, and reload daemon if active.
-	if cfg.Panel.LocalCollect {
-		// Ensure valid automation defaults never fail Validate without explicit authorization.
+	// Step 12: Validate, atomically save YAML, preserve/sync SQLite mode, reload/start daemon, and verify n8n callback.
+	if err := config.Validate(cfg); err != nil {
+		return fmt.Errorf("validate initialized configuration: %w", err)
 	}
-	if verr := config.Validate(cfg); verr != nil {
-		return fmt.Errorf("validate initialized configuration: %w", verr)
-	}
-	if serr := config.Save(cfgPath, cfg); serr != nil {
-		return fmt.Errorf("save configuration: %w", serr)
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return fmt.Errorf("save configuration: %w", err)
 	}
 	reloaded, lerr := config.Load(cfgPath)
 	if lerr != nil {
@@ -683,53 +890,105 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 	}
 	cfg = reloaded
 
-	if serr := st.SetSetting("operator_performance_objective", cfg.Objective()); serr != nil {
+	if err := st.SetSetting("operator_performance_objective", cfg.Objective()); err != nil {
 		if readOrigErr == nil {
 			_ = os.WriteFile(cfgPath, origBytes, 0o600)
 		}
-		return fmt.Errorf("sync objective to SQLite: %w", serr)
+		return fmt.Errorf("sync objective to SQLite: %w", err)
 	}
 	if rtPost, rerr := buildAutomationRuntime(cfg, st); rerr == nil && rtPost.Orchestrator != nil {
 		rtPost.SetConfigPath(cfgPath)
-		if _, merr := rtPost.Orchestrator.SyncModeToConfig("clivpn-init"); merr != nil {
-			_ = rtPost.Close()
-			return fmt.Errorf("sync automation mode: %w", merr)
+		if modeSelected {
+			if merr := rtPost.Orchestrator.SetMode(selectedMode, "clivpn-init"); merr != nil {
+				_ = rtPost.Close()
+				if readOrigErr == nil {
+					_ = os.WriteFile(cfgPath, origBytes, 0o600)
+				}
+				return fmt.Errorf("persist selected automation mode %q: %w", selectedMode, merr)
+			}
+		} else {
+			if _, merr := rtPost.Orchestrator.SyncModeToConfig("clivpn-init"); merr != nil {
+				_ = rtPost.Close()
+				if readOrigErr == nil {
+					_ = os.WriteFile(cfgPath, origBytes, 0o600)
+				}
+				return fmt.Errorf("sync automation mode: %w", merr)
+			}
 		}
-		cfg, _ = config.Load(cfgPath)
+		if syncedCfg, cerr := config.Load(cfgPath); cerr == nil {
+			cfg = syncedCfg
+		}
 		_ = rtPost.Close()
 	}
 
-	reloadNote := "systemd service clivpn inactive (start with 'systemctl start clivpn')"
-	if *skipReload {
-		reloadNote = "daemon reload skipped (--skip-reload)"
-	} else if runtime.GOOS == "linux" && exec.Command("systemctl", "is-active", "--quiet", "clivpn").Run() == nil {
-		if rOut, rErr := exec.Command("systemctl", "restart", "clivpn").CombinedOutput(); rErr != nil {
-			recordStep(12, "save_validate_reload", "Save, validate & reload daemon", "warn",
-				fmt.Sprintf("config validated & saved, but daemon restart failed (%v): %s", rErr, strings.TrimSpace(string(rOut))))
-			addPrereq("Restart clivpn service manually: systemctl restart clivpn")
-		} else {
-			reloadNote = "config validated, saved, and clivpn systemd service restarted"
-			recordStep(12, "save_validate_reload", "Save, validate & reload daemon", "ok", reloadNote)
+	var cbVerified *bool
+	step12Status := "ok"
+	step12Detail := "config validated & saved"
+	switch {
+	case *skipReload:
+		step12Detail += "; daemon reload skipped (--skip-reload)"
+		if cfg.N8N.Enabled && cfg.N8N.Management == "docker" {
+			step12Detail += " (callback verification pending until daemon starts)"
 		}
-	} else {
-		recordStep(12, "save_validate_reload", "Save, validate & reload daemon", "ok", "config validated & saved; "+reloadNote)
+	default:
+		askStart := false
+		if !systemdServiceActive("clivpn") && systemdUnitInstalled("clivpn") {
+			if *deployN8N {
+				askStart = true
+			} else if interactive {
+				fmt.Fprintf(out, "Start clivpn systemd service now? [Y/n]: ")
+				ans := readTrimmedLine(reader)
+				askStart = ans == "" || strings.EqualFold(ans, "y") || strings.EqualFold(ans, "yes")
+			}
+		}
+		svcStatus, svcDetail, active, _ := systemctlRestartOrStart("clivpn", askStart)
+		step12Detail += "; " + svcDetail
+		if svcStatus == "warn" {
+			step12Status = "warn"
+			addPrereq("Start or restart clivpn service manually: systemctl restart clivpn")
+		} else if active && cfg.N8N.Enabled && cfg.N8N.Management == "docker" {
+			if mgr, merr := orchestration.NewWorkflowManager(cfg.N8N, nil); merr == nil {
+				if dm, ok := mgr.(*orchestration.DockerCLIManager); ok {
+					cbCtx, cbCancel := context.WithTimeout(context.Background(), 25*time.Second)
+					okCB, cbFindings := orchestration.VerifyCallbackReachability(cbCtx, cfg.N8N, dm, 20*time.Second, emitInitProgress)
+					cbCancel()
+					cbVerified = &okCB
+					if okCB {
+						step12Detail += "; callback listener verified reachable from n8n"
+					} else {
+						step12Status = "warn"
+						msg := "callback listener unreachable from n8n after service start"
+						if len(cbFindings) > 0 {
+							msg = cbFindings[0].Message
+						}
+						step12Detail += "; " + msg
+						addPrereq(msg)
+					}
+				}
+			}
+		}
 	}
-	if len(steps) < 12 {
-		recordStep(12, "save_validate_reload", "Save, validate & reload daemon", "ok", "config validated & saved; "+reloadNote)
-	}
+	recordStep(12, "save_validate_reload", "Save, validate & reload daemon", step12Status, step12Detail)
 	saveCheckpoint("save_validate_reload", false)
 
 	// Step 13: Run unified readiness + doctor checks and produce one concise truthful summary.
-	checks := doctor.RunWithStore(ctx, cfg, st, cfgPath)
+	docCtx, docCancel := context.WithTimeout(context.Background(), 45*time.Second)
+	checks := doctor.RunWithStore(docCtx, cfg, st, cfgPath)
 	var readiness automation.ReadinessReport
 	if rtFinal, rerr := buildAutomationRuntime(cfg, st); rerr == nil {
 		rtFinal.SetConfigPath(cfgPath)
-		readiness = rtFinal.Readiness(ctx)
+		readiness = rtFinal.Readiness(docCtx)
 		_ = rtFinal.Close()
 	}
+	docCancel()
 
 	var actions []string
-	failCount, warnCount := 0, 0
+	failCount, warnCount, stepFailCount := 0, 0, 0
+	for _, s := range steps {
+		if s.Status == "fail" {
+			stepFailCount++
+		}
+	}
 	for _, c := range checks {
 		switch c.Status {
 		case doctor.Fail:
@@ -750,41 +1009,60 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 		addPrereq(a)
 	}
 
-	allReady := failCount == 0 && warnCount == 0 && len(prereqs) == 0 && readiness.ApprovalReady
-	readinessDetail := fmt.Sprintf("state=%s monitoring_ready=%v approval_ready=%v controlled_auto_ready=%v fails=%d warns=%d",
-		firstNonEmpty(readiness.OverallState, "evaluated"), readiness.MonitoringReady, readiness.ApprovalReady, readiness.ControlledAutoReady, failCount, warnCount)
+	overallOK := failCount == 0 && stepFailCount == 0
+	allReady := overallOK && warnCount == 0 && len(prereqs) == 0 && readiness.ApprovalReady
+	readinessDetail := fmt.Sprintf("state=%s monitoring_ready=%v approval_ready=%v controlled_auto_ready=%v step_fails=%d doctor_fails=%d warns=%d",
+		firstNonEmpty(readiness.OverallState, "evaluated"), readiness.MonitoringReady, readiness.ApprovalReady, readiness.ControlledAutoReady, stepFailCount, failCount, warnCount)
 	step13Status := "warn"
 	if allReady {
 		step13Status = "ok"
-	} else if failCount > 0 {
+	} else if !overallOK {
 		step13Status = "fail"
 	}
 	recordStep(13, "readiness_summary", "Unified operational readiness check", step13Status, readinessDetail)
-	saveCheckpoint("readiness_summary", failCount == 0)
+	saveCheckpoint("readiness_summary", overallOK)
 
 	if *jsonOut {
-		return writeJSONOut(out, map[string]any{
+		if jerr := writeJSONOut(out, map[string]any{
 			"version":                 version,
+			"ok":                      overallOK,
 			"config_path":             cfgPath,
 			"config_created":          created,
 			"resumed":                 resumed,
 			"all_ready":               allReady,
+			"step_failures":           stepFailCount,
+			"doctor_failures":         failCount,
+			"owner_setup":             ownerRes,
+			"callback_verified":       cbVerified,
 			"steps":                   steps,
 			"checks":                  checks,
 			"readiness":               readiness,
 			"operator_actions":        actions,
 			"prerequisites_remaining": prereqs,
-		})
+		}); jerr != nil {
+			return jerr
+		}
+		if stepFailCount > 0 {
+			return fmt.Errorf("initialization failed (%d failed step(s))", stepFailCount)
+		}
+		return nil
 	}
 
-	fmt.Fprintf(out, "\nCLIVPN %s Initialization Summary (config=%s created=%v resumed=%v)\n", version, cfgPath, created, resumed)
-	for _, s := range steps {
-		fmt.Fprintf(out, "  [%2d/13] [%-7s] %-38s %s\n", s.Step, strings.ToUpper(s.Status), s.Title, s.Detail)
+	statusLabel := "PARTIAL"
+	if allReady {
+		statusLabel = "READY"
+	} else if !overallOK {
+		statusLabel = "FAILED"
 	}
-	fmt.Fprintf(out, "\nReadiness: %s | MonitoringReady=%v ApprovalReady=%v ControlledAutoReady=%v\n",
+	fmt.Fprintf(out, "\nCLIVPN %s Initialization Result: %s (config=%s created=%v resumed=%v step_fails=%d doctor_fails=%d warns=%d)\n",
+		version, statusLabel, cfgPath, created, resumed, stepFailCount, failCount, warnCount)
+	fmt.Fprintf(out, "Readiness: %s | MonitoringReady=%v ApprovalReady=%v ControlledAutoReady=%v\n",
 		firstNonEmpty(readiness.OverallState, "unknown"), readiness.MonitoringReady, readiness.ApprovalReady, readiness.ControlledAutoReady)
+	if ownerRes != nil && ownerRes.CredentialsFile != "" {
+		fmt.Fprintf(out, "n8n Owner Credentials File (0600, keep local): %s\n", ownerRes.CredentialsFile)
+	}
 
-	if len(prereqs) > 0 || failCount > 0 || warnCount > 0 {
+	if len(prereqs) > 0 || !overallOK || warnCount > 0 {
 		fmt.Fprintln(out, "\nRemaining Manual Prerequisites / Operator Actions:")
 		for _, p := range prereqs {
 			fmt.Fprintf(out, "  - %s\n", p)
@@ -794,6 +1072,9 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 		}
 	} else {
 		fmt.Fprintln(out, "\nAll required subsystems verified ready.")
+	}
+	if stepFailCount > 0 {
+		return fmt.Errorf("initialization failed (%d failed step(s))", stepFailCount)
 	}
 	return nil
 }
