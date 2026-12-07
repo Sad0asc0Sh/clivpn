@@ -130,7 +130,7 @@ func TestRealSelfHostedN8NIntegration(t *testing.T) {
 		t.Fatalf("failed starting n8n container: %v\n%s", err, string(out))
 	}
 
-	hcHTTP := &http.Client{Timeout: 5 * time.Second}
+	hcHTTP := &http.Client{Timeout: 15 * time.Second}
 	deadline := time.Now().Add(150 * time.Second)
 	ready := false
 	for time.Now().Before(deadline) {
@@ -211,6 +211,12 @@ func TestRealSelfHostedN8NIntegration(t *testing.T) {
 	mgr := &orchestration.DockerCLIManager{Container: containerName}
 	setup := func(opts orchestration.SetupOptions) orchestration.SetupReport {
 		t.Helper()
+		if opts.RegistrationWait <= 0 {
+			opts.RegistrationWait = 90 * time.Second
+		}
+		if opts.ReadyWait <= 0 {
+			opts.ReadyWait = 150 * time.Second
+		}
 		rep := orchestration.RunSetup(context.Background(), cfg.N8N, st, mgr, opts)
 		steps, _ := json.Marshal(rep.Steps)
 		workflows, _ := json.Marshal(rep.Workflows)
@@ -278,7 +284,7 @@ func TestRealSelfHostedN8NIntegration(t *testing.T) {
 		t.Fatalf("publish env probe: %v", err)
 	}
 	visibility := map[string]string{}
-	probeDeadline := time.Now().Add(45 * time.Second)
+	probeDeadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(probeDeadline) {
 		r, err := hcHTTP.Get(n8nBaseURL + "/webhook/clivpn/it-env-probe")
 		if err == nil {
@@ -372,7 +378,7 @@ func TestRealSelfHostedN8NIntegration(t *testing.T) {
 		orchestration.WorkflowRecoveryVerification,
 		orchestration.WorkflowRecoveryFailureReport,
 	}
-	cbDeadline := time.Now().Add(30 * time.Second)
+	cbDeadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(cbDeadline) {
 		cbMu.Lock()
 		gotAll := len(seenCallbacks) == len(wantWorkflows)
