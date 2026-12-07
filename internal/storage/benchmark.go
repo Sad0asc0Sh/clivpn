@@ -694,7 +694,7 @@ func (s *Store) ListBenchmarkAgents() ([]BenchmarkAgent, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []BenchmarkAgent
+	out := []BenchmarkAgent{}
 	for rows.Next() {
 		a, err := scanBenchmarkAgent(rows.Scan)
 		if err != nil {
@@ -794,7 +794,7 @@ func (s *Store) ListBenchmarkEndpoints() ([]BenchmarkEndpoint, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []BenchmarkEndpoint
+	out := []BenchmarkEndpoint{}
 	for rows.Next() {
 		e, err := scanBenchmarkEndpoint(rows.Scan)
 		if err != nil {
@@ -867,7 +867,7 @@ func (s *Store) ListBenchmarkJobs(limit int) ([]BenchmarkJob, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []BenchmarkJob
+	out := []BenchmarkJob{}
 	for rows.Next() {
 		j, err := scanBenchmarkJob(rows.Scan)
 		if err != nil {
@@ -885,7 +885,7 @@ func (s *Store) ActiveBenchmarkJobs() ([]BenchmarkJob, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []BenchmarkJob
+	out := []BenchmarkJob{}
 	for rows.Next() {
 		j, err := scanBenchmarkJob(rows.Scan)
 		if err != nil {
@@ -1582,7 +1582,7 @@ func (s *Store) ListExperimentDefinitions() ([]ExperimentDefinitionRecord, error
 		return nil, err
 	}
 	defer rows.Close()
-	var out []ExperimentDefinitionRecord
+	out := []ExperimentDefinitionRecord{}
 	for rows.Next() {
 		d, err := scanExperimentDef(rows.Scan)
 		if err != nil {

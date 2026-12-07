@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"clivpn/internal/ai"
 	"clivpn/internal/automation"
 	"clivpn/internal/benchmark"
 	"clivpn/internal/capability"
@@ -26,6 +27,7 @@ import (
 	"clivpn/internal/dnsmanager"
 	"clivpn/internal/doctor"
 	"clivpn/internal/geoip"
+	"clivpn/internal/lifecycle"
 	"clivpn/internal/mcp"
 	"clivpn/internal/orchestration"
 	"clivpn/internal/storage"
@@ -82,8 +84,14 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 		"ai-url": true, "ai-model": true, "ai-key-env": true, "ai-key-file": true, "ai-daily-budget": true,
 		"owner-email": true,
 	})
-	if err := fs.Parse(reordered); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reordered, out, `clivpn init — guided CLIVPN setup (use 'clivpn setup --all' for unified lifecycle controller)
+
+Usage:
+  clivpn init [--non-interactive] [--deploy-n8n] [--resume] [--mode monitor|shadow|approval] [--json]
+`); err != nil {
 		return err
+	} else if shown {
+		return nil
 	}
 	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
@@ -447,13 +455,19 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 			addPrereq("Configure valid Cloudflare API token (cloudflare_token_file or env)")
 		} else {
 			cfCtx, cfCancel := context.WithTimeout(context.Background(), 20*time.Second)
-			zerr := cf.ValidateZoneAuthorization(cfCtx, cfg.DNSManager.AllowedZones[0])
+			var failedZones []string
+			for _, z := range cfg.DNSManager.AllowedZones {
+				if zerr := cf.ValidateZoneAuthorization(cfCtx, z); zerr != nil {
+					failedZones = append(failedZones, z+": "+orchestration.RedactString(zerr.Error()))
+				}
+			}
 			cfCancel()
-			if zerr != nil {
-				recordStep(5, "configure_telegram_cloudflare", "Cloudflare DNS & Telegram setup", "warn", "Cloudflare zone check failed: "+orchestration.RedactString(zerr.Error()))
-				addPrereq("Verify Cloudflare zone ownership/network access")
+			if len(failedZones) > 0 {
+				recordStep(5, "configure_telegram_cloudflare", "Cloudflare DNS & Telegram setup", "warn",
+					fmt.Sprintf("Cloudflare check failed for %d/%d zones: %s", len(failedZones), len(cfg.DNSManager.AllowedZones), strings.Join(failedZones, "; ")))
+				addPrereq("Verify Cloudflare zone ownership/network access for all allowed zones")
 			} else {
-				recordStep(5, "configure_telegram_cloudflare", "Cloudflare DNS & Telegram setup", "ok", fmt.Sprintf("Cloudflare authorized zones verified=%v (secrets not logged)", cfg.DNSManager.AllowedZones))
+				recordStep(5, "configure_telegram_cloudflare", "Cloudflare DNS & Telegram setup", "ok", fmt.Sprintf("Cloudflare all %d authorized zones verified=%v (secrets not logged)", len(cfg.DNSManager.AllowedZones), cfg.DNSManager.AllowedZones))
 			}
 		}
 	default:
@@ -537,14 +551,21 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 		}
 	}
 	if cfg.AI.Enabled && strings.TrimSpace(cfg.AI.APIBaseURL) != "" {
-		hasKey := cfg.AI.ResolveAPIKey() != ""
-		if !hasKey {
-			recordStep(6, "configure_ai", "Optional AI supervisor & budget", "warn",
-				fmt.Sprintf("AI enabled (%s) without API key (deterministic offline fallback active); budget=%d/day", cfg.AI.Model, cfg.AI.MaxRequestsPerDay))
-			addPrereq("Provide AI API key (ai.api_key_file or ai.api_key_env)")
+		adv := ai.New(ai.Config{
+			Enabled: true, APIBaseURL: cfg.AI.APIBaseURL, APIKey: cfg.AI.ResolveAPIKey(),
+			Model: cfg.AI.Model, Language: cfg.AI.Language, DailyDigest: cfg.AI.DailyDigest,
+			ProxyURL: cfg.AI.ProxyURL, MaxRequestsPerDay: cfg.AI.MaxRequestsPerDay,
+		}, nil)
+		adv.SetLedger(st)
+		aiCtx, aiCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		probeRes := adv.CheckConnectivity(aiCtx)
+		aiCancel()
+		if probeRes.Operational {
+			recordStep(6, "configure_ai", "Optional AI supervisor & budget", "ok", probeRes.Detail)
 		} else {
-			recordStep(6, "configure_ai", "Optional AI supervisor & budget", "ok",
-				fmt.Sprintf("advisory AI configured (%s, %d req/day)", cfg.AI.Model, cfg.AI.MaxRequestsPerDay))
+			recordStep(6, "configure_ai", "Optional AI supervisor & budget", "warn",
+				fmt.Sprintf("AI %s: %s (deterministic offline fallback active)", probeRes.State, probeRes.Detail))
+			addPrereq("Verify AI provider URL, model, and key via real completion check")
 		}
 	} else {
 		recordStep(6, "configure_ai", "Optional AI supervisor & budget", "skipped", "optional AI disabled; deterministic offline reports active")
@@ -874,6 +895,9 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 	}
 	saveCheckpoint("external_field_agents", false)
 
+	// Apply Panel read-only capability & daily digest smart defaults safely before saving.
+	lifecycle.ApplyPanelSmartDefaults(cfg)
+
 	// Step 12: Validate, atomically save YAML, preserve/sync SQLite mode, reload/start daemon, and verify n8n callback.
 	if err := config.Validate(cfg); err != nil {
 		return fmt.Errorf("validate initialized configuration: %w", err)
@@ -1021,6 +1045,23 @@ func runGuidedInitCLI(out io.Writer, in io.Reader, args []string) error {
 	}
 	recordStep(13, "readiness_summary", "Unified operational readiness check", step13Status, readinessDetail)
 	saveCheckpoint("readiness_summary", overallOK)
+	stagesJSON, _ := json.Marshal(steps)
+	prereqsJSON, _ := json.Marshal(prereqs)
+	runState := lifecycle.StateDegraded
+	if allReady {
+		runState = lifecycle.StateReady
+	} else if !overallOK {
+		runState = lifecycle.StateFailed
+	}
+	runRec := storage.SetupRunRecord{
+		RunID: fmt.Sprintf("init-%d", time.Now().UTC().UnixNano()), Mode: cfg.Mode, State: runState, Version: version,
+		StagesJSON: string(stagesJSON), PrereqsJSON: string(prereqsJSON), StartedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	if overallOK {
+		runRec.CompletedAt = runRec.UpdatedAt
+		_ = st.SetSetting("installed_version", version)
+	}
+	_ = st.UpsertSetupRun(runRec)
 
 	if *jsonOut {
 		if jerr := writeJSONOut(out, map[string]any{

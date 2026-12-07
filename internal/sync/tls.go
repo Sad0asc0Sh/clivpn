@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -13,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -76,16 +78,36 @@ func pemDecodeCert(pemBytes []byte) []byte {
 	}
 }
 
-// PinVerify returns a VerifyPeerCertificate callback enforcing a SHA-256 pin.
+func normalizePins(pinHex string) []string {
+	var pins []string
+	for _, part := range strings.Split(pinHex, ",") {
+		p := strings.ToLower(strings.TrimSpace(part))
+		p = strings.TrimPrefix(p, "sha256:")
+		p = strings.ReplaceAll(p, ":", "")
+		if p != "" {
+			pins = append(pins, p)
+		}
+	}
+	return pins
+}
+
+// PinVerify returns a VerifyPeerCertificate callback enforcing one or more
+// comma-separated case-insensitive SHA-256 leaf certificate pins.
 func PinVerify(pinHex string) func([][]byte, [][]*x509.Certificate) error {
+	pins := normalizePins(pinHex)
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
 			return fmt.Errorf("no peer certificate")
 		}
-		sum := sha256Sum(rawCerts[0])
-		if sum != pinHex {
-			return fmt.Errorf("panel certificate pin mismatch")
+		if len(pins) == 0 {
+			return fmt.Errorf("no certificate pin configured")
 		}
-		return nil
+		sum := sha256Sum(rawCerts[0])
+		for _, want := range pins {
+			if subtle.ConstantTimeCompare([]byte(sum), []byte(want)) == 1 {
+				return nil
+			}
+		}
+		return fmt.Errorf("panel certificate pin mismatch")
 	}
 }

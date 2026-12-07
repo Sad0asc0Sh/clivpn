@@ -34,7 +34,7 @@ const (
 	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
 	MaxMessageBytes   = 4096
 	defaultAPIBase    = "https://api.telegram.org"
-	defaultVersion    = "v1.9.3"
+	defaultVersion    = "v1.10.0"
 	planTTL           = 15 * time.Minute
 	defaultPollSecond = 25
 )
@@ -147,6 +147,7 @@ type AutomationController interface {
 
 // Dependencies connects the router to live panel services.
 type Dependencies struct {
+	Config           *config.Config
 	Store            *storage.Store
 	Remediation      Remediator
 	Advisor          Advisor
@@ -157,6 +158,7 @@ type Dependencies struct {
 	KernelCheck      func() tuner.Report
 	Sync             func(ctx context.Context) (string, error)
 	MCPStatus        func(ctx context.Context) string
+	Repair           func(ctx context.Context, action string) (string, error)
 	BenchmarkConfig  config.BenchmarkConfig
 	BenchmarkStop    func(operator, reason string) (int, error)
 	CapabilityConfig config.CapabilityConfig
@@ -704,26 +706,66 @@ func (b *Bot) runAI(ctx context.Context, chatID int64) error {
 		input = automation.BuildAIInput(b.deps.Store, time.Hour, b.currentObjective())
 	}
 	if err == nil {
+		report := ""
+		source := "deterministic_fallback"
+		fallbackReason := ""
+		confidence := "insufficient_evidence"
+		if len(input.BenchmarkEvidence) > 0 && len(input.Routes) > 0 {
+			confidence = "medium"
+		} else if len(input.Routes) > 0 {
+			confidence = "low"
+		}
 		if b.deps.Advisor == nil {
-			report := ai.DeterministicAnalysisReport(input, b.cfg.Language)
-			return b.edit(ctx, chatID, status.MessageID, b.aiResultView(report), backKeyboard(b.cfg.Language))
+			fallbackReason = ai.FallbackDisabled
+			report = ai.DeterministicAnalysisReport(input, b.cfg.Language)
+		} else {
+			analysisCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+			if fa, ok := b.deps.Advisor.(interface {
+				AnalyzeOrFallback(context.Context, ai.Input) ai.AnalysisResult
+			}); ok {
+				res := fa.AnalyzeOrFallback(analysisCtx, input)
+				cancel()
+				report = res.Text
+				source = res.Source
+				fallbackReason = res.FallbackReason
+			} else {
+				var aerr error
+				report, aerr = b.deps.Advisor.Analyze(analysisCtx, input)
+				cancel()
+				if aerr != nil {
+					fallbackReason = ai.FallbackProviderFailed
+					report = ai.DeterministicAnalysisReport(input, b.cfg.Language) + "\n\n<i>" + html.EscapeString(localizeRawText(b.cfg.Language, aerr.Error())) + "</i>"
+				} else {
+					source = "ai"
+				}
+			}
 		}
-		analysisCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		if fa, ok := b.deps.Advisor.(interface {
-			AnalyzeOrFallback(context.Context, ai.Input) ai.AnalysisResult
-		}); ok {
-			res := fa.AnalyzeOrFallback(analysisCtx, input)
-			cancel()
-			return b.edit(ctx, chatID, status.MessageID, b.aiResultView(res.Text), backKeyboard(b.cfg.Language))
+		if b.deps.Store != nil && strings.TrimSpace(report) != "" {
+			repRaw, _ := json.Marshal(map[string]any{
+				"source":          source,
+				"fallback_reason": fallbackReason,
+				"objective":       input.Objective,
+			})
+			_ = b.deps.Store.InsertAIReport(storage.AIReportRecord{
+				Timestamp:          time.Now().UTC(),
+				Kind:               "on_demand",
+				Source:             source,
+				FallbackReason:     fallbackReason,
+				SummaryFA:          report,
+				ReportJSON:         string(repRaw),
+				EvidenceConfidence: confidence,
+			})
 		}
-		var report string
-		report, err = b.deps.Advisor.Analyze(analysisCtx, input)
-		cancel()
-		if err != nil {
-			report = ai.DeterministicAnalysisReport(input, b.cfg.Language) + "\n\n<i>" + html.EscapeString(localizeRawText(b.cfg.Language, err.Error())) + "</i>"
-			return b.edit(ctx, chatID, status.MessageID, b.aiResultView(report), backKeyboard(b.cfg.Language))
+		outText := b.aiResultView(report)
+		if source != "" {
+			srcLine := fmt.Sprintf("\n\n<i>%s: %s", localized(b.cfg.Language, "منبع", "Source"), html.EscapeString(source))
+			if fallbackReason != "" {
+				srcLine += fmt.Sprintf(" | fallback=%s", html.EscapeString(fallbackReason))
+			}
+			srcLine += fmt.Sprintf(" | %s: %s</i>", localized(b.cfg.Language, "اعتماد شواهد", "Confidence"), html.EscapeString(localizeLifecycleState(b.cfg.Language, confidence)))
+			outText += srcLine
 		}
-		return b.edit(ctx, chatID, status.MessageID, b.aiResultView(report), backKeyboard(b.cfg.Language))
+		return b.edit(ctx, chatID, status.MessageID, outText, backKeyboard(b.cfg.Language))
 	}
 	return b.reply(ctx, chatID, status.MessageID, "", nil, err)
 }

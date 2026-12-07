@@ -3,6 +3,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -10,9 +11,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"clivpn/internal/ai"
@@ -26,6 +30,7 @@ import (
 	"clivpn/internal/dashboard"
 	"clivpn/internal/doctor"
 	"clivpn/internal/geoip"
+	"clivpn/internal/lifecycle"
 	"clivpn/internal/mcp"
 	"clivpn/internal/notify"
 	"clivpn/internal/orchestration"
@@ -70,7 +75,7 @@ func SyncOnce(cfg *config.Config, store *storage.Store) (string, error) {
 		return "", err
 	}
 	for _, n := range nodes {
-		_ = store.UpsertNode(storage.Node{ID: n.ID, Name: n.Name, Addr: n.Addr, Online: n.Online, LastHeartbeat: time.Now()})
+		_ = store.UpsertPanelDiscoveredNode(n.ID, n.Name, n.Addr, n.Online, time.Now().UTC())
 	}
 	mcp := c.MCPStatus()
 	return fmt.Sprintf("synced %d inbounds, %d nodes from 3x-ui; MCP endpoint: %s", len(inbs), len(nodes), mcp), nil
@@ -106,10 +111,53 @@ func loadTokens(store *storage.Store) map[string]string {
 	return byToken
 }
 
-// SaveTokens persists the nodeID -> token map.
+// SaveTokens persists the nodeID -> token map and hashes entries into node_credentials.
 func SaveTokens(store *storage.Store, m map[string]string) error {
 	b, _ := json.Marshal(m)
-	return store.SetSetting("node_tokens", string(b))
+	if err := store.SetSetting("node_tokens", string(b)); err != nil {
+		return err
+	}
+	_, _ = MigrateLegacyNodeTokens(store)
+	return nil
+}
+
+// MigrateLegacyNodeTokens idempotently hashes any legacy plaintext
+// settings["node_tokens"] entries into SQLite node_credentials so existing
+// v1.9.x nodes keep authenticating immediately without manual re-enrollment.
+func MigrateLegacyNodeTokens(store *storage.Store) (int, error) {
+	if store == nil {
+		return 0, nil
+	}
+	raw, _ := store.Setting("node_tokens")
+	if strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	byNode := map[string]string{}
+	if err := json.Unmarshal([]byte(raw), &byNode); err != nil {
+		return 0, err
+	}
+	migrated := 0
+	now := time.Now().UTC()
+	for nodeID, tok := range byNode {
+		nodeID = strings.TrimSpace(nodeID)
+		tok = strings.TrimSpace(tok)
+		if nodeID == "" || tok == "" {
+			continue
+		}
+		th := xuisync.HashToken(tok)
+		if _, err := store.LookupActiveNodeCredentialByHash(th); err == nil {
+			continue
+		}
+		if err := store.InsertNodeCredential(storage.NodeCredentialRecord{
+			KeyID:     "legacy_" + th[:10],
+			NodeID:    nodeID,
+			TokenHash: th,
+			CreatedAt: now,
+		}); err == nil {
+			migrated++
+		}
+	}
+	return migrated, nil
 }
 
 // assignmentsFor returns the inbounds assigned to a node. When none are
@@ -148,7 +196,7 @@ func PanelExternalURL(cfg *config.Config) string {
 // RunPanel runs the master-panel daemon. The optional version is displayed in
 // the Telegram dashboard and defaults to the current release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.9.3"
+	panelVersion := "v1.10.0"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}
@@ -194,8 +242,10 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		nodeID = "master"
 	}
 	api := &xuisync.PanelAPI{
-		Store:  store,
-		Tokens: loadTokens(store),
+		Store:                store,
+		Tokens:               loadTokens(store),
+		PanelVersion:         panelVersion,
+		MinCompatibleVersion: xuisync.DefaultMinCompatibleNodeVersion,
 		Assign: func(nid string) []xuisync.Assignment {
 			inbs, _ := store.Inbounds()
 			return assignmentsFor(inbs, nid)
@@ -215,12 +265,17 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		}
 		api.BenchmarkHandler = evidence.NewPanelHandler(store, benchSched, resolver, cfg.Benchmark).Handler()
 		if cfg.Benchmark.Scheduler.Enabled {
-			go func() {
-				if err := benchSched.Run(ctx); err != nil {
-					fmt.Fprintf(os.Stderr, "benchmark scheduler: %v\n", err)
-				}
-			}()
-			defer benchSched.Shutdown()
+			br := lifecycle.EvaluateBenchmarkReadiness(cfg, store, time.Now().UTC())
+			if !br.ReadyForScheduling {
+				fmt.Fprintf(os.Stderr, "benchmark scheduler deferred (prerequisites missing: %s)\n", strings.Join(br.Prerequisites, "; "))
+			} else {
+				go func() {
+					if err := benchSched.Run(ctx); err != nil {
+						fmt.Fprintf(os.Stderr, "benchmark scheduler: %v\n", err)
+					}
+				}()
+				defer benchSched.Shutdown()
+			}
 		}
 	}
 
@@ -234,16 +289,20 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	}
 
 	srv := &http.Server{
-		Addr:      cfg.Panel.Listen,
-		Handler:   api.Handler(),
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		Addr:              cfg.Panel.Listen,
+		Handler:           api.Handler(),
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
+		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
 		if err := srv.ListenAndServeTLS(certPath, keyPath); err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "panel API: %v\n", err)
 		}
 	}()
-	defer srv.Close()
+	defer shutdownHTTPServer(srv, 10*time.Second)
 
 	var col *collector.Collector
 	if cfg.Panel.LocalCollect {
@@ -281,7 +340,14 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		if err != nil {
 			return fmt.Errorf("sub_proxy: %w", err)
 		}
-		spSrv := &http.Server{Addr: cfg.SubProxy.ListenAddr, Handler: sp.Handler()}
+		spSrv := &http.Server{
+			Addr:              cfg.SubProxy.ListenAddr,
+			Handler:           sp.Handler(),
+			ReadHeaderTimeout: 15 * time.Second,
+			ReadTimeout:       60 * time.Second,
+			WriteTimeout:      60 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
 		go func() {
 			var err error
 			if cfg.SubProxy.TLSCert != "" && cfg.SubProxy.TLSKey != "" {
@@ -293,7 +359,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 				fmt.Fprintf(os.Stderr, "sub_proxy: %v\n", err)
 			}
 		}()
-		defer spSrv.Close()
+		defer shutdownHTTPServer(spSrv, 10*time.Second)
 		fmt.Println("smart sub proxy listening on", cfg.SubProxy.ListenAddr)
 	}
 
@@ -313,28 +379,33 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 
 	// NewRuntime attaches the shared remediation and benchmark pause hooks to orch.
 
-	// Startup reconciliation and stuck-outbox recovery on panel boot.
+	// Routine non-destructive startup reconciliation (legacy token hash migration,
+	// interrupted ops/lab/outbox recovery, workflow/mode checks, per-entry capability
+	// TTL refresh, stale-node sweep, deduplicated action-only alerts).
 	if cfg.Automation.Enabled && cfg.DNSManager.Enabled && rt.DNS != nil {
 		if rerr := orch.Reconcile(ctx); rerr != nil {
 			fmt.Fprintf(os.Stderr, "warning: automation startup reconciliation: %v\n", rerr)
 		}
 	}
-	if cfg.N8N.Enabled {
-		if nRec, rerr := store.RecoverStuckOutbox(time.Now().UTC(), 5*time.Minute); rerr != nil {
-			fmt.Fprintf(os.Stderr, "warning: outbox startup recovery: %v\n", rerr)
-		} else if nRec > 0 {
-			fmt.Fprintf(os.Stderr, "recovered %d stuck n8n outbox dispatch(es)\n", nRec)
-		}
+	reconcileSum := RunStartupReconciliation(ctx, cfg, cfgPath, store, orch, mcpClient, panelVersion, ReconcileDeps{
+		Notifier: notifier,
+	})
+	api.SetTokens(loadTokens(store))
+	if reconcileSum.RecoveredOutbox > 0 {
+		fmt.Fprintf(os.Stderr, "recovered %d stuck n8n outbox dispatch(es)\n", reconcileSum.RecoveredOutbox)
 	}
 	if cfg.Automation.Enabled {
 		go func() {
+			// Settle delay avoids startup storms across rapid restarts.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
 			if _, aerr := orch.RunCycle(ctx); aerr != nil {
 				fmt.Fprintf(os.Stderr, "startup automation cycle: %s\n", orchestration.RedactString(aerr.Error()))
 			}
 		}()
-	}
-	if cfg.Capability.Enabled {
-		go runStartupCapabilityDiscovery(ctx, cfg, store, mcpClient)
 	}
 
 	if rt.N8N != nil && cfg.N8N.Enabled && strings.TrimSpace(cfg.N8N.CallbackListen) != "" {
@@ -353,7 +424,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 					fmt.Fprintf(os.Stderr, "n8n callback server: %v\n", serr)
 				}
 			}()
-			defer cbSrv.Close()
+			defer shutdownHTTPServer(cbSrv, 10*time.Second)
 		}
 	}
 
@@ -362,6 +433,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		botCfg := tgbot.FromConfig(cfg)
 		botCfg.Version = panelVersion
 		bot, botErr := tgbot.New(botCfg, tgbot.Dependencies{
+			Config:      cfg,
 			Store:       store,
 			Remediation: recoveryEngine,
 			Advisor:     advisor,
@@ -390,6 +462,34 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			Notifications:    cfg.OperatorSettings().Notifications,
 			Doctor:           func(ctx context.Context) []doctor.Check { return doctor.RunWithStore(ctx, cfg, store, cfgPath) },
 			Sync:             syncNow,
+			Repair: func(rctx context.Context, action string) (string, error) {
+				switch action {
+				case "reconcile_n8n", "verify_setup":
+					sum := RunStartupReconciliation(rctx, cfg, cfgPath, store, orch, mcpClient, panelVersion, ReconcileDeps{Notifier: notifier})
+					return fmt.Sprintf("startup_reconcile: workflows=%v templates=%d migrated=%d swept=%d",
+						sum.WorkflowsReconciled, sum.TemplatesInstalled, sum.MigratedLegacyTokens, sum.SweptNodes), nil
+				case "refresh_caps":
+					refreshCapabilityInventory(rctx, cfg, store, mcpClient, true)
+					return "capability inventory refreshed", nil
+				case "sync_mode":
+					if orch == nil {
+						return "", fmt.Errorf("automation controller unavailable")
+					}
+					ms, err := orch.SyncModeToConfig("tg-repair")
+					if err != nil {
+						return "", err
+					}
+					return fmt.Sprintf("mode=%s synchronized", ms.EffectiveMode), nil
+				case "sweep_nodes":
+					n, err := store.SweepStaleNodes(time.Now().UTC(), storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion)
+					if err != nil {
+						return "", err
+					}
+					return fmt.Sprintf("swept %d stale/incompatible node(s)", n), nil
+				default:
+					return "", fmt.Errorf("unknown repair action %q", action)
+				}
+			},
 			MCPStatus: func(ctx context.Context) string {
 				if _, err := mcpClient.Initialize(ctx); err != nil {
 					switch {
@@ -424,14 +524,21 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 
 	syncTick := time.NewTicker(5 * time.Minute)
 	defer syncTick.Stop()
+	staleTick := time.NewTicker(60 * time.Second)
+	defer staleTick.Stop()
+	capTick := time.NewTicker(time.Hour)
+	defer capTick.Stop()
 	pruneTick := time.NewTicker(time.Hour)
 	defer pruneTick.Stop()
 	analyzeTick := time.NewTicker(5 * time.Minute)
 	defer analyzeTick.Stop()
-	digestTick := time.NewTicker(24 * time.Hour)
-	defer digestTick.Stop()
+	digestCheckTick := time.NewTicker(time.Hour)
+	defer digestCheckTick.Stop()
 	updateTick := time.NewTicker(24 * time.Hour)
 	defer updateTick.Stop()
+	sighupCh, stopSighup := sighupSignalChannel()
+	defer stopSighup()
+
 	if cfg.Update.AutoCheck {
 		go refreshUpdateCache(cfg)
 	}
@@ -447,7 +554,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		_ = store.PruneMilestone5(cfg.Automation.RetentionDays, time.Now().UTC())
 		_ = store.PruneMilestone6(cfg.Automation.RetentionDays, time.Now().UTC())
 	}
-	_, _ = store.RecoverInterruptedLabJobs(time.Now().UTC())
+	_ = store.PruneAIReports(30)
 
 	probeInterval := time.Duration(cfg.Automation.ProbeIntervalSeconds) * time.Second
 	if probeInterval <= 0 {
@@ -462,43 +569,78 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	outboxTick := time.NewTicker(outboxInterval)
 	defer outboxTick.Stop()
 
+	var autoBusy, outboxBusy, analyzeBusy, digestBusy, syncBusy, capBusy atomic.Bool
+
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-sighupCh:
+			_, _ = MigrateLegacyNodeTokens(store)
+			api.SetTokens(loadTokens(store))
+		case <-staleTick.C:
+			_, _ = store.SweepStaleNodes(time.Now().UTC(), storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion)
+			_ = store.PruneNodeNonces(time.Now().UTC())
 		case <-autoTick.C:
-			if cfg.Automation.Enabled {
-				if _, aerr := orch.RunCycle(ctx); aerr != nil {
-					fmt.Fprintf(os.Stderr, "automation cycle: %s\n", orchestration.RedactString(aerr.Error()))
-				}
+			if cfg.Automation.Enabled && autoBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer autoBusy.Store(false)
+					if _, aerr := orch.RunCycle(ctx); aerr != nil {
+						fmt.Fprintf(os.Stderr, "automation cycle: %s\n", orchestration.RedactString(aerr.Error()))
+					}
+				}()
 			}
 		case <-outboxTick.C:
-			if rt.N8N != nil && cfg.N8N.Enabled {
-				if _, _, _, oerr := rt.N8N.ProcessOutboxOnce(ctx, 10); oerr != nil {
-					fmt.Fprintf(os.Stderr, "n8n outbox dispatch: %s\n", orchestration.RedactString(oerr.Error()))
-				}
+			if rt.N8N != nil && cfg.N8N.Enabled && outboxBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer outboxBusy.Store(false)
+					if _, _, _, oerr := rt.N8N.ProcessOutboxOnce(ctx, 10); oerr != nil {
+						fmt.Fprintf(os.Stderr, "n8n outbox dispatch: %s\n", orchestration.RedactString(oerr.Error()))
+					}
+				}()
 			}
 		case <-analyzeTick.C:
-			RunAnalysis(store, az, notifier)
-		case <-digestTick.C:
-			if cfg.AI.Enabled && cfg.AI.DailyDigest {
-				RunAIDigest(ctx, advisor, store, notifier)
+			if analyzeBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer analyzeBusy.Store(false)
+					RunAnalysis(store, az, notifier)
+				}()
+			}
+		case <-digestCheckTick.C:
+			if cfg.AI.DailyDigest && isDailyDigestDue(store, time.Now().UTC()) && digestBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer digestBusy.Store(false)
+					RunAIDigest(ctx, advisor, store, notifier)
+				}()
+			}
+		case <-capTick.C:
+			if cfg.Capability.Enabled && capBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer capBusy.Store(false)
+					refreshCapabilityInventory(ctx, cfg, store, mcpClient, false)
+				}()
 			}
 		case <-updateTick.C:
 			if cfg.Update.AutoCheck {
-				refreshUpdateCache(cfg)
+				go refreshUpdateCache(cfg)
 			}
 		case <-syncTick.C:
-			if msg, err := syncNow(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "sync: %v\n", err)
-			} else {
-				fmt.Println(msg)
+			if syncBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer syncBusy.Store(false)
+					if msg, err := syncNow(ctx); err != nil {
+						fmt.Fprintf(os.Stderr, "sync: %v\n", err)
+					} else {
+						fmt.Println(msg)
+					}
+					if col != nil {
+						inbs, _ := store.Inbounds()
+						col.UpdateInbounds(metasFor(inbs, nodeID))
+					}
+					_, _ = MigrateLegacyNodeTokens(store)
+					api.SetTokens(loadTokens(store))
+				}()
 			}
-			if col != nil {
-				inbs, _ := store.Inbounds()
-				col.UpdateInbounds(metasFor(inbs, nodeID))
-			}
-			api.SetTokens(loadTokens(store))
 		case <-pruneTick.C:
 			_ = store.Prune(cfg.Storage.RetentionDays)
 			if cfg.Benchmark.RetentionDays > 0 {
@@ -512,28 +654,155 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 				_ = store.PruneMilestone5(cfg.Automation.RetentionDays, time.Now().UTC())
 				_ = store.PruneMilestone6(cfg.Automation.RetentionDays, time.Now().UTC())
 			}
+			_ = store.PruneAIReports(30)
 		}
 	}
 }
 
-// RunNode runs the stateless remote-node agent (no local DB, no listeners).
-func RunNode(ctx context.Context, cfg *config.Config) error {
-	client := xuisync.NewNodeClient(cfg.Node.PanelURL, cfg.Node.Token, cfg.Node.PinSHA256)
-	resp, err := client.FetchConfig()
-	if err != nil {
-		return fmt.Errorf("panel config pull: %w", err)
+func backoffWithJitter(attempt int, minD, maxD time.Duration) time.Duration {
+	if attempt < 0 {
+		attempt = 0
 	}
+	if attempt > 6 {
+		attempt = 6
+	}
+	d := minD << attempt
+	if d > maxD || d <= 0 {
+		d = maxD
+	}
+	var rb [1]byte
+	_, _ = rand.Read(rb[:])
+	// +-20% bounded jitter.
+	pct := int64(rb[0]%41) - 20
+	jittered := int64(d) + (int64(d)*pct)/100
+	if jittered < int64(time.Second) {
+		return time.Second
+	}
+	return time.Duration(jittered)
+}
+
+func nodeCachePath(cfg *config.Config) string {
+	dbPath := cfg.Storage.DBPath
+	if strings.TrimSpace(dbPath) == "" {
+		dbPath = config.DefaultDBPath
+	}
+	return filepath.Join(filepath.Dir(dbPath), "node-config-cache.json")
+}
+
+func saveNodeConfigCache(path string, resp *xuisync.ConfigResp) {
+	if resp == nil || strings.TrimSpace(path) == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".node-cfg-*")
+	if err != nil {
+		return
+	}
+	tp := tmp.Name()
+	_, _ = tmp.Write(b)
+	_ = tmp.Chmod(0o600)
+	_ = tmp.Close()
+	_ = os.Rename(tp, path)
+}
+
+func loadNodeConfigCache(path string) (*xuisync.ConfigResp, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out xuisync.ConfigResp
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// StageNodeUpgrade downloads an upgrade binary directive from Panel, verifies its
+// SHA-256 digest, runs a pre-swap smoke test on the staged temp binary, and
+// reports status back without loosening systemd sandboxing.
+func StageNodeUpgrade(ctx context.Context, client *xuisync.NodeClient, d *xuisync.UpgradeDirective, stageDir string, smokeFn func(string) error) (string, error) {
+	if client == nil || d == nil {
+		return "", errors.New("missing client or upgrade directive")
+	}
+	if smokeFn == nil {
+		smokeFn = func(p string) error {
+			sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(sctx, p, "version").CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+			}
+			return nil
+		}
+	}
+	stagedPath, err := client.DownloadVerifiedBinaryCtx(ctx, d.ArtifactURL, stageDir, d.ArtifactSHA256)
+	if err != nil {
+		return "", err
+	}
+	if err := smokeFn(stagedPath); err != nil {
+		_ = os.Remove(stagedPath)
+		return "", fmt.Errorf("staged binary failed pre-swap smoke test (rollback kept): %w", err)
+	}
+	return stagedPath, nil
+}
+
+// RunNode runs the remote-node telemetry agent with cached config fallback,
+// bounded exponential backoff + jitter reconnects, signed health reporting, and
+// graceful shutdown flushing.
+func RunNode(ctx context.Context, cfg *config.Config, versions ...string) error {
+	nodeVer := "v1.10.0"
+	if len(versions) > 0 && strings.TrimSpace(versions[0]) != "" {
+		nodeVer = strings.TrimSpace(versions[0])
+	}
+	client := xuisync.NewNodeClient(cfg.Node.PanelURL, cfg.Node.Token, cfg.Node.PinSHA256)
+	client.SetMetadata(nodeVer, runtime.GOARCH, runtime.GOOS+"/"+runtime.GOARCH)
+	cacheFile := nodeCachePath(cfg)
+	stageDir := filepath.Join(filepath.Dir(cacheFile), "staged")
+
+	var resp *xuisync.ConfigResp
+	var attempt int
+	for {
+		fctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		r, err := client.FetchConfigCtx(fctx)
+		cancel()
+		if err == nil {
+			resp = r
+			saveNodeConfigCache(cacheFile, r)
+			break
+		}
+		if cached, cerr := loadNodeConfigCache(cacheFile); cerr == nil && cached != nil {
+			fmt.Fprintf(os.Stderr, "panel config unreachable (%v); continuing with cached config\n", err)
+			resp = cached
+			break
+		}
+		wait := backoffWithJitter(attempt, 2*time.Second, 60*time.Second)
+		attempt++
+		fmt.Fprintf(os.Stderr, "panel config pull failed (%v); retrying in %s...\n", err, wait.Round(time.Millisecond))
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(wait):
+		}
+	}
+
 	resolver, _ := geoip.NewResolver(cfg.GeoIP.ASNPath, cfg.GeoIP.CityPath)
 	defer resolver.Close()
 
-	metas := make([]collector.InboundMeta, 0, len(resp.Inbounds))
-	for _, a := range resp.Inbounds {
-		metas = append(metas, collector.InboundMeta{
-			NodeID: cfg.Node.NodeID, InboundID: a.InboundID, Port: a.Port,
-			Protocol: a.Protocol, Transport: a.Transport, Security: a.Security,
-		})
+	toMetas := func(inbs []xuisync.Assignment) []collector.InboundMeta {
+		ms := make([]collector.InboundMeta, 0, len(inbs))
+		for _, a := range inbs {
+			ms = append(ms, collector.InboundMeta{
+				NodeID: cfg.Node.NodeID, InboundID: a.InboundID, Port: a.Port,
+				Protocol: a.Protocol, Transport: a.Transport, Security: a.Security,
+			})
+		}
+		return ms
 	}
-	col := collector.New(cfg.Node.NodeID, resolver, metas)
+	col := collector.New(cfg.Node.NodeID, resolver, toMetas(resp.Inbounds))
 	col.SetInterface(cfg.Collector.Interface)
 	col.SetCountryFilter(cfg.Collector.TargetCountries, cfg.Collector.IncludeAllCountries)
 
@@ -541,13 +810,7 @@ func RunNode(ctx context.Context, cfg *config.Config) error {
 	var pendingB []storage.Bucket
 	var pendingP []storage.ProbeEvent
 	var lastStats collector.Stats
-	col.OnFlush = func(buckets []collector.BucketSnapshot, events []collector.ProbeEvent, st collector.Stats) {
-		mu.Lock()
-		defer mu.Unlock()
-		pendingB = append(pendingB, toStorageBuckets(buckets)...)
-		pendingP = append(pendingP, toStorageEvents(events)...)
-		lastStats = st
-		// Bound memory if the panel is unreachable for a long time.
+	trimBuffers := func() {
 		if len(pendingB) > 20000 {
 			pendingB = pendingB[len(pendingB)-20000:]
 		}
@@ -555,51 +818,141 @@ func RunNode(ctx context.Context, cfg *config.Config) error {
 			pendingP = pendingP[len(pendingP)-5000:]
 		}
 	}
+	col.OnFlush = func(buckets []collector.BucketSnapshot, events []collector.ProbeEvent, st collector.Stats) {
+		mu.Lock()
+		defer mu.Unlock()
+		pendingB = append(pendingB, toStorageBuckets(buckets)...)
+		pendingP = append(pendingP, toStorageEvents(events)...)
+		lastStats = st
+		trimBuffers()
+	}
 
 	colErr := make(chan error, 1)
 	go func() { colErr <- col.Run(ctx) }()
 
-	pushTick := time.NewTicker(time.Duration(cfg.Node.PushSecs) * time.Second)
+	pushSecs := cfg.Node.PushSecs
+	if resp.PushIntervalS >= 10 && resp.PushIntervalS <= 600 {
+		pushSecs = resp.PushIntervalS
+	}
+	if pushSecs <= 0 {
+		pushSecs = 60
+	}
+	pushTick := time.NewTicker(time.Duration(pushSecs) * time.Second)
 	defer pushTick.Stop()
-	cfgTick := time.NewTicker(5 * time.Minute)
+	cfgTick := time.NewTicker(2 * time.Minute)
 	defer cfgTick.Stop()
+
+	reconnectCount := 0
+	pushFailStreak := 0
+	var nextPushAllowed time.Time
+	lastStagedUpgradeID := ""
+
+	sendHealth := func(upID, upState, upDetail string) {
+		mu.Lock()
+		st := lastStats
+		qLen := len(pendingB)
+		mu.Unlock()
+		hctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		_ = client.ReportHealthCtx(hctx, xuisync.NodeHealthReport{
+			NodeID:          cfg.Node.NodeID,
+			AgentVersion:    nodeVer,
+			Arch:            runtime.GOARCH,
+			OSInfo:          runtime.GOOS + "/" + runtime.GOARCH,
+			CollectorStatus: st.Status,
+			PortsObserved:   st.PortsObserved,
+			PPS:             st.PPS,
+			ReconnectCount:  reconnectCount,
+			BufferedBuckets: qLen,
+			UpgradeID:       upID,
+			UpgradeState:    upState,
+			UpgradeDetail:   upDetail,
+			Capabilities:    []string{"af_packet", "hmac_health", "staged_upgrade"},
+			Timestamp:       time.Now().UTC().Unix(),
+		})
+	}
+
+	// Best-effort initial signed health check.
+	go sendHealth("", "", "")
+
+	flushOnce := func(fctx context.Context) error {
+		mu.Lock()
+		b, p, st := pendingB, pendingP, lastStats
+		pendingB, pendingP = nil, nil
+		mu.Unlock()
+		if len(b) == 0 && len(p) == 0 && st.Status == "" {
+			return nil
+		}
+		err := client.PushCtx(fctx, xuisync.IngestPayload{
+			NodeID: cfg.Node.NodeID, Buckets: b, Probes: p,
+			PPS: st.PPS, PortsObserved: st.PortsObserved, CollectorStatus: st.Status,
+			ScannerPacketsFiltered: st.ScannerPacketsFiltered,
+			AgentVersion:           nodeVer,
+			Arch:                   runtime.GOARCH,
+			OSInfo:                 runtime.GOOS + "/" + runtime.GOARCH,
+			Capabilities:           []string{"af_packet", "hmac_health", "staged_upgrade"},
+		})
+		if err != nil {
+			mu.Lock()
+			pendingB = append(b, pendingB...)
+			pendingP = append(p, pendingP...)
+			trimBuffers()
+			mu.Unlock()
+			return err
+		}
+		return nil
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
+			fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = flushOnce(fctx)
+			cancel()
 			return nil
 		case err := <-colErr:
 			return err
 		case <-cfgTick.C:
-			if r, err := client.FetchConfig(); err == nil {
-				ms := make([]collector.InboundMeta, 0, len(r.Inbounds))
-				for _, a := range r.Inbounds {
-					ms = append(ms, collector.InboundMeta{
-						NodeID: cfg.Node.NodeID, InboundID: a.InboundID, Port: a.Port,
-						Protocol: a.Protocol, Transport: a.Transport, Security: a.Security,
-					})
-				}
-				col.UpdateInbounds(ms)
-			}
-		case <-pushTick.C:
-			mu.Lock()
-			b, p, st := pendingB, pendingP, lastStats
-			pendingB, pendingP = nil, nil
-			mu.Unlock()
-			if len(b) == 0 && len(p) == 0 && st.Status == "" {
+			fctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			r, err := client.FetchConfigCtx(fctx)
+			cancel()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "config sync warning: %v\n", err)
 				continue
 			}
-			err := client.Push(xuisync.IngestPayload{
-				NodeID: cfg.Node.NodeID, Buckets: b, Probes: p,
-				PPS: st.PPS, PortsObserved: st.PortsObserved, CollectorStatus: st.Status,
-				ScannerPacketsFiltered: st.ScannerPacketsFiltered,
-			})
+			saveNodeConfigCache(cacheFile, r)
+			col.UpdateInbounds(toMetas(r.Inbounds))
+			if r.PushIntervalS >= 10 && r.PushIntervalS <= 600 && r.PushIntervalS != pushSecs {
+				pushSecs = r.PushIntervalS
+				pushTick.Reset(time.Duration(pushSecs) * time.Second)
+			}
+			if r.DesiredUpgrade != nil && r.DesiredUpgrade.UpgradeID != "" && r.DesiredUpgrade.UpgradeID != lastStagedUpgradeID {
+				lastStagedUpgradeID = r.DesiredUpgrade.UpgradeID
+				if staged, serr := StageNodeUpgrade(ctx, client, r.DesiredUpgrade, stageDir, nil); serr != nil {
+					sendHealth(r.DesiredUpgrade.UpgradeID, "rollback", serr.Error())
+				} else {
+					sendHealth(r.DesiredUpgrade.UpgradeID, "staged", "verified "+r.DesiredUpgrade.TargetVersion+" at "+filepath.Base(staged))
+				}
+			} else {
+				sendHealth("", "", "")
+			}
+		case <-pushTick.C:
+			if !nextPushAllowed.IsZero() && time.Now().Before(nextPushAllowed) {
+				continue
+			}
+			pctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			err := flushOnce(pctx)
+			cancel()
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "push failed (will retry): %v\n", err)
-				mu.Lock()
-				pendingB = append(b, pendingB...)
-				pendingP = append(p, pendingP...)
-				mu.Unlock()
+				pushFailStreak++
+				reconnectCount++
+				delay := backoffWithJitter(pushFailStreak-1, 2*time.Second, 60*time.Second)
+				nextPushAllowed = time.Now().Add(delay)
+				fmt.Fprintf(os.Stderr, "push failed (backoff %s, retry streak=%d): %v\n", delay.Round(time.Millisecond), pushFailStreak, err)
+			} else if pushFailStreak > 0 {
+				pushFailStreak = 0
+				nextPushAllowed = time.Time{}
+				go sendHealth("", "", "")
 			}
 		}
 	}
@@ -644,19 +997,74 @@ func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
 	return automation.BuildAIInput(store, since, obj)
 }
 
-// RunAIDigest queries the shared advisor and delivers the analysis (or deterministic
-// fallback brief) to alert channels inside the configured request budget.
+const settingAILastDigestAt = "ai_last_digest_at"
+
+func shutdownHTTPServer(srv *http.Server, timeout time.Duration) {
+	if srv == nil {
+		return
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_ = srv.Shutdown(sctx)
+}
+
+func isDailyDigestDue(store *storage.Store, now time.Time) bool {
+	if store == nil {
+		return false
+	}
+	raw, _ := store.Setting(settingAILastDigestAt)
+	if strings.TrimSpace(raw) == "" {
+		return true
+	}
+	last, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
+	if err != nil {
+		return true
+	}
+	return now.Sub(last) >= 24*time.Hour
+}
+
+// RunAIDigest builds a validated structured Persian analysis (using the advisory AI
+// provider when enabled and reachable, or deterministic offline analysis otherwise),
+// persists the report to ai_reports, records the 24h digest timestamp, and delivers it.
 func RunAIDigest(ctx context.Context, advisor *ai.Advisor, store *storage.Store, notifier *notify.Notifier) {
-	if advisor == nil {
+	now := time.Now().UTC()
+	in := BuildAIInput(store, 24*time.Hour)
+	var res ai.StructuredAnalysisResult
+	if advisor != nil {
+		res = advisor.AnalyzeStructured(ctx, in, ai.RequestKindDailyDigest)
+	} else {
+		fb := ai.DeterministicStructuredAnalysis(in, "fa")
+		res = ai.StructuredAnalysisResult{
+			Analysis:             fb,
+			RenderedText:         ai.RenderStructuredAnalysisFA(fb),
+			Source:               "deterministic_fallback",
+			FallbackReason:       ai.FallbackDisabled,
+			AdvisoryOnly:         true,
+			CanAuthorizeMutation: false,
+			GeneratedAt:          now,
+		}
+	}
+	if strings.TrimSpace(res.RenderedText) == "" {
 		return
 	}
-	res := advisor.AnalyzeOrFallback(ctx, BuildAIInput(store, 24*time.Hour))
-	if strings.TrimSpace(res.Text) == "" {
-		return
+	if store != nil {
+		repRaw, _ := json.Marshal(res.Analysis)
+		_ = store.InsertAIReport(storage.AIReportRecord{
+			Timestamp:          now,
+			Kind:               "daily_digest",
+			Source:             res.Source,
+			FallbackReason:     res.FallbackReason,
+			SummaryFA:          res.RenderedText,
+			ReportJSON:         string(repRaw),
+			EvidenceConfidence: res.Analysis.Confidence,
+		})
+		_ = store.SetSetting(settingAILastDigestAt, now.Format(time.RFC3339))
 	}
-	for _, r := range notifier.SendText(res.Text) {
-		if !r.OK {
-			fmt.Fprintf(os.Stderr, "ai digest delivery %s: status=%d err=%v\n", r.Channel, r.StatusCode, r.Err)
+	if notifier != nil && notifier.Configured() {
+		for _, r := range notifier.SendText(res.RenderedText) {
+			if !r.OK {
+				fmt.Fprintf(os.Stderr, "ai digest delivery %s: status=%d err=%v\n", r.Channel, r.StatusCode, r.Err)
+			}
 		}
 	}
 }
@@ -708,15 +1116,19 @@ func (r daemonPanelReader) ReadPanelMetadata(ctx context.Context) (capability.Pa
 	return meta, nil
 }
 
-func runStartupCapabilityDiscovery(ctx context.Context, cfg *config.Config, store *storage.Store, mc *mcp.Client) {
+func refreshCapabilityInventory(ctx context.Context, cfg *config.Config, store *storage.Store, mc *mcp.Client, force bool) {
 	if cfg == nil || store == nil {
 		return
 	}
 	now := time.Now().UTC()
-	if invs, err := store.ListCoreInventory(); err == nil && len(invs) > 0 {
-		for _, inv := range invs {
-			if inv.Available && !inv.ExpiresAt.IsZero() && now.Before(inv.ExpiresAt) {
-				return
+	freshByKey := map[string]bool{}
+	if !force {
+		if invs, err := store.ListCoreInventory(); err == nil {
+			for _, inv := range invs {
+				if inv.Available && !inv.ExpiresAt.IsZero() && now.Before(inv.ExpiresAt) {
+					key := inv.ComponentKind + ":" + strings.ToLower(inv.CoreFamily)
+					freshByKey[key] = true
+				}
 			}
 		}
 	}
@@ -758,6 +1170,7 @@ func runStartupCapabilityDiscovery(ctx context.Context, cfg *config.Config, stor
 		})
 	}
 
+	discoveredAny := false
 	for _, spec := range []capability.BinarySpec{
 		{CoreFamily: capability.CoreXray, Path: cfg.Capability.XrayBinaryPath, ExpectedSHA256: cfg.Capability.XrayExpectedSHA256},
 		{CoreFamily: capability.CoreSingBox, Path: cfg.Capability.SingBoxBinaryPath, ExpectedSHA256: cfg.Capability.SingBoxExpectedSHA256},
@@ -765,12 +1178,22 @@ func runStartupCapabilityDiscovery(ctx context.Context, cfg *config.Config, stor
 		if strings.TrimSpace(spec.Path) == "" {
 			continue
 		}
+		if freshByKey["core_binary:"+strings.ToLower(string(spec.CoreFamily))] {
+			continue
+		}
 		if inv, err := capability.DiscoverBinaryWithTTL(dctx, spec, timeout, cacheTTL, now); err == nil {
 			saveInv(inv)
+			discoveredAny = true
 		}
 	}
-	if panelInv, err := capability.DiscoverPanelWithTTL(dctx, daemonPanelReader{cfg: cfg, mc: mc}, cacheTTL, now); err == nil {
-		saveInv(panelInv)
+	if !freshByKey["panel:"] && !freshByKey["panel:panel"] {
+		if panelInv, err := capability.DiscoverPanelWithTTL(dctx, daemonPanelReader{cfg: cfg, mc: mc}, cacheTTL, now); err == nil {
+			saveInv(panelInv)
+			discoveredAny = true
+		}
+	}
+	if !discoveredAny && len(freshByKey) > 0 {
+		return
 	}
 	for _, def := range reg.ListDefinitions() {
 		defJSON, _ := json.Marshal(def)

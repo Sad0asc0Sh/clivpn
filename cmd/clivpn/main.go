@@ -6,9 +6,6 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -17,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -32,7 +30,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.9.3"
+var version = "v1.10.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -41,6 +39,9 @@ func main() {
 	}
 	cmd := os.Args[1]
 	switch cmd {
+	case "setup":
+		exitOnErr(runSetupCLI(os.Stdout, os.Stdin, os.Args[2:]))
+		return
 	case "init":
 		exitOnErr(runInitCLI(os.Stdout, os.Stdin, os.Args[2:]))
 		return
@@ -68,6 +69,30 @@ func main() {
 	case "n8n":
 		exitOnErr(runN8NCLI(os.Stdout, os.Args[2:]))
 		return
+	case "fleet":
+		exitOnErr(runFleetCLI(os.Stdout, os.Args[2:]))
+		return
+	case "join":
+		exitOnErr(runJoinCLI(os.Stdout, os.Args[2:]))
+		return
+	case "aio":
+		exitOnErr(runAIO(os.Stdout, os.Args[2:]))
+		return
+	case "benchmark", "capability", "profile", "lab", "agent", "endpoint", "experiment":
+		exitOnErr(runAIO(os.Stdout, append([]string{cmd}, os.Args[2:]...)))
+		return
+	case "tune":
+		exitOnErr(runTune(os.Stdout, os.Args[2:]))
+		return
+	case "remediate":
+		exitOnErr(runRemediate(os.Stdout, os.Args[2:], config.Path(extractConfigArg(os.Args[2:]))))
+		return
+	case "version", "--version", "-v":
+		fmt.Println("clivpn " + version)
+		return
+	case "help", "--help", "-h":
+		usage()
+		return
 	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	cfgFlag := fs.String("config", "", "config file path")
@@ -77,10 +102,6 @@ func main() {
 	licenseKey := fs.String("license-key", "", "MaxMind license key for geoip-update")
 	asnURL := fs.String("asn-url", "", "direct GeoLite2-ASN.mmdb URL")
 	cityURL := fs.String("city-url", "", "direct GeoLite2-City.mmdb URL")
-	panelURL := fs.String("panel-url", "", "panel URL (join)")
-	nodeID := fs.String("node-id", "", "node ID (join)")
-	token := fs.String("token", "", "node token (join)")
-	pin := fs.String("pin", "", "panel TLS pin (join)")
 	limit := fs.Int("limit", 20, "max alerts to show")
 	asn := fs.Uint("asn", 0, "ASN for subtest")
 	province := fs.String("province", "", "province for subtest")
@@ -110,12 +131,6 @@ func main() {
 		exitOnErr(aiAnalyze(os.Stdout, cfgPath, *demo))
 	case "doctor":
 		exitOnErr(runDoctor(os.Stdout, cfgPath, *demo))
-	case "tune":
-		exitOnErr(runTune(os.Stdout, os.Args[2:]))
-	case "remediate":
-		exitOnErr(runRemediate(os.Stdout, os.Args[2:], cfgPath))
-	case "aio":
-		exitOnErr(runAIO(os.Stdout, os.Args[2:]))
 	case "update":
 		exitOnErr(runUpdate(os.Stdout, cfgPath, *check, *verTag, *repo, *proxy, *yes))
 	case "uninstall":
@@ -159,7 +174,7 @@ func main() {
 		if cfg.Mode == "panel" {
 			exitOnErr(daemon.RunPanel(ctx, cfg, cfgPath, version))
 		} else {
-			exitOnErr(daemon.RunNode(ctx, cfg))
+			exitOnErr(daemon.RunNode(ctx, cfg, version))
 		}
 	case "geoip-update":
 		cfg := mustConfig(cfgPath)
@@ -172,22 +187,6 @@ func main() {
 		n, err := store.DeleteUnknownISPMetrics()
 		exitOnErr(err)
 		fmt.Printf("deleted %d unknown-ISP metric row(s) from %s\n", n, cfg.Storage.DBPath)
-	case "join":
-		if *panelURL == "" || *nodeID == "" || *token == "" {
-			exitOnErr(fmt.Errorf("join requires --panel-url, --node-id and --token"))
-		}
-		cfg := config.Default()
-		cfg.Mode = "node"
-		cfg.Node.PanelURL = *panelURL
-		cfg.Node.NodeID = *nodeID
-		cfg.Node.Token = *token
-		cfg.Node.PinSHA256 = *pin
-		exitOnErr(config.Save(cfgPath, cfg))
-		fmt.Println("node config written to", cfgPath)
-	case "version":
-		fmt.Println("clivpn " + version)
-	case "help", "--help", "-h":
-		usage()
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
 		usage()
@@ -199,10 +198,13 @@ func usage() {
 	fmt.Print(`clivpn ` + version + ` — Unified Zero-Touch Autopilot & Service Reliability for 3x-ui
 
 Usage:
+  clivpn setup [--all|--panel|--node|--repair|--resume|--status] [--json]
   clivpn init [--non-interactive] [--deploy-n8n] [--json]
+  clivpn fleet <status|list|enroll-token|revoke|upgrade|rollback> [flags]
+  clivpn join --panel-url URL [--pin SHA256] [--non-interactive]
   clivpn dashboard [--json]                Unified service, autopilot, ISP & evidence dashboard
   clivpn status [--json]                   Unified system status summary
-  clivpn settings [show|set] [flags]       Simplified 10-item operator settings & locks
+  clivpn settings [show|set] [flags]       Simplified operator settings & locks
   clivpn doctor                            Unified pre-flight & control-plane diagnostics
   clivpn automation <subcmd>               status|mode|pause|resume|emergency-stop|protect-inbound|freeze|unfreeze|approve|reject|rollback|reconcile|eval
   clivpn n8n <subcmd>                      setup [--deploy --yes|--install]|status|validate|workflows|outbox
@@ -210,13 +212,18 @@ Usage:
   clivpn dns <subcmd>                      status|endpoints|records|verify|register-endpoint
   clivpn ai-analyze                        Advisory AI review with offline deterministic fallback
   clivpn remediate <subcmd>                plan|apply|rollback|history|pause|resume|status|reconcile
-  clivpn aio <subcmd>                      eval-demo|status|coverage|evidence|benchmark|agent|endpoint|experiment|purpose-preview
+  clivpn aio|benchmark|agent|endpoint|experiment|capability|profile|lab <subcmd> [flags]
   clivpn menu [--demo]                     Interactive terminal menu
   clivpn matrix|probes|speed|nodes|alerts  Detailed telemetry views
   clivpn tune check|apply|rollback         Kernel BBR/fq/Upload-buffer tuning
-  clivpn sync | test-alert | daemon | update | uninstall | subtest | geoip-update | join
+  clivpn sync | test-alert | daemon | update | uninstall | subtest | geoip-update | version | help
 
-Flags: --config PATH  --demo  --since 1h  --json
+Examples:
+  clivpn setup --all --non-interactive --json
+  clivpn fleet status --json
+  clivpn benchmark agent list --json
+
+Flags: --config PATH  --demo  --since 1h  --json  --help
 `)
 }
 
@@ -541,33 +548,127 @@ func joinCommands(cfg *config.Config) string {
 	}
 	defer store.Close()
 	nodes, _ := store.Nodes()
-	tokens := map[string]string{}
-	if raw, _ := store.Setting("node_tokens"); raw != "" {
-		_ = json.Unmarshal([]byte(raw), &tokens)
-	}
 	panelURL := daemon.PanelExternalURL(cfg)
 	pin, _ := xuisync.CertFingerprint(filepath.Join(filepath.Dir(config.Path("")), "tls.crt"))
+	now := time.Now().UTC()
 	var b strings.Builder
 	count := 0
 	for _, n := range nodes {
 		if n.ID == cfg.Panel.NodeID || n.ID == "master" {
 			continue
 		}
-		tok, ok := tokens[n.ID]
-		if !ok {
-			buf := make([]byte, 24)
-			_, _ = rand.Read(buf)
-			tok = hex.EncodeToString(buf)
-			tokens[n.ID] = tok
+		rawTok, tokHash, enrID, gerr := xuisync.GenerateToken(xuisync.EnrollmentTokenPrefix)
+		if gerr != nil {
+			continue
 		}
-		fmt.Fprintf(&b, "node %s:\n  %s\n", n.ID, xuisync.JoinCommand(panelURL, n.ID, tok, pin))
+		if cerr := store.CreateNodeEnrollment(storage.NodeEnrollmentRecord{
+			ID:        enrID,
+			NodeID:    n.ID,
+			TokenHash: tokHash,
+			CreatedBy: "tui",
+			CreatedAt: now,
+			ExpiresAt: now.Add(30 * time.Minute),
+		}); cerr != nil {
+			continue
+		}
+		fmt.Fprintf(&b, "node %s (single-use enrollment token, expires 30m):\n  %s\n", n.ID, xuisync.JoinCommand(panelURL, n.ID, rawTok, pin))
 		count++
 	}
 	if count == 0 {
-		return "no remote nodes known yet â€” run 'clivpn sync' first"
+		return "no remote nodes known yet — run 'clivpn sync' or 'clivpn fleet enroll-token --node-id <id>'"
 	}
-	_ = daemon.SaveTokens(store, tokens)
 	return b.String()
+}
+
+func runJoinCLI(out io.Writer, args []string) error {
+	const joinUsageText = `clivpn join — enroll or configure a remote Node securely
+
+Usage:
+  CLIVPN_ENROLL_TOKEN=clivpn_enr_... clivpn join --panel-url https://PANEL:8443 --node-id node-2 [--pin SHA256]
+  clivpn join --panel-url https://PANEL:8443 --node-id node-2 --enroll-token-file /etc/clivpn/enroll.tok [--pin SHA256]
+`
+	fs := flag.NewFlagSet("join", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cfgFlag := fs.String("config", "", "config file path")
+	panelURL := fs.String("panel-url", "", "panel HTTPS URL")
+	nodeID := fs.String("node-id", "", "node identifier")
+	token := fs.String("token", "", "bound node token (prefer CLIVPN_TOKEN / --token-file)")
+	enrollTokenFile := fs.String("enroll-token-file", "", "file containing single-use enrollment token")
+	tokenFile := fs.String("token-file", "", "file containing bound node token")
+	pin := fs.String("pin", "", "panel TLS SHA-256 certificate pin")
+	force := fs.Bool("force", false, "re-enroll even if node identity already exists")
+	if shown, err := parseFlagsOrHelp(fs, args, out, joinUsageText); err != nil {
+		return err
+	} else if shown {
+		return nil
+	}
+	cfgPath := config.Path(*cfgFlag)
+	if !*force && config.Exists(cfgPath) {
+		if existing, err := config.Load(cfgPath); err == nil && existing.Mode == "node" && existing.Node.NodeID != "" && existing.Node.Token != "" {
+			fmt.Fprintf(out, "existing node identity preserved (node_id=%s at %s; use --force to re-enroll)\n", existing.Node.NodeID, cfgPath)
+			return nil
+		}
+	}
+	pURL := strings.TrimSpace(*panelURL)
+	nid := strings.TrimSpace(*nodeID)
+	if pURL == "" || nid == "" {
+		return fmt.Errorf("join requires --panel-url and --node-id")
+	}
+	enrollTok := strings.TrimSpace(os.Getenv("CLIVPN_ENROLL_TOKEN"))
+	if strings.TrimSpace(*enrollTokenFile) != "" {
+		raw, err := os.ReadFile(strings.TrimSpace(*enrollTokenFile))
+		if err != nil {
+			return fmt.Errorf("read enroll token file: %w", err)
+		}
+		enrollTok = strings.TrimSpace(string(raw))
+	}
+	boundTok := strings.TrimSpace(*token)
+	if boundTok == "" {
+		boundTok = strings.TrimSpace(os.Getenv("CLIVPN_TOKEN"))
+	}
+	if strings.TrimSpace(*tokenFile) != "" {
+		raw, err := os.ReadFile(strings.TrimSpace(*tokenFile))
+		if err != nil {
+			return fmt.Errorf("read token file: %w", err)
+		}
+		boundTok = strings.TrimSpace(string(raw))
+	}
+	if boundTok == "" && enrollTok != "" {
+		if strings.HasPrefix(enrollTok, xuisync.EnrollmentTokenPrefix) {
+			client := xuisync.NewNodeClient(pURL, "", *pin)
+			client.SetMetadata(version, runtime.GOARCH, runtime.GOOS+"/"+runtime.GOARCH)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			resp, err := client.EnrollCtx(ctx, xuisync.EnrollmentRequest{
+				NodeID:       nid,
+				EnrollToken:  enrollTok,
+				AgentVersion: version,
+				Arch:         runtime.GOARCH,
+				OSInfo:       runtime.GOOS + "/" + runtime.GOARCH,
+				Capabilities: []string{"af_packet", "hmac_health", "staged_upgrade"},
+			})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("node enrollment failed: %w", err)
+			}
+			boundTok = resp.NodeToken
+		} else {
+			boundTok = enrollTok
+		}
+	}
+	if boundTok == "" {
+		return fmt.Errorf("provide CLIVPN_ENROLL_TOKEN, --enroll-token-file, CLIVPN_TOKEN, or --token-file")
+	}
+	cfg := config.Default()
+	cfg.Mode = "node"
+	cfg.Node.PanelURL = pURL
+	cfg.Node.NodeID = nid
+	cfg.Node.Token = boundTok
+	cfg.Node.PinSHA256 = strings.TrimSpace(*pin)
+	if err := config.Save(cfgPath, cfg); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "node enrolled and config written (0600) to %s\n", cfgPath)
+	return nil
 }
 
 func geoipUpdate(cfg *config.Config, licenseKey, asnURL, cityURL string) error {

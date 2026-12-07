@@ -957,20 +957,44 @@ func (o *Orchestrator) SummarizeIncidentReport(ctx context.Context, incidentID s
 	if err != nil {
 		return ai.AdvisoryIncidentReport{}, err
 	}
-	return o.advisorReport(ctx, ai.IncidentReportInput{
-		IncidentID:         inc.IncidentID,
-		ServiceID:          inc.ServiceID,
-		Category:           inc.Category,
-		Severity:           inc.Severity,
-		Summary:            inc.Summary,
-		EvidenceRefs:       inc.EvidenceRefs,
-		ObservationCount:   inc.ConfirmationCount,
-		AppHealthy:         inc.ICMPOnly,
-		DNSConsistent:      inc.Category != CatDNSRecordInconsistency && inc.Category != CatDNSResolutionFailure,
-		TLSCertValid:       inc.Category != CatTLSCertFailure,
-		PolicyMode:         o.CurrentMode(),
-		EvidenceAgeSeconds: int64(maxDurationZero(o.now().UTC().Sub(inc.LastObservedAt)).Seconds()),
-	}, true), nil
+	ep, _ := o.store.GetServiceEndpoint(inc.ServiceID)
+	if ep.ServiceID == "" {
+		ep.ServiceID = inc.ServiceID
+	}
+	var protected bool
+	var protReason string
+	if ep.NodeID != "" && ep.InboundID > 0 {
+		if prots, err := o.store.ListInboundProtections(); err == nil {
+			for _, pr := range prots {
+				if pr.NodeID == ep.NodeID && pr.InboundID == ep.InboundID {
+					protected = true
+					protReason = pr.Reason
+					break
+				}
+			}
+		}
+	}
+	var nodeHealth []NodeStatusSnapshot
+	if nodes, err := o.store.Nodes(); err == nil {
+		now := o.now().UTC()
+		for _, n := range nodes {
+			nodeHealth = append(nodeHealth, NodeStatusSnapshot{
+				NodeID: n.ID,
+				Online: n.Online && now.Sub(n.LastHeartbeat) < storage.NodeStaleThreshold,
+			})
+		}
+	}
+	det := DetectionResult{
+		ObservationsCount:  inc.ConfirmationCount,
+		IndependentSources: 1,
+		LatestObservedAt:   inc.LastObservedAt,
+	}
+	var frPtr *benchmark.FieldReadinessReport
+	if fr, _, frErr := BuildFieldReadinessFromStore(o.store, o.now().UTC()); frErr == nil {
+		frPtr = fr
+	}
+	in := buildSupervisorIncidentInput(o.store, ep, inc, det, frPtr, nodeHealth, storage.RecoveryPlanRecord{}, o.CurrentMode(), o.now().UTC(), nil, protected, protReason)
+	return o.advisorReport(ctx, in, true), nil
 }
 
 // advisorReport builds an advisory brief, falling back to the deterministic report when no

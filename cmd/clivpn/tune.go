@@ -13,6 +13,11 @@ import (
 // runTune implements `clivpn tune <check|apply|rollback> [--yes]` on both
 // Master and Remote Nodes without requiring a panel database.
 func runTune(out io.Writer, rawArgs []string) error {
+	const tuneUsage = "usage: clivpn tune <check|apply|rollback> [--yes]\n"
+	if hasHelpFlag(rawArgs) {
+		_, _ = io.WriteString(out, tuneUsage)
+		return nil
+	}
 	var positional []string
 	yes := false
 	for _, a := range rawArgs {
@@ -28,6 +33,10 @@ func runTune(out io.Writer, rawArgs []string) error {
 	sub := "check"
 	if len(positional) > 0 {
 		sub = positional[0]
+	}
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, tuneUsage)
+		return nil
 	}
 
 	switch sub {
