@@ -101,7 +101,7 @@ func runAIOStatus(out io.Writer, args []string) error {
 	fs.SetOutput(io.Discard)
 	cfgFlag := fs.String("config", "", "config path")
 	asJSON := fs.Bool("json", false, "json output")
-	if err := fs.Parse(reorderFlagsAndPositional(args, map[string]bool{"config": true})); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, map[string]bool{"config": true}), out, "usage: clivpn aio status [--config PATH] [--json]\n"); err != nil || shown {
 		return err
 	}
 	cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -182,7 +182,7 @@ func runAIOEvidence(out io.Writer, args []string) error {
 	srcFilter := fs.String("source", "", "filter by evidence source")
 	refresh := fs.Bool("refresh", true, "recompute aggregates from results")
 	asJSON := fs.Bool("json", false, "json output")
-	if err := fs.Parse(reorderFlagsAndPositional(args, map[string]bool{"config": true, "isp": true, "source": true})); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, map[string]bool{"config": true, "isp": true, "source": true}), out, "usage: clivpn aio evidence [--isp CODE] [--source SRC] [--refresh] [--json]\n"); err != nil || shown {
 		return err
 	}
 	_, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -208,7 +208,7 @@ func runAIOEvidence(out io.Writer, args []string) error {
 			canonISP = *ispFilter
 		}
 	}
-	var filtered []aggregate.Aggregate
+	filtered := []aggregate.Aggregate{}
 	for _, a := range aggs {
 		if canonISP != "" && !strings.EqualFold(a.Key.ISPFamily, canonISP) {
 			continue
@@ -246,7 +246,7 @@ func runAIOCoverage(out io.Writer, args []string) error {
 	refresh := fs.Bool("refresh", true, "recompute aggregates from results")
 	readiness := fs.Bool("readiness", false, "include lab vs live Iranian ISP field readiness summary")
 	asJSON := fs.Bool("json", false, "json output")
-	if err := fs.Parse(reorderFlagsAndPositional(args, map[string]bool{"config": true})); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, map[string]bool{"config": true}), out, "usage: clivpn aio coverage [--refresh] [--readiness] [--json]\n"); err != nil || shown {
 		return err
 	}
 	_, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -346,7 +346,7 @@ func runAIOPurposePreview(out io.Writer, args []string) error {
 	ispCode := fs.String("isp", "IR", "operator code: IR|MO|MCL|SH")
 	endpointID := fs.String("endpoint", "", "comparable gaming target endpoint ID")
 	asJSON := fs.Bool("json", false, "json output")
-	if err := fs.Parse(reorderFlagsAndPositional(args, map[string]bool{"config": true, "isp": true, "endpoint": true})); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, map[string]bool{"config": true, "isp": true, "endpoint": true}), out, "usage: clivpn aio purpose-preview [--isp IR|MO|MCL|SH] [--endpoint ID] [--json]\n"); err != nil || shown {
 		return err
 	}
 	_, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -386,19 +386,29 @@ func runAIOPurposePreview(out io.Writer, args []string) error {
 }
 
 func runAIOBenchmark(out io.Writer, args []string) error {
+	const benchUsage = "usage: clivpn benchmark <history|inspect|run|pause|resume|stop-active|agent|endpoint> [flags]\n"
 	if len(args) == 0 {
-		return fmt.Errorf("usage: aio benchmark <history|inspect|run|pause|resume|stop-active>")
+		_, _ = io.WriteString(out, benchUsage)
+		return fmt.Errorf("usage: aio benchmark <history|inspect|run|pause|resume|stop-active|agent|endpoint>")
 	}
 	sub := args[0]
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, benchUsage)
+		return nil
+	}
 	rest := args[1:]
 	switch sub {
+	case "agent":
+		return runAIOAgent(out, rest)
+	case "endpoint":
+		return runAIOEndpoint(out, rest)
 	case "history":
 		fs := flag.NewFlagSet("aio benchmark history", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
 		limit := fs.Int("limit", 25, "max jobs")
 		asJSON := fs.Bool("json", false, "json")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true, "limit": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true, "limit": true}), out, "usage: clivpn benchmark history [--limit N] [--json]\n"); err != nil || shown {
 			return err
 		}
 		_, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -410,8 +420,15 @@ func runAIOBenchmark(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if jobs == nil {
+			jobs = []storage.BenchmarkJob{}
+		}
 		if *asJSON {
 			return writeJSONOut(out, jobs)
+		}
+		if len(jobs) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("Benchmark jobs", "use 'clivpn benchmark run' after enrolling agents and endpoints"))
+			return nil
 		}
 		for _, j := range jobs {
 			fmt.Fprintf(out, "%s\tstate=%s\tkind=%s\tagent=%s\tep=%s\tbytes=%d/%d\n",
@@ -424,7 +441,7 @@ func runAIOBenchmark(out io.Writer, args []string) error {
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
 		asJSON := fs.Bool("json", false, "json")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true}), out, "usage: clivpn benchmark inspect <job-id> [--json]\n"); err != nil || shown {
 			return err
 		}
 		if fs.NArg() < 1 {
@@ -478,12 +495,12 @@ func runAIOBenchmark(out io.Writer, args []string) error {
 		expArm := fs.String("experiment-arm", "", "optional experiment arm")
 		pairID := fs.String("pair-id", "", "optional pair ID")
 		asJSON := fs.Bool("json", false, "json")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{
 			"config": true, "agent": true, "endpoint": true, "kind": true,
 			"download-mb": true, "upload-mb": true, "probes": true,
 			"node-id": true, "inbound-id": true, "config-rev": true,
 			"workload-id": true, "experiment-id": true, "experiment-arm": true, "pair-id": true,
-		})); err != nil {
+		}), out, "usage: clivpn benchmark run --agent ID --endpoint ID [--kind K] [--json]\n"); err != nil || shown {
 			return err
 		}
 		if *agentID == "" || *endpointID == "" {
@@ -543,7 +560,7 @@ func runAIOBenchmark(out io.Writer, args []string) error {
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
 		reason := fs.String("reason", "cli manual pause", "pause reason")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true, "reason": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true, "reason": true}), out, "usage: clivpn benchmark pause [--reason TEXT]\n"); err != nil || shown {
 			return err
 		}
 		cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -562,7 +579,7 @@ func runAIOBenchmark(out io.Writer, args []string) error {
 		fs := flag.NewFlagSet("aio benchmark resume", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true}), out, "usage: clivpn benchmark resume\n"); err != nil || shown {
 			return err
 		}
 		cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -582,7 +599,7 @@ func runAIOBenchmark(out io.Writer, args []string) error {
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
 		reason := fs.String("reason", "cli stop-active", "stop reason")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true, "reason": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true, "reason": true}), out, "usage: clivpn benchmark stop-active [--reason TEXT]\n"); err != nil || shown {
 			return err
 		}
 		cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -604,10 +621,16 @@ func runAIOBenchmark(out io.Writer, args []string) error {
 }
 
 func runAIOAgent(out io.Writer, args []string) error {
+	const agentUsage = "usage: clivpn agent <register|list|rotate|revoke> [flags]\n"
 	if len(args) == 0 {
+		_, _ = io.WriteString(out, agentUsage)
 		return fmt.Errorf("usage: aio agent <register|list|rotate|revoke>")
 	}
 	sub := args[0]
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, agentUsage)
+		return nil
+	}
 	rest := args[1:]
 	switch sub {
 	case "register":
@@ -620,9 +643,9 @@ func runAIOAgent(out io.Writer, args []string) error {
 		region := fs.String("region", "", "coarse region/province")
 		accessType := fs.String("access-type", "unknown", "unknown|mobile|fixed_broadband|fiber|dsl|datacenter_vps")
 		asJSON := fs.Bool("json", false, "json")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{
 			"config": true, "name": true, "expected-isp": true, "expected-asn": true, "region": true, "access-type": true,
-		})); err != nil {
+		}), out, "usage: clivpn agent register --name LABEL --expected-isp IR|MO|MCL|SH [--json]\n"); err != nil || shown {
 			return err
 		}
 		if *name == "" || *expISP == "" {
@@ -679,7 +702,7 @@ func runAIOAgent(out io.Writer, args []string) error {
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
 		asJSON := fs.Bool("json", false, "json")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true}), out, "usage: clivpn agent list [--json]\n"); err != nil || shown {
 			return err
 		}
 		_, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -691,8 +714,15 @@ func runAIOAgent(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if list == nil {
+			list = []storage.BenchmarkAgent{}
+		}
 		if *asJSON {
 			return writeJSONOut(out, list)
+		}
+		if len(list) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("Benchmark agents", "use 'clivpn agent register' to enroll field agents"))
+			return nil
 		}
 		for _, a := range list {
 			fmt.Fprintf(out, "%s\t%s\tstatus=%s\texpected=%s\tobserved=%s(AS%d)\taccess=%s\n",
@@ -705,7 +735,7 @@ func runAIOAgent(out io.Writer, args []string) error {
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
 		asJSON := fs.Bool("json", false, "json")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true}), out, "usage: clivpn agent rotate <agent-id> [--json]\n"); err != nil || shown {
 			return err
 		}
 		if fs.NArg() < 1 {
@@ -735,7 +765,7 @@ func runAIOAgent(out io.Writer, args []string) error {
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
 		reason := fs.String("reason", "revoked by operator", "revocation reason")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true, "reason": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true, "reason": true}), out, "usage: clivpn agent revoke <agent-id> [--reason TEXT]\n"); err != nil || shown {
 			return err
 		}
 		if fs.NArg() < 1 {
@@ -759,10 +789,16 @@ func runAIOAgent(out io.Writer, args []string) error {
 }
 
 func runAIOEndpoint(out io.Writer, args []string) error {
+	const epUsage = "usage: clivpn endpoint <add|list|serve> [flags]\n"
 	if len(args) == 0 {
+		_, _ = io.WriteString(out, epUsage)
 		return fmt.Errorf("usage: aio endpoint <add|list|serve>")
 	}
 	sub := args[0]
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, epUsage)
+		return nil
+	}
 	rest := args[1:]
 	switch sub {
 	case "add":
@@ -779,10 +815,10 @@ func runAIOEndpoint(out io.Writer, args []string) error {
 		maxUL := fs.Int("max-ul-mb", 64, "max upload MiB")
 		budget := fs.Int("daily-budget-mb", 2048, "daily budget MiB")
 		allowLoopback := fs.Bool("allow-loopback-http", false, "allow http:// only on loopback")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{
 			"config": true, "id": true, "url": true, "purpose": true, "region": true, "node-id": true,
 			"max-concurrency": true, "max-dl-mb": true, "max-ul-mb": true, "daily-budget-mb": true,
-		})); err != nil {
+		}), out, "usage: clivpn endpoint add --id ID --url https://host:port [--purpose both|speed|gaming]\n"); err != nil || shown {
 			return err
 		}
 		if _, err := endpoint.NewAllowlist([]endpoint.AllowlistEntry{{EndpointID: *id, BaseURL: *rawURL}}, *allowLoopback); err != nil {
@@ -819,7 +855,7 @@ func runAIOEndpoint(out io.Writer, args []string) error {
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
 		asJSON := fs.Bool("json", false, "json")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true}), out, "usage: clivpn endpoint list [--json]\n"); err != nil || shown {
 			return err
 		}
 		_, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -831,8 +867,15 @@ func runAIOEndpoint(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if list == nil {
+			list = []storage.BenchmarkEndpoint{}
+		}
 		if *asJSON {
 			return writeJSONOut(out, list)
+		}
+		if len(list) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("Benchmark endpoints", "use 'clivpn endpoint add' to register an operator-owned endpoint"))
+			return nil
 		}
 		for _, e := range list {
 			fmt.Fprintf(out, "%s\t%s\tpurpose=%s\tenabled=%v\tconc=%d\tdaily=%dMB\n",
@@ -854,10 +897,10 @@ func runAIOEndpoint(out io.Writer, args []string) error {
 		budget := fs.Int64("daily-budget-mb", 2048, "daily budget MiB")
 		rateLim := fs.Int("rate-limit", 120, "max requests per minute per token")
 		allowLoopbackHTTP := fs.Bool("allow-loopback-http", false, "allow plain HTTP strictly on loopback")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{
 			"listen": true, "id": true, "token-hash": true, "tls-cert": true, "tls-key": true,
 			"max-concurrency": true, "max-dl-mb": true, "max-ul-mb": true, "daily-budget-mb": true, "rate-limit": true,
-		})); err != nil {
+		}), out, "usage: clivpn endpoint serve --listen HOST:PORT --token-hash HEX [--tls-cert CERT --tls-key KEY]\n"); err != nil || shown {
 			return err
 		}
 		srv, err := endpoint.NewServer(endpoint.Config{
@@ -914,10 +957,16 @@ func runAIOEndpoint(out io.Writer, args []string) error {
 }
 
 func runAIOExperiment(out io.Writer, args []string) error {
+	const expUsage = "usage: clivpn experiment <create|evaluate|list> [flags]\n"
 	if len(args) == 0 {
+		_, _ = io.WriteString(out, expUsage)
 		return fmt.Errorf("usage: aio experiment <create|evaluate|list>")
 	}
 	sub := args[0]
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, expUsage)
+		return nil
+	}
 	rest := args[1:]
 	switch sub {
 	case "create":
@@ -932,10 +981,10 @@ func runAIOExperiment(out io.Writer, args []string) error {
 		wlVer := fs.String("workload-version", benchmark.DefaultWorkloadVersion, "workload version")
 		epID := fs.String("endpoint", "", "target endpoint ID")
 		allowProto := fs.Bool("allow-protocol-diff", false, "explicitly permit protocol/transport/security difference")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{
 			"config": true, "id": true, "name": true, "baseline-rev": true,
 			"candidate-rev": true, "workload": true, "workload-version": true, "endpoint": true,
-		})); err != nil {
+		}), out, "usage: clivpn experiment create --id ID --baseline-rev A --candidate-rev B --endpoint EP\n"); err != nil || shown {
 			return err
 		}
 		if *id == "" || *baseRev == "" || *candRev == "" || *epID == "" {
@@ -974,7 +1023,7 @@ func runAIOExperiment(out io.Writer, args []string) error {
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
 		asJSON := fs.Bool("json", false, "json")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true}), out, "usage: clivpn experiment evaluate <experiment-id> [--json]\n"); err != nil || shown {
 			return err
 		}
 		if fs.NArg() < 1 {
@@ -1002,7 +1051,7 @@ func runAIOExperiment(out io.Writer, args []string) error {
 		fs.SetOutput(io.Discard)
 		cfgFlag := fs.String("config", "", "config path")
 		asJSON := fs.Bool("json", false, "json")
-		if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{"config": true})); err != nil {
+		if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{"config": true}), out, "usage: clivpn experiment list [--json]\n"); err != nil || shown {
 			return err
 		}
 		_, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -1014,8 +1063,15 @@ func runAIOExperiment(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if list == nil {
+			list = []storage.ExperimentDefinitionRecord{}
+		}
 		if *asJSON {
 			return writeJSONOut(out, list)
+		}
+		if len(list) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("Controlled experiments", "use 'clivpn experiment create' to define an experiment"))
+			return nil
 		}
 		for _, d := range list {
 			fmt.Fprintf(out, "%s\t%s\t%s vs %s\twl=%s\tep=%s\tstatus=%s\n",

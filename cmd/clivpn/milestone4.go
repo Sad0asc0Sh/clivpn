@@ -31,7 +31,7 @@ func runLabProbeCLI(out io.Writer, args []string) error {
 	ulBytes := fs.Int64("upload-bytes", 32<<10, "upload bytes")
 	probes := fs.Int("probes", 6, "rtt probe count")
 	readyTimeout := fs.Duration("ready-timeout", 5*time.Second, "TCP readiness timeout")
-	if err := fs.Parse(args); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, args, out, "usage: clivpn lab-probe [--core xray|sing-box] [--core-bin PATH] [--client-config PATH]\n"); err != nil || shown {
 		return err
 	}
 
@@ -74,12 +74,20 @@ func runAIOLabM4(out io.Writer, sub string, rest []string) error {
 	limitFlag := fs.Int("limit", 20, "limit")
 	realOnlyFlag := fs.Bool("real-only", false, "filter real runtime verified entries only")
 
-	if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{
+	labM4Usage := fmt.Sprintf("usage: clivpn lab %s [flags]\n", sub)
+	if sub == "research" {
+		labM4Usage = "usage: clivpn lab research <list|enqueue|knowledge|help> [--profile ID] [--rev N] [--dl-bytes B] [--ul-bytes B] [--json]\n"
+	}
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{
 		"config": true, "core": true, "version": true, "bin": true, "sha256": true,
 		"pin-dir": true, "run-id": true, "profile": true, "rev": true,
 		"dl-bytes": true, "ul-bytes": true, "limit": true,
-	})); err != nil {
+	}), out, labM4Usage); err != nil || shown {
 		return err
+	}
+	if sub == "research" && fs.NArg() > 0 && isHelpArg(fs.Arg(0)) {
+		_, _ = io.WriteString(out, labM4Usage)
+		return nil
 	}
 
 	cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -147,6 +155,9 @@ func runAIOLabM4(out io.Writer, sub string, rest []string) error {
 
 		catalog := capability.ApprovedUpstreamCatalog()
 		arts, _ := st.ListLabRuntimeArtifacts(true)
+		if arts == nil {
+			arts = []storage.LabRuntimeArtifactRecord{}
+		}
 		if *asJSON {
 			return writeJSONOut(out, map[string]any{
 				"approved_upstream_catalog": catalog,
@@ -158,6 +169,10 @@ func runAIOLabM4(out io.Writer, sub string, rest []string) error {
 			fmt.Fprintf(out, "  %s %s (%s/%s) archive_sha256=%s\n", c.Core, c.Version, c.Platform, c.Arch, c.ArchiveSHA256)
 		}
 		fmt.Fprintf(out, "Registered Runtime Artifacts (%d):\n", len(arts))
+		if len(arts) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("  Registered artifacts", "use 'clivpn lab runtimes --verify --bin PATH --sha256 HEX'"))
+			return nil
+		}
 		for _, a := range arts {
 			fmt.Fprintf(out, "  %s core=%s@%s verified=%v revoked=%v sha256=%s\n", a.ArtifactID, a.CoreFamily, a.Version, a.Verified, a.Revoked, a.SHA256)
 		}
@@ -267,6 +282,29 @@ func runAIOLabM4(out io.Writer, sub string, rest []string) error {
 			if err != nil {
 				return err
 			}
+			reqBytes := *dlFlag + *ulFlag
+			if reqBytes < 0 {
+				return fmt.Errorf("download/upload bytes must be non-negative")
+			}
+			if cfg.Lab.MaxQueuedJobs > 0 {
+				pending, perr := st.CountPendingLabResearchJobs()
+				if perr != nil {
+					return perr
+				}
+				if pending >= cfg.Lab.MaxQueuedJobs {
+					return fmt.Errorf("lab research queue full (%d/%d pending jobs)", pending, cfg.Lab.MaxQueuedJobs)
+				}
+			}
+			if cfg.Lab.DailyBudgetMB > 0 {
+				usedBytes, berr := st.SumLabResearchBytesToday(now)
+				if berr != nil {
+					return berr
+				}
+				limitBytes := int64(cfg.Lab.DailyBudgetMB) << 20
+				if usedBytes+reqBytes > limitBytes {
+					return fmt.Errorf("lab daily byte budget exceeded (%d + %d > %d bytes)", usedBytes, reqBytes, limitBytes)
+				}
+			}
 			jobID := fmt.Sprintf("rjob-%d", now.UnixNano())
 			dedupe := fmt.Sprintf("%s:r%d:%s", revRec.ProfileID, revRec.Revision, now.Format("2006010215"))
 			rec, dedup, err := st.EnqueueLabResearchJobIdempotent(storage.LabResearchJobRecord{
@@ -276,7 +314,7 @@ func runAIOLabM4(out io.Writer, sub string, rest []string) error {
 				ProfileRevision: revRec.Revision,
 				CoreFamily:      revRec.CoreFamily,
 				Status:          "queued",
-				EstimatedBytes:  *dlFlag + *ulFlag,
+				EstimatedBytes:  reqBytes,
 				RequestedBy:     "cli",
 				CreatedAt:       now,
 				UpdatedAt:       now,
@@ -295,6 +333,9 @@ func runAIOLabM4(out io.Writer, sub string, rest []string) error {
 			if err != nil {
 				return err
 			}
+			if kn == nil {
+				kn = []storage.LabKnowledgeRecord{}
+			}
 			if *asJSON {
 				return writeJSONOut(out, map[string]any{
 					"production_approved": false,
@@ -302,16 +343,23 @@ func runAIOLabM4(out io.Writer, sub string, rest []string) error {
 				})
 			}
 			fmt.Fprintf(out, "Lab Knowledge Records (%d, production_approved=false):\n", len(kn))
+			if len(kn) == 0 {
+				_, _ = io.WriteString(out, formatEmptyListMessage("  Knowledge records", "run an isolated lab test to record knowledge"))
+				return nil
+			}
 			for _, k := range kn {
 				fmt.Fprintf(out, "  %s (%s@r%d) real=%v verdict=%s backend=%s dl=%.2fMbps ul=%.2fMbps p50=%.2fms\n",
 					k.KnowledgeID, k.ProfileID, k.ProfileRevision, k.RealRuntimeValidated, k.Verdict, k.IsolationBackend, k.DLGoodputMbps, k.ULGoodputMbps, k.RTTP50Ms)
 			}
 			return nil
 
-		default:
+		case "list":
 			jobs, err := st.ListLabResearchJobs("", *limitFlag)
 			if err != nil {
 				return err
+			}
+			if jobs == nil {
+				jobs = []storage.LabResearchJobRecord{}
 			}
 			pausedVal, _ := st.Setting("lab_research_paused")
 			if *asJSON {
@@ -321,11 +369,22 @@ func runAIOLabM4(out io.Writer, sub string, rest []string) error {
 				})
 			}
 			fmt.Fprintf(out, "Lab Research Jobs (%d, paused=%v):\n", len(jobs), strings.TrimSpace(pausedVal) == "1")
+			if len(jobs) == 0 {
+				_, _ = io.WriteString(out, formatEmptyListMessage("  Research jobs", "use 'clivpn lab research enqueue --profile ID'"))
+				return nil
+			}
 			for _, j := range jobs {
 				fmt.Fprintf(out, "  %s profile=%s@r%d status=%s run=%s bytes=%d/%d\n",
 					j.JobID, j.ProfileID, j.ProfileRevision, j.Status, j.LabRunID, j.ActualBytes, j.EstimatedBytes)
 			}
 			return nil
+
+		case "help", "--help", "-h":
+			_, _ = io.WriteString(out, labM4Usage)
+			return nil
+
+		default:
+			return fmt.Errorf("unknown lab research subcommand %q (want list|enqueue|knowledge|help)", action)
 		}
 
 	default:

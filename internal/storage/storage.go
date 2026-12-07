@@ -63,6 +63,19 @@ type Node struct {
 	PPS                    float64   `json:"pps"`
 	CollectorStatus        string    `json:"collector_status"`
 	ScannerPacketsFiltered uint64    `json:"scanner_packets_filtered,omitempty"`
+	AgentVersion           string    `json:"agent_version,omitempty"`
+	Arch                   string    `json:"arch,omitempty"`
+	OSInfo                 string    `json:"os_info,omitempty"`
+	EnrolledAt             time.Time `json:"enrolled_at,omitempty"`
+	LastAgentHeartbeat     time.Time `json:"last_agent_heartbeat,omitempty"`
+	PanelSeenAt            time.Time `json:"panel_seen_at,omitempty"`
+	Status                 string    `json:"status,omitempty"`
+	MinCompatVersion       string    `json:"min_compat_version,omitempty"`
+	CapabilitiesJSON       string    `json:"capabilities_json,omitempty"`
+	HealthJSON             string    `json:"health_json,omitempty"`
+	DesiredVersion         string    `json:"desired_version,omitempty"`
+	UpgradeState           string    `json:"upgrade_state,omitempty"`
+	StatusReason           string    `json:"status_reason,omitempty"`
 }
 
 type Inbound struct {
@@ -211,7 +224,10 @@ func migrate(db *sql.DB) error {
 	if err := migrateMilestone5(db); err != nil {
 		return err
 	}
-	return migrateMilestone6(db)
+	if err := migrateMilestone6(db); err != nil {
+		return err
+	}
+	return migrateV110(db)
 }
 
 // migrateRemediation adds the Milestone 1 remediation safety columns.
@@ -401,13 +417,51 @@ func (s *Store) UpsertNode(n Node) error {
 	if n.Online {
 		online = 1
 	}
-	_, err := s.db.Exec(`INSERT INTO nodes (id,name,addr,last_heartbeat,online,ports_observed,pps,collector_status,scanner_packets_filtered)
-		VALUES (?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(id) DO UPDATE SET name=excluded.name, addr=excluded.addr,
-		last_heartbeat=excluded.last_heartbeat, online=excluded.online,
-		ports_observed=excluded.ports_observed, pps=excluded.pps, collector_status=excluded.collector_status,
-		scanner_packets_filtered=excluded.scanner_packets_filtered`,
-		n.ID, n.Name, n.Addr, n.LastHeartbeat.Unix(), online, n.PortsObserved, n.PPS, n.CollectorStatus, n.ScannerPacketsFiltered)
+	status := n.Status
+	if status == "" {
+		if n.Online {
+			status = NodeStatusOnline
+		} else {
+			status = NodeStatusRegistered
+		}
+	}
+	hb := unixOrZero(n.LastHeartbeat)
+	agentHB := unixOrZero(n.LastAgentHeartbeat)
+	if agentHB == 0 && n.Online && hb > 0 {
+		agentHB = hb
+	}
+	panelSeen := unixOrZero(n.PanelSeenAt)
+	enrolled := unixOrZero(n.EnrolledAt)
+	_, err := s.db.Exec(`INSERT INTO nodes (
+		id,name,addr,last_heartbeat,online,ports_observed,pps,collector_status,scanner_packets_filtered,
+		agent_version,arch,os_info,enrolled_at,last_agent_heartbeat,panel_seen_at,status,
+		min_compat_version,capabilities_json,health_json,desired_version,upgrade_state,status_reason
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET
+		name=CASE WHEN excluded.name!='' THEN excluded.name ELSE nodes.name END,
+		addr=CASE WHEN excluded.addr!='' THEN excluded.addr ELSE nodes.addr END,
+		last_heartbeat=excluded.last_heartbeat,
+		online=excluded.online,
+		ports_observed=excluded.ports_observed,
+		pps=excluded.pps,
+		collector_status=excluded.collector_status,
+		scanner_packets_filtered=excluded.scanner_packets_filtered,
+		agent_version=CASE WHEN excluded.agent_version!='' THEN excluded.agent_version ELSE nodes.agent_version END,
+		arch=CASE WHEN excluded.arch!='' THEN excluded.arch ELSE nodes.arch END,
+		os_info=CASE WHEN excluded.os_info!='' THEN excluded.os_info ELSE nodes.os_info END,
+		enrolled_at=CASE WHEN excluded.enrolled_at>0 THEN excluded.enrolled_at ELSE nodes.enrolled_at END,
+		last_agent_heartbeat=CASE WHEN excluded.last_agent_heartbeat>0 THEN excluded.last_agent_heartbeat ELSE nodes.last_agent_heartbeat END,
+		panel_seen_at=CASE WHEN excluded.panel_seen_at>0 THEN excluded.panel_seen_at ELSE nodes.panel_seen_at END,
+		status=excluded.status,
+		min_compat_version=CASE WHEN excluded.min_compat_version!='' THEN excluded.min_compat_version ELSE nodes.min_compat_version END,
+		capabilities_json=CASE WHEN excluded.capabilities_json!='' THEN excluded.capabilities_json ELSE nodes.capabilities_json END,
+		health_json=CASE WHEN excluded.health_json!='' THEN excluded.health_json ELSE nodes.health_json END,
+		desired_version=CASE WHEN excluded.desired_version!='' THEN excluded.desired_version ELSE nodes.desired_version END,
+		upgrade_state=CASE WHEN excluded.upgrade_state!='' THEN excluded.upgrade_state ELSE nodes.upgrade_state END,
+		status_reason=CASE WHEN excluded.status_reason!='' THEN excluded.status_reason ELSE nodes.status_reason END`,
+		n.ID, n.Name, n.Addr, hb, online, n.PortsObserved, n.PPS, n.CollectorStatus, n.ScannerPacketsFiltered,
+		n.AgentVersion, n.Arch, n.OSInfo, enrolled, agentHB, panelSeen, status,
+		n.MinCompatVersion, n.CapabilitiesJSON, n.HealthJSON, n.DesiredVersion, n.UpgradeState, n.StatusReason)
 	return err
 }
 
@@ -434,21 +488,17 @@ func (s *Store) UpsertInbounds(inbs []Inbound) error {
 }
 
 func (s *Store) Nodes() ([]Node, error) {
-	rows, err := s.db.Query(`SELECT id,name,addr,last_heartbeat,online,ports_observed,pps,collector_status,COALESCE(scanner_packets_filtered,0) FROM nodes ORDER BY id`)
+	rows, err := s.db.Query(nodeSelectCols + ` ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Node
+	out := []Node{}
 	for rows.Next() {
-		var n Node
-		var hb int64
-		var online int
-		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &hb, &online, &n.PortsObserved, &n.PPS, &n.CollectorStatus, &n.ScannerPacketsFiltered); err != nil {
+		n, err := scanNodeRow(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
-		n.LastHeartbeat = time.Unix(hb, 0)
-		n.Online = online == 1
 		out = append(out, n)
 	}
 	return out, rows.Err()

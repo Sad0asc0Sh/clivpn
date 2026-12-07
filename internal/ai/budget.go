@@ -25,14 +25,23 @@ type RequestLedger interface {
 
 // Request kinds counted against the budget.
 const (
-	RequestKindIncidentReport = "incident_report"
-	RequestKindRouteAnalysis  = "route_analysis"
+	RequestKindIncidentReport   = "incident_report"
+	RequestKindRouteAnalysis    = "route_analysis"
+	RequestKindDailyDigest      = "daily_digest"
+	RequestKindConnectivityTest = "connectivity_test"
 
 	defaultMaxRequestsPerDay            = 50
 	defaultMaxIncidentReportsPerEpisode = 3
 	maxRequestsPerDayCeiling            = 500
 	maxIncidentReportsPerEpisodeCeiling = 10
 )
+
+var allBudgetKinds = []string{
+	RequestKindRouteAnalysis,
+	RequestKindIncidentReport,
+	RequestKindDailyDigest,
+	RequestKindConnectivityTest,
+}
 
 // Fallback reasons recorded on a deterministic brief, so dashboards can tell why the
 // advisory AI provider was not used for a given report.
@@ -96,11 +105,15 @@ func (a *Advisor) BudgetStatus() BudgetStatus {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	b := a.budget()
-	used, _ := a.requestCountLocked(RequestKindRouteAnalysis, a.startOfDayLocked())
-	inc, _ := a.requestCountLocked(RequestKindIncidentReport, a.startOfDayLocked())
+	since := a.startOfDayLocked()
+	usedTotal := 0
+	for _, k := range allBudgetKinds {
+		n, _ := a.requestCountLocked(k, since)
+		usedTotal += n
+	}
 	return BudgetStatus{
 		Enabled:                      a.cfg.Enabled && a.cfg.APIBaseURL != "",
-		UsedToday:                    used + inc,
+		UsedToday:                    usedTotal,
 		MaxRequestsPerDay:            b.MaxRequestsPerDay,
 		MaxIncidentReportsPerEpisode: b.MaxIncidentReportsPerEpisode,
 	}
@@ -190,7 +203,7 @@ func (a *Advisor) reserve(kind, incidentKey string) error {
 	b := a.budget()
 	since := a.startOfDayLocked()
 	total := 0
-	for _, k := range []string{RequestKindRouteAnalysis, RequestKindIncidentReport} {
+	for _, k := range allBudgetKinds {
 		n, err := a.requestCountLocked(k, since)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrBudgetUnreadable, err)

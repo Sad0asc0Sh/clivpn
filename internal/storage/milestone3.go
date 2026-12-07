@@ -564,7 +564,7 @@ func (s *Store) ListLabProfiles() ([]LabProfileRecord, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []LabProfileRecord
+	out := []LabProfileRecord{}
 	for rows.Next() {
 		var p LabProfileRecord
 		var cAt, uAt, rAt int64

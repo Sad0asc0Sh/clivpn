@@ -76,9 +76,9 @@ func TestNodeTokenAuthEndToEnd(t *testing.T) {
 	if code, _ := get("/dl/clivpn-amd64", "tokABC"); code != http.StatusOK {
 		t.Errorf("dl with Bearer: status %d (want 200)", code)
 	}
-	// Download with ?token= -> 200.
-	if code, _ := get("/dl/clivpn-amd64?token=tokABC", ""); code != http.StatusOK {
-		t.Errorf("dl with query token: status %d (want 200)", code)
+	// Download with ?token= must be rejected (401) to prevent secret leaks.
+	if code, _ := get("/dl/clivpn-amd64?token=tokABC", ""); code != http.StatusUnauthorized {
+		t.Errorf("dl with query token: status %d (want 401)", code)
 	}
 	// Wrong token -> 401.
 	if code, _ := get("/api/v1/nodes/config", "wrong"); code != http.StatusUnauthorized {

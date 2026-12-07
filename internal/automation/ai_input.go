@@ -327,4 +327,114 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time)
 			})
 		}
 	}
+
+	// Fleet health breakdown (online/registered/stale/incompatible/upgrading/rollback/action_required).
+	if nodes, err := store.Nodes(); err == nil {
+		fh := &ai.FleetHealthSummary{Total: len(nodes)}
+		for _, n := range nodes {
+			st := n.Status
+			if st == "" {
+				if n.Online && now.Sub(n.LastHeartbeat) < storage.NodeStaleThreshold {
+					st = storage.NodeStatusOnline
+				} else {
+					st = storage.NodeStatusRegistered
+				}
+			}
+			switch st {
+			case storage.NodeStatusOnline:
+				fh.Online++
+			case storage.NodeStatusStale:
+				fh.Stale++
+			case storage.NodeStatusIncompatible:
+				fh.Incompatible++
+				fh.Alerts = append(fh.Alerts, fmt.Sprintf("%s incompatible (%s)", n.ID, n.AgentVersion))
+			case storage.NodeStatusActionRequired:
+				fh.ActionRequired++
+				fh.Alerts = append(fh.Alerts, fmt.Sprintf("%s action_required (%s)", n.ID, n.StatusReason))
+			case storage.NodeStatusUpgrading:
+				fh.Upgrading++
+			case storage.NodeStatusRollback:
+				fh.Rollback++
+				fh.Alerts = append(fh.Alerts, fmt.Sprintf("%s upgrade rollback (%s)", n.ID, n.StatusReason))
+			default:
+				fh.Registered++
+			}
+		}
+		in.FleetHealth = fh
+	}
+
+	// Workflow health & outbox backlog.
+	if wfs, err := store.ListN8NInstalledWorkflows(); err == nil {
+		wh := &ai.WorkflowHealthSummary{
+			Enabled:   len(wfs) > 0,
+			Installed: len(wfs),
+		}
+		for _, wf := range wfs {
+			if wf.Published {
+				wh.Published++
+			}
+			if !wf.LastVerifiedAt.IsZero() {
+				wh.CallbackVerified = true
+			}
+		}
+		if outbox, oerr := store.ListOutbox(50); oerr == nil {
+			for _, item := range outbox {
+				if item.Status == "pending" || item.Status == "retry" || item.Status == "in_progress" {
+					wh.PendingOutbox++
+				}
+			}
+		}
+		in.WorkflowHealth = wh
+	}
+
+	// Evidence freshness & confidence.
+	ef := &ai.EvidenceFreshnessSummary{
+		PassiveAgeSeconds:    -1,
+		BenchmarkAgeSeconds:  -1,
+		CapabilityAgeSeconds: -1,
+		Confidence:           "insufficient_evidence",
+	}
+	if ws, err := store.LatestWindowStart(); err == nil && !ws.IsZero() {
+		ef.PassiveAgeSeconds = int64(now.Sub(ws).Seconds())
+	}
+	for _, b := range in.BenchmarkEvidence {
+		if !b.LastMeasuredAt.IsZero() {
+			age := int64(now.Sub(b.LastMeasuredAt).Seconds())
+			if ef.BenchmarkAgeSeconds < 0 || age < ef.BenchmarkAgeSeconds {
+				ef.BenchmarkAgeSeconds = age
+			}
+		}
+	}
+	if invs, err := store.ListCoreInventory(); err == nil {
+		for _, iv := range invs {
+			if !iv.DiscoveredAt.IsZero() {
+				age := int64(now.Sub(iv.DiscoveredAt).Seconds())
+				if ef.CapabilityAgeSeconds < 0 || age < ef.CapabilityAgeSeconds {
+					ef.CapabilityAgeSeconds = age
+				}
+			}
+		}
+	}
+	switch {
+	case ef.BenchmarkAgeSeconds >= 0 && ef.PassiveAgeSeconds >= 0 && ef.PassiveAgeSeconds < 900:
+		ef.Confidence = "high"
+	case ef.PassiveAgeSeconds >= 0 && ef.PassiveAgeSeconds < 3600:
+		ef.Confidence = "medium"
+	case len(in.Routes) > 0 || len(in.OpenIncidents) > 0:
+		ef.Confidence = "low"
+	}
+	in.EvidenceFreshness = ef
+
+	// Recent maintenance history.
+	if evs, err := store.ListMaintenanceEvents(10); err == nil {
+		for _, ev := range evs {
+			in.RecentMaintenance = append(in.RecentMaintenance, ai.MaintenanceSummary{
+				Timestamp: ev.Timestamp,
+				Kind:      ev.Kind,
+				Target:    ev.Target,
+				Status:    ev.Status,
+				Summary:   ev.Summary,
+			})
+		}
+	}
 }

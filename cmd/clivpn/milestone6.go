@@ -23,7 +23,7 @@ func runDashboardCLI(out io.Writer, args []string) error {
 	cfgFlag := fs.String("config", "", "config path")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	reordered := reorderFlagsAndPositional(args, map[string]bool{"config": true})
-	if err := fs.Parse(reordered); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reordered, out, "usage: clivpn dashboard [--config PATH] [--json]\n"); err != nil || shown {
 		return err
 	}
 	cfgPath := config.Path(*cfgFlag)
@@ -54,7 +54,7 @@ func runUnifiedStatusCLI(out io.Writer, args []string) error {
 	cfgFlag := fs.String("config", "", "config path")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	reordered := reorderFlagsAndPositional(args, map[string]bool{"config": true})
-	if err := fs.Parse(reordered); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reordered, out, "usage: clivpn status [--config PATH] [--json]\n"); err != nil || shown {
 		return err
 	}
 	cfgPath := config.Path(*cfgFlag)
@@ -167,11 +167,16 @@ func renderDashboardText(out io.Writer, m dashboard.Model) {
 }
 
 func runSettingsCLI(out io.Writer, args []string) error {
+	const settingsUsage = "usage: clivpn settings <show|set> [--mode M] [--objective O] [--json]\n"
 	sub := "show"
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		sub = args[0]
 		rest = args[1:]
+	}
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, settingsUsage)
+		return nil
 	}
 	fs := flag.NewFlagSet("settings "+sub, flag.ContinueOnError)
 	fs.SetOutput(out)
@@ -206,7 +211,7 @@ func runSettingsCLI(out io.Writer, args []string) error {
 		"ai-provider": true, "ai-model": true, "ai-key-env": true, "ai-key-file": true, "ai-daily-budget": true, "n8n-url": true,
 		"max-concurrent": true, "max-actions-hour": true, "bench-daily-mb": true,
 	})
-	if err := fs.Parse(reordered); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reordered, out, settingsUsage); err != nil || shown {
 		return err
 	}
 	visited := map[string]bool{}

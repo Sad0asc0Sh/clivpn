@@ -1,12 +1,16 @@
 [Unit]
-Description=clivpn passive telemetry for 3x-ui
+Description=CLIVPN zero-touch monitoring & intelligent operations service
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 ExecStart=/usr/local/bin/clivpn daemon
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
-RestartSec=5
+RestartSec=10
+TimeoutStopSec=30
 # Passive AF_PACKET capture needs only CAP_NET_RAW. Runtime does not require
 # full root privileges beyond this capability when configured accordingly.
 User=root
@@ -14,6 +18,8 @@ CapabilityBoundingSet=CAP_NET_RAW
 AmbientCapabilities=CAP_NET_RAW
 NoNewPrivileges=true
 ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
 ReadWritePaths=/var/lib/clivpn /etc/clivpn
 
 [Install]

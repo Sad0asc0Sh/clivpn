@@ -70,6 +70,11 @@ func runDoctor(out io.Writer, cfgPath string, demo bool) error {
 // runRemediate parses `remediate <sub> [args] [flags]`.
 // Flags may appear after positional args, so they are parsed manually.
 func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
+	const remUsage = "usage: remediate <plan|apply <#>|rollback <id>|history|pause|resume|status|reconcile|inspect <id>|clear-block <id>> [--yes] [--demo]\n"
+	if hasHelpFlag(rawArgs) {
+		_, _ = io.WriteString(out, remUsage)
+		return nil
+	}
 	var positional []string
 	yes, demo := false, false
 	limit := 20
@@ -96,6 +101,10 @@ func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
 		return fmt.Errorf("usage: remediate <plan|apply <#>|rollback <id>|history|pause|resume|status|reconcile|inspect <id>|clear-block <id>> [--yes] [--demo]")
 	}
 	sub := positional[0]
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, remUsage)
+		return nil
+	}
 
 	if demo {
 		switch sub {

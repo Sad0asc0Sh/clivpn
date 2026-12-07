@@ -53,10 +53,17 @@ func TestArchBinaryDownloadAuthAndFallback(t *testing.T) {
 		t.Errorf("body = %q", buf[:n])
 	}
 
-	// Query token also works (installer convenience).
+	// Query-string ?token= must be rejected (401) to prevent secret leakage in logs.
 	resp = get("/dl/clivpn-amd64?token=tok-1", "")
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("query token: status = %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("query token must be rejected: status = %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Unauthenticated /dl/clivpn must also be rejected (401).
+	resp = get("/dl/clivpn", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("unauthenticated /dl/clivpn must be rejected: status = %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 

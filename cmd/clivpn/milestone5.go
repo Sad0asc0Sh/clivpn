@@ -35,10 +35,15 @@ func buildAutomationRuntime(cfg *config.Config, st *storage.Store) (*automation.
 }
 
 func runAutomationCLI(out io.Writer, args []string) error {
+	const autoUsage = "usage: clivpn automation <status|mode|pause|resume|emergency-stop|protect-inbound|freeze|unfreeze|approve|reject|rollback|reconcile|eval> [flags]\n"
 	if len(args) == 0 {
 		args = []string{"status"}
 	}
 	sub := args[0]
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, autoUsage)
+		return nil
+	}
 	rest := args[1:]
 
 	fs := flag.NewFlagSet("automation "+sub, flag.ContinueOnError)
@@ -62,7 +67,7 @@ func runAutomationCLI(out io.Writer, args []string) error {
 		"service": true, "plan": true, "op": true, "mode": true,
 		"node": true, "inbound": true,
 	})
-	if err := fs.Parse(reordered); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reordered, out, autoUsage); err != nil || shown {
 		return err
 	}
 	pos := fs.Args()
@@ -348,11 +353,14 @@ func runAutomationCLI(out io.Writer, args []string) error {
 			if err != nil {
 				return err
 			}
+			if list == nil {
+				list = []storage.InboundProtection{}
+			}
 			if *jsonOut {
 				return writeJSONOut(out, list)
 			}
 			if len(list) == 0 {
-				fmt.Fprintln(out, "no manual inbound protections")
+				_, _ = io.WriteString(out, formatEmptyListMessage("Manual inbound protections", "use 'clivpn automation protect-inbound protect --node ID --inbound N'"))
 				return nil
 			}
 			for _, p := range list {
@@ -393,10 +401,15 @@ func runAutomationCLI(out io.Writer, args []string) error {
 }
 
 func runIncidentsCLI(out io.Writer, args []string) error {
+	const incUsage = "usage: clivpn incidents <list|show|report> [--status S] [--limit N] [--json]\n"
 	if len(args) == 0 {
 		args = []string{"list"}
 	}
 	sub := args[0]
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, incUsage)
+		return nil
+	}
 	rest := args[1:]
 
 	fs := flag.NewFlagSet("incidents "+sub, flag.ContinueOnError)
@@ -406,7 +419,7 @@ func runIncidentsCLI(out io.Writer, args []string) error {
 	limit := fs.Int("limit", 25, "max rows")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	reordered := reorderFlagsAndPositional(rest, map[string]bool{"config": true, "status": true, "limit": true})
-	if err := fs.Parse(reordered); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reordered, out, incUsage); err != nil || shown {
 		return err
 	}
 	pos := fs.Args()
@@ -428,14 +441,18 @@ func runIncidentsCLI(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if incs == nil {
+			incs = []storage.ServiceIncidentRecord{}
+		}
 		if *jsonOut {
 			return writeJSONOut(out, incs)
 		}
+		if len(incs) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("Service incidents", "incidents are recorded when health checks detect degradation"))
+			return nil
+		}
 		for _, inc := range incs {
 			fmt.Fprintf(out, "%s | %-28s | %-8s | %-11s | %s\n", inc.IncidentID, inc.Category, inc.Severity, inc.Status, inc.Summary)
-		}
-		if len(incs) == 0 {
-			fmt.Fprintln(out, "no incidents recorded")
 		}
 		return nil
 
@@ -475,10 +492,15 @@ func runIncidentsCLI(out io.Writer, args []string) error {
 }
 
 func runDNSCLI(out io.Writer, args []string) error {
+	const dnsUsage = "usage: clivpn dns <status|endpoints|records|verify|register-endpoint> [flags]\n"
 	if len(args) == 0 {
 		args = []string{"status"}
 	}
 	sub := args[0]
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, dnsUsage)
+		return nil
+	}
 	rest := args[1:]
 
 	fs := flag.NewFlagSet("dns "+sub, flag.ContinueOnError)
@@ -501,7 +523,7 @@ func runDNSCLI(out io.Writer, args []string) error {
 		"config": true, "id": true, "zone": true, "name": true, "type": true,
 		"dest": true, "backups": true, "alternates": true, "sni": true, "node": true, "inbound": true,
 	})
-	if err := fs.Parse(reordered); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reordered, out, dnsUsage); err != nil || shown {
 		return err
 	}
 
@@ -537,8 +559,15 @@ func runDNSCLI(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if eps == nil {
+			eps = []storage.ServiceEndpointRecord{}
+		}
 		if *jsonOut {
 			return writeJSONOut(out, eps)
+		}
+		if len(eps) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("DNS service endpoints", "use 'clivpn dns register-endpoint' or sync from 3x-ui"))
+			return nil
 		}
 		for _, ep := range eps {
 			fmt.Fprintf(out, "%s | %s -> %s | zone=%s | backups=%v | frozen=%v\n",
@@ -551,8 +580,15 @@ func runDNSCLI(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if recs == nil {
+			recs = []storage.ManagedDNSRecord{}
+		}
 		if *jsonOut {
 			return writeJSONOut(out, recs)
+		}
+		if len(recs) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("Managed DNS records", "records appear after endpoint verification or recovery"))
+			return nil
 		}
 		for _, r := range recs {
 			fmt.Fprintf(out, "%s | %s %s -> %s (TTL=%d owner=%s verified=%v)\n",
@@ -696,10 +732,15 @@ func runDNSCLI(out io.Writer, args []string) error {
 }
 
 func runN8NCLI(out io.Writer, args []string) error {
+	const n8nUsage = "usage: clivpn n8n <setup|status|validate|install-templates|workflows|outbox> [flags]\n"
 	if len(args) == 0 {
 		args = []string{"status"}
 	}
 	sub := args[0]
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, n8nUsage)
+		return nil
+	}
 	rest := args[1:]
 
 	fs := flag.NewFlagSet("n8n "+sub, flag.ContinueOnError)
@@ -724,7 +765,7 @@ func runN8NCLI(out io.Writer, args []string) error {
 		"config": true, "dir": true, "container": true, "base-url": true,
 		"actor": true, "owner-email": true, "owner-creds-file": true,
 	})
-	if err := fs.Parse(reordered); err != nil {
+	if shown, err := parseFlagsOrHelp(fs, reordered, out, n8nUsage); err != nil || shown {
 		return err
 	}
 	visited := map[string]bool{}
@@ -825,8 +866,15 @@ func runN8NCLI(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if execs == nil {
+			execs = []storage.WorkflowExecutionRecord{}
+		}
 		if *jsonOut {
 			return writeJSONOut(out, execs)
+		}
+		if len(execs) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("n8n workflow executions", "executions appear once workflows trigger"))
+			return nil
 		}
 		for _, w := range execs {
 			fmt.Fprintf(out, "%s | %-28s | %-10s | op=%s\n", w.ExecutionID, w.WorkflowName, w.Status, w.OperationID)
@@ -838,8 +886,15 @@ func runN8NCLI(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if items == nil {
+			items = []storage.AutomationOutboxRecord{}
+		}
 		if *jsonOut {
 			return writeJSONOut(out, items)
+		}
+		if len(items) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("n8n outbox", "no queued or dispatched items"))
+			return nil
 		}
 		for _, it := range items {
 			fmt.Fprintf(out, "%s | %-28s | %-11s | retries=%d/%d | err=%s\n", it.OutboxID, it.WorkflowName, it.Status, it.RetryCount, it.MaxRetries, it.LastError)

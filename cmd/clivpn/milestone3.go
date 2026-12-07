@@ -156,11 +156,16 @@ func buildRegistryFromStore(st *storage.Store, now time.Time) (*capability.Regis
 }
 
 func runAIOCapability(out io.Writer, args []string) error {
+	const capUsage = "usage: clivpn capability <status|discover|matrix|mtu> [flags]\n"
 	sub := "status"
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		sub = args[0]
 		rest = args[1:]
+	}
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, capUsage)
+		return nil
 	}
 	fs := flag.NewFlagSet("aio capability "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -174,10 +179,10 @@ func runAIOCapability(out io.Writer, args []string) error {
 	ipv6Flag := fs.Bool("ipv6", false, "estimate IPv6 outer overhead for MTU display")
 	profFlag := fs.String("profile", "", "optional profile id for MTU assessment")
 	revFlag := fs.Int("rev", 1, "profile revision for MTU assessment")
-	if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{
 		"config": true, "core": true, "protocol": true, "transport": true,
 		"core-version": true, "client-version": true, "profile": true, "rev": true,
-	})); err != nil {
+	}), out, capUsage); err != nil || shown {
 		return err
 	}
 	cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -195,6 +200,9 @@ func runAIOCapability(out io.Writer, args []string) error {
 		}
 		rev := reg.BuildRevision(now)
 		invs, _ := st.ListCoreInventory()
+		if invs == nil {
+			invs = []storage.CoreInventoryRecord{}
+		}
 		defs := reg.ListDefinitions()
 		payload := map[string]any{
 			"capability_enabled":    cfg.Capability.Enabled,
@@ -310,7 +318,7 @@ func runAIOCapability(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
-		var results []capability.EvaluationResult
+		results := []capability.EvaluationResult{}
 		for _, def := range reg.ListDefinitions() {
 			if *coreFlag != "" && def.CoreFamily != capability.NormalizeCore(*coreFlag) {
 				continue
@@ -339,6 +347,10 @@ func runAIOCapability(out io.Writer, args []string) error {
 				"deployment_authorized": false,
 				"evaluations":           results,
 			})
+		}
+		if len(results) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("Capability matrix entries", "adjust filters or run 'clivpn capability discover'"))
+			return nil
 		}
 		for _, ev := range results {
 			fmt.Fprintf(out, "%s effective=%s spec=%s local_core=%s panel=%s client=%s lab_validated=%v\n",
@@ -396,11 +408,16 @@ func runAIOCapability(out io.Writer, args []string) error {
 }
 
 func runAIOProfile(out io.Writer, args []string) error {
+	const profUsage = "usage: clivpn profile <list|show|examples|create|validate|revoke> [flags]\n"
 	sub := "list"
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		sub = args[0]
 		rest = args[1:]
+	}
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, profUsage)
+		return nil
 	}
 	fs := flag.NewFlagSet("aio profile "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -426,13 +443,13 @@ func runAIOProfile(out io.Writer, args []string) error {
 	xhttpPathFlag := fs.String("xhttp-path", "", "XHTTP path")
 	xhttpModeFlag := fs.String("xhttp-mode", "", "XHTTP mode")
 	reasonFlag := fs.String("reason", "operator revoked", "revocation reason")
-	if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{
 		"config": true, "id": true, "rev": true, "parent-rev": true, "label": true,
 		"core": true, "core-version": true, "client-version": true, "protocol": true,
 		"transport": true, "security": true, "port": true, "credential-ref": true,
 		"server-name": true, "flow": true, "ws-path": true, "grpc-service-name": true,
 		"httpupgrade-path": true, "xhttp-path": true, "xhttp-mode": true, "reason": true,
-	})); err != nil {
+	}), out, profUsage); err != nil || shown {
 		return err
 	}
 	now := time.Now().UTC()
@@ -479,6 +496,9 @@ func runAIOProfile(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if profs == nil {
+			profs = []storage.LabProfileRecord{}
+		}
 		if *asJSON {
 			return writeJSONOut(out, map[string]any{
 				"production_deployable": false,
@@ -486,7 +506,7 @@ func runAIOProfile(out io.Writer, args []string) error {
 			})
 		}
 		if len(profs) == 0 {
-			fmt.Fprintln(out, "No laboratory profiles stored. Run `clivpn aio profile examples` to inspect fixtures.")
+			_, _ = io.WriteString(out, formatEmptyListMessage("Laboratory profiles", "run 'clivpn profile examples' to inspect fixtures"))
 			return nil
 		}
 		for _, p := range profs {
@@ -514,6 +534,10 @@ func runAIOProfile(out io.Writer, args []string) error {
 				"production_deployable": false,
 				"revisions":             redacted,
 			})
+		}
+		if len(redacted) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("Profile revisions", "no revisions found for "+*idFlag))
+			return nil
 		}
 		for _, r := range redacted {
 			fmt.Fprintf(out, "%s@r%d status=%s digest=%s core=%s/%s\n",
@@ -636,11 +660,16 @@ func runAIOProfile(out io.Writer, args []string) error {
 }
 
 func runAIOLab(out io.Writer, args []string) error {
+	const labUsage = "usage: clivpn lab <status|run|history|runtimes|doctor|inspect|pause|resume|recover|research> [flags]\n"
 	sub := "status"
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		sub = args[0]
 		rest = args[1:]
+	}
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, labUsage)
+		return nil
 	}
 	if sub == "runtimes" || sub == "doctor" || sub == "inspect" || sub == "pause" || sub == "resume" || sub == "recover" || sub == "research" {
 		return runAIOLabM4(out, sub, rest)
@@ -657,10 +686,10 @@ func runAIOLab(out io.Writer, args []string) error {
 	epFlag := fs.String("endpoint-id", "ep-lab-local", "fixture endpoint id")
 	startCheckFlag := fs.Bool("start-check", false, "run isolated core startup check")
 	limitFlag := fs.Int("limit", 15, "history limit")
-	if err := fs.Parse(reorderFlagsAndPositional(rest, map[string]bool{
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(rest, map[string]bool{
 		"config": true, "profile": true, "rev": true, "run-id": true,
 		"fixture-url": true, "fixture-token": true, "endpoint-id": true, "limit": true,
-	})); err != nil {
+	}), out, labUsage); err != nil || shown {
 		return err
 	}
 	cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -693,12 +722,19 @@ func runAIOLab(out io.Writer, args []string) error {
 		if err != nil {
 			return err
 		}
+		if runs == nil {
+			runs = []storage.LabRunRecord{}
+		}
 		if *asJSON {
 			return writeJSONOut(out, map[string]any{
 				"operational_eligible": false,
 				"deployment_approved":  false,
 				"runs":                 runs,
 			})
+		}
+		if len(runs) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("Laboratory runs", "use 'clivpn lab run' to execute an isolated validation"))
+			return nil
 		}
 		for _, r := range runs {
 			fmt.Fprintf(out, "%s profile=%s@r%d status=%s kind=%s real_runtime=%v synthetic_fixture=%v cleanup=%v deployable=false\n",

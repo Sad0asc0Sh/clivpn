@@ -16,6 +16,11 @@ import (
 // `eval-demo` preserves the exact Milestone 1 contract: zero config/DB/network
 // requirements, read-only, synthetic only.
 func runAIO(out io.Writer, rawArgs []string) error {
+	const aioUsage = "usage: aio <eval-demo|status|evidence|coverage|purpose-preview|benchmark|agent|endpoint|experiment|capability|profile|lab> [flags]\n"
+	if len(rawArgs) == 0 || isHelpArg(rawArgs[0]) {
+		_, _ = io.WriteString(out, aioUsage)
+		return nil
+	}
 	var topFlags []string
 	subIdx := -1
 	for i := 0; i < len(rawArgs); i++ {
@@ -37,9 +42,17 @@ func runAIO(out io.Writer, rawArgs []string) error {
 		break
 	}
 	if subIdx < 0 {
-		return fmt.Errorf("usage: aio <eval-demo|status|evidence|coverage|purpose-preview|benchmark|agent|endpoint|experiment> [flags]")
+		if hasHelpFlag(rawArgs) {
+			_, _ = io.WriteString(out, aioUsage)
+			return nil
+		}
+		return fmt.Errorf("usage: aio <eval-demo|status|evidence|coverage|purpose-preview|benchmark|agent|endpoint|experiment|capability|profile|lab> [flags]")
 	}
 	sub := rawArgs[subIdx]
+	if isHelpArg(sub) {
+		_, _ = io.WriteString(out, aioUsage)
+		return nil
+	}
 	rest := append(topFlags, rawArgs[subIdx+1:]...)
 
 	if sub == "eval-demo" {

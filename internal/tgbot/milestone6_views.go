@@ -330,6 +330,30 @@ func (b *Bot) handleMilestone6Callback(ctx context.Context, chatID int64, messag
 		text, keyboard, err = b.uxSettingsView(ctx)
 	case data == "ux:advanced":
 		text, keyboard, err = b.uxAdvancedView(ctx)
+	case data == "ux:setup":
+		text, keyboard, err = b.uxSetupView(ctx)
+	case data == "ux:prereqs":
+		text, keyboard, err = b.uxPrereqsView(ctx)
+	case data == "ux:health:components":
+		text, keyboard, err = b.uxHealthComponentsView(ctx)
+	case data == "ux:fleet":
+		text, keyboard, err = b.uxFleetViewPage(ctx, 0)
+	case strings.HasPrefix(data, "ux:fleet:page:"):
+		page, perr := strconv.Atoi(strings.TrimPrefix(data, "ux:fleet:page:"))
+		if perr != nil || page < 0 {
+			page = 0
+		}
+		text, keyboard, err = b.uxFleetViewPage(ctx, page)
+	case data == "ux:ai":
+		text, keyboard, err = b.uxAIReportView(ctx)
+	case data == "ux:reports:daily":
+		text, keyboard, err = b.uxDailyReportView(ctx)
+	case data == "ux:repair":
+		text, keyboard, err = b.uxRepairMenuView(ctx)
+	case strings.HasPrefix(data, "ux:repair:confirm:"):
+		text, keyboard, err = b.uxRepairConfirmView(ctx, strings.TrimPrefix(data, "ux:repair:confirm:"))
+	case strings.HasPrefix(data, "ux:repair:run:"):
+		text, keyboard, err = b.uxRepairRun(ctx, strings.TrimPrefix(data, "ux:repair:run:"), actor)
 	case data == "ux:estop:confirm":
 		text, keyboard, err = b.uxEmergencyConfirmView(ctx)
 	case data == "ux:estop:engage":
@@ -457,6 +481,8 @@ func (b *Bot) uxAutopilotView(ctx context.Context) (string, *InlineKeyboardMarku
 		{button(localized(b.cfg.Language, "📋 صف تایید طرح‌ها", "📋 Approval Queue"), "auto:plans"), button(localized(b.cfg.Language, "🚨 حوادث و تشخیص", "🚨 Incidents"), "auto:incidents")},
 		{button(localized(b.cfg.Language, "🌐 سرویس‌ها و DNS", "🌐 DNS & Services"), "auto:dns"), button(localized(b.cfg.Language, "📜 عملیات و بازیابی", "📜 Audit & Recoveries"), "auto:audit")},
 		{button(localized(b.cfg.Language, "🤖 تحلیل مشورتی AI", "🤖 AI Brief"), "ai"), button(localized(b.cfg.Language, "🎛️ تغییر حالت سیاست", "🎛️ Policy Mode"), "auto:mode")},
+		{button(localized(b.cfg.Language, "🧠 آخرین تحلیل AI", "🧠 Latest AI Report"), "ux:ai"), button(localized(b.cfg.Language, "📆 گزارش روزانه", "📆 Daily Digest"), "ux:reports:daily")},
+		{button(localized(b.cfg.Language, "🔧 تعمیر و تطبیق", "🔧 Repair & Sync"), "ux:repair"), button(localized(b.cfg.Language, "📜 گزارش عملیات", "📜 Ops Log"), "ux:ops")},
 	}
 	if rep.Mode.Mismatch {
 		rows = append(rows, []InlineKeyboardButton{
@@ -551,8 +577,9 @@ func (b *Bot) uxInfraViewPage(ctx context.Context, page int) (string, *InlineKey
 	}
 	rows = append(rows,
 		[]InlineKeyboardButton{button(localized(b.cfg.Language, "🔧 طرح‌های ضد-DPI", "🔧 Anti-DPI Plans"), "plan"), button(localized(b.cfg.Language, "🔄 سینک 3x-ui", "🔄 Sync 3x-ui"), "sync")},
-		[]InlineKeyboardButton{button(localized(b.cfg.Language, "🖥️ جزئیات سرورها", "🖥️ Nodes"), "nodes"), button(localized(b.cfg.Language, "🔗 اشتراک هوشمند", "🔗 Smart Sub"), "ux:subproxy")},
-		[]InlineKeyboardButton{button(localized(b.cfg.Language, "🌐 سرویس‌ها و DNS", "🌐 DNS & Services"), "auto:dns"), button(localized(b.cfg.Language, "🛡️ وضعیت Probing", "🛡️ Probing"), "probes")},
+		[]InlineKeyboardButton{button(localized(b.cfg.Language, "🖥️ جزئیات سرورها", "🖥️ Nodes"), "nodes"), button(localized(b.cfg.Language, "🧭 ناوگان و نسخه‌ها", "🧭 Fleet & Versions"), "ux:fleet")},
+		[]InlineKeyboardButton{button(localized(b.cfg.Language, "🔗 اشتراک هوشمند", "🔗 Smart Sub"), "ux:subproxy"), button(localized(b.cfg.Language, "🌐 سرویس‌ها و DNS", "🌐 DNS & Services"), "auto:dns")},
+		[]InlineKeyboardButton{button(localized(b.cfg.Language, "🛡️ وضعیت Probing", "🛡️ Probing"), "probes"), button(localized(b.cfg.Language, "🛠️ وضعیت نصب", "🛠️ Setup Status"), "ux:setup")},
 	)
 	rows = append(rows, b.uxSectionNavRows(ctx)...)
 	return sb.String(), &InlineKeyboardMarkup{InlineKeyboard: rows}, nil
@@ -641,6 +668,7 @@ func (b *Bot) uxQualityView(ctx context.Context) (string, *InlineKeyboardMarkup,
 	rows := [][]InlineKeyboardButton{
 		{button(localized(b.cfg.Language, "📊 ماتریس سلامت", "📊 Health Matrix"), "matrix"), button(localized(b.cfg.Language, "⬇️⬆️ مقایسه دانلود/آپلود", "⬇️⬆️ Speed Comparison"), "updown")},
 		{button(localized(b.cfg.Language, "📍 مقایسه سرورها", "📍 Locations"), "locations"), button(localized(b.cfg.Language, "🎮 جزئیات Gaming", "🎮 Gaming Details"), "bench:gaming")},
+		{button(localized(b.cfg.Language, "🧬 سلامت اجزا", "🧬 Component Health"), "ux:health:components"), button(localized(b.cfg.Language, "🧩 پیش‌نیازها", "🧩 Prerequisites"), "ux:prereqs")},
 	}
 	rows = append(rows, b.uxSectionNavRowsWithStop(m.AutopilotFacts.EmergencyStop)...)
 	return sb.String(), &InlineKeyboardMarkup{InlineKeyboard: rows}, nil
@@ -676,10 +704,17 @@ func (b *Bot) uxOpsView(ctx context.Context) (string, *InlineKeyboardMarkup, err
 				fmt.Fprintf(&sb, "• <code>%s</code> [%s] %s\n", html.EscapeString(ev.EventType), html.EscapeString(ev.Actor), html.EscapeString(orchestration.RedactString(ev.Summary)))
 			}
 		}
+		if mev, err := b.deps.Store.ListMaintenanceEvents(4); err == nil && len(mev) > 0 {
+			sb.WriteString(localized(b.cfg.Language, "\n<b>رویدادهای نگهداری و چرخه عمر:</b>\n", "\n<b>Lifecycle & Maintenance Events:</b>\n"))
+			for _, ev := range mev {
+				fmt.Fprintf(&sb, "• <code>%s</code> (%s) %s\n", html.EscapeString(ev.Kind), html.EscapeString(ev.Status), html.EscapeString(truncateField(ev.Summary, 100)))
+			}
+		}
 	}
 	rows := [][]InlineKeyboardButton{
 		{button(localized(b.cfg.Language, "🔔 تمام هشدارها", "🔔 Alerts"), "alerts"), button(localized(b.cfg.Language, "📜 تاریخچه رمدیاسیون", "📜 Remediation History"), "history")},
 		{button(localized(b.cfg.Language, "📋 گزارش ممیزی کامل", "📋 Full Audit Log"), "auto:audit"), button(localized(b.cfg.Language, "🔄 بازگردانی وضعیت", "🔄 Reconcile"), "reconcile")},
+		{button(localized(b.cfg.Language, "🔧 تعمیر و تطبیق", "🔧 Guided Repair"), "ux:repair"), button(localized(b.cfg.Language, "🛠️ وضعیت نصب", "🛠️ Setup Status"), "ux:setup")},
 	}
 	rows = append(rows, b.uxSectionNavRows(ctx)...)
 	return sb.String(), &InlineKeyboardMarkup{InlineKeyboard: rows}, nil
@@ -721,6 +756,8 @@ func (b *Bot) uxSettingsView(ctx context.Context) (string, *InlineKeyboardMarkup
 		{objBtn(config.ObjectiveBalanced, "⚖️ متعادل", "⚖️ Balanced"), objBtn(config.ObjectiveSpeed, "⚡ سرعت", "⚡ Speed"), objBtn(config.ObjectiveGaming, "🎮 گیمینگ", "🎮 Gaming")},
 		{button(localized(b.cfg.Language, "🎛️ حالت اتوماسیون", "🎛️ Automation Mode"), "auto:mode"), button(localized(b.cfg.Language, "🔗 یکپارچه‌سازی‌ها", "🔗 Integrations"), "ux:integrations")},
 		{button(localized(b.cfg.Language, "🔒 محافظت منابع", "🔒 Protections"), "ux:infra"), button(localized(b.cfg.Language, "🔔 اعلان‌ها", "🔔 Notifications"), "ux:notifications")},
+		{button(localized(b.cfg.Language, "🛠️ وضعیت نصب", "🛠️ Setup Status"), "ux:setup"), button(localized(b.cfg.Language, "🧩 پیش‌نیازها", "🧩 Prerequisites"), "ux:prereqs")},
+		{button(localized(b.cfg.Language, "🔧 تعمیر و تطبیق", "🔧 Guided Repair"), "ux:repair"), button(localized(b.cfg.Language, "📜 گزارش عملیات", "📜 Ops Log"), "ux:ops")},
 		{button(localized(b.cfg.Language, "🔬 عیب‌یابی فنی (پیشرفته)", "🔬 Advanced Diagnostics"), "ux:advanced")},
 	}
 	rows = append(rows, b.uxSectionNavRowsWithStop(m.AutopilotFacts.EmergencyStop)...)
@@ -753,6 +790,7 @@ func (b *Bot) uxNotificationsView(ctx context.Context) (string, *InlineKeyboardM
 	fmt.Fprintf(&sb, "• %s: %s\n", localized(b.cfg.Language, "خلاصه روزانه هوش مصنوعی", "AI daily digest"), localizeYesNo(b.cfg.Language, b.deps.Notifications.DailyDigest))
 	fmt.Fprintf(&sb, "• %s: <code>%s</code>\n", localized(b.cfg.Language, "زبان", "Language"), html.EscapeString(nonEmptyStr(b.cfg.Language, "fa")))
 	rows := [][]InlineKeyboardButton{
+		{button(localized(b.cfg.Language, "📆 گزارش روزانه AI", "📆 Daily AI Digest"), "ux:reports:daily"), button(localized(b.cfg.Language, "🧠 آخرین تحلیل AI", "🧠 Latest AI Report"), "ux:ai")},
 		{button(localized(b.cfg.Language, "🔔 مشاهده هشدارهای اخیر", "🔔 View Recent Alerts"), "alerts"), button(localized(b.cfg.Language, "🔙 تنظیمات", "🔙 Settings"), "ux:settings")},
 	}
 	rows = append(rows, b.uxSectionNavRowsWithStop(m.AutopilotFacts.EmergencyStop)...)

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCompareVersions(t *testing.T) {
@@ -27,7 +28,10 @@ func TestCompareVersions(t *testing.T) {
 		{"v1.9.0", "v1.10.0", -1},
 		{"v2.0.0", "v1.99.99", 1},
 		{"v1.0.0", "v1.0.1", -1},
-		{"v1.1.0-rc1", "v1.1.0", 0},
+		{"v1.10.0-rc1", "v1.10.0", -1},
+		{"v1.10.0", "v1.10.0-rc1", 1},
+		{"v1.10.0-rc1", "v1.10.0-rc2", -1},
+		{"v1.10.0-alpha.1", "v1.10.0-beta", -1},
 	}
 	for _, c := range cases {
 		if got := CompareVersions(c.a, c.b); got != c.want {
@@ -57,9 +61,9 @@ func mockGitHub(t *testing.T, binContent string, corruptSums bool) *httptest.Ser
 			{"name":%q,"browser_download_url":"%s/dl/bin"},
 			{"name":"SHA256SUMS","browser_download_url":"%s/dl/sums"}]}`, assetName, srvURL, srvURL)
 	})
-	mux.HandleFunc("/dl/bin", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(binContent)) })
+	mux.HandleFunc("/dl/bin", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(binContent)) })
 	mux.HandleFunc("/dl/sums", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "%s  %s\n", hexSum, assetName)
+		fmt.Fprintf(w, "%s *%s\n", hexSum, assetName)
 	})
 	srv := httptest.NewServer(mux)
 	srvURL = srv.URL
@@ -87,9 +91,9 @@ func TestCheckLatestAndPinned(t *testing.T) {
 func TestVerifyChecksum(t *testing.T) {
 	content := []byte("binary-content")
 	sum := sha256.Sum256(content)
-	good := hex.EncodeToString(sum[:]) + "  clivpn-linux-amd64\n"
+	good := strings.ToUpper(hex.EncodeToString(sum[:])) + "  *clivpn-linux-amd64\n"
 	if _, err := VerifyChecksum(content, good, "clivpn-linux-amd64"); err != nil {
-		t.Errorf("valid checksum rejected: %v", err)
+		t.Errorf("valid checksum with * prefix rejected: %v", err)
 	}
 	bad := strings.Repeat("f", 64) + "  clivpn-linux-amd64\n"
 	if _, err := VerifyChecksum(content, bad, "clivpn-linux-amd64"); err == nil || !strings.Contains(err.Error(), "mismatch") {
@@ -116,7 +120,7 @@ func setupApply(t *testing.T, srv *httptest.Server, smoke func(string) error) (*
 	return u, binPath, panelDir
 }
 
-func TestApplyAtomicSuccess(t *testing.T) {
+func TestApplyAtomicSuccessAndPanelSHA256SUMS(t *testing.T) {
 	srv := mockGitHub(t, "NEW", false)
 	defer srv.Close()
 	u, binPath, panelDir := setupApply(t, srv, func(string) error { return nil })
@@ -139,16 +143,27 @@ func TestApplyAtomicSuccess(t *testing.T) {
 	if err != nil || string(pub) != "NEW" {
 		t.Errorf("panel publish wrong: %q %v", pub, err)
 	}
+	sumsBytes, err := os.ReadFile(filepath.Join(panelDir, "SHA256SUMS"))
+	if err != nil || !strings.Contains(string(sumsBytes), "clivpn-"+runtime.GOARCH) {
+		t.Errorf("panel SHA256SUMS not written: %q %v", string(sumsBytes), err)
+	}
 }
 
 func TestApplyRollbackOnSmokeFailure(t *testing.T) {
 	srv := mockGitHub(t, "NEW", false)
 	defer srv.Close()
-	u, binPath, _ := setupApply(t, srv, func(string) error { return errors.New("segfault") })
+	var smokedPath string
+	u, binPath, _ := setupApply(t, srv, func(p string) error {
+		smokedPath = p
+		return errors.New("segfault")
+	})
 	rel, _, _ := u.Check(context.Background(), "v1.0.0", "")
 	err := u.Apply(context.Background(), rel)
 	if err == nil || !strings.Contains(err.Error(), "rolled back") {
 		t.Fatalf("expected rollback error, got %v", err)
+	}
+	if smokedPath == binPath {
+		t.Fatalf("smoke check ran AFTER swap (%q == %q); expected pre-swap staging path", smokedPath, binPath)
 	}
 	got, _ := os.ReadFile(binPath)
 	if string(got) != "OLD" {
@@ -156,18 +171,70 @@ func TestApplyRollbackOnSmokeFailure(t *testing.T) {
 	}
 }
 
-func TestApplyAbortOnCorruptedChecksum(t *testing.T) {
+func TestApplyRollbackOnPostRestartHealthFailure(t *testing.T) {
+	srv := mockGitHub(t, "NEW", false)
+	defer srv.Close()
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "clivpn")
+	_ = os.WriteFile(binPath, []byte("OLD"), 0o755)
+	restarts := 0
+	u := New(Config{Repo: "o/r"}, Options{
+		APIBase: srv.URL, HTTPClient: srv.Client(),
+		BinaryPath: binPath, PanelBinDir: filepath.Join(dir, "panelbin"), PanelMode: true,
+		Smoke:               func(string) error { return nil },
+		ServiceActive:       func() bool { return true },
+		Restart:             func() error { restarts++; return nil },
+		HealthCheck:         func(context.Context) error { return errors.New("daemon crashed on startup") },
+		HealthCheckTimeout:  30 * time.Millisecond,
+		HealthCheckInterval: 5 * time.Millisecond,
+	})
+	rel, _, _ := u.Check(context.Background(), "v1.0.0", "")
+	err := u.Apply(context.Background(), rel)
+	if err == nil || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("expected post-restart rollback error, got %v", err)
+	}
+	if restarts != 2 {
+		t.Fatalf("expected 2 restarts (upgrade + rollback), got %d", restarts)
+	}
+	got, _ := os.ReadFile(binPath)
+	if string(got) != "OLD" {
+		t.Fatalf("expected binary rolled back to OLD, got %q", got)
+	}
+}
+
+func TestApplyAbortOnMissingOrCorruptedChecksumAndLockAndBadProxy(t *testing.T) {
 	srv := mockGitHub(t, "NEW", true)
 	defer srv.Close()
 	u, binPath, _ := setupApply(t, srv, func(string) error { return nil })
 	rel, _, _ := u.Check(context.Background(), "v1.0.0", "")
-	err := u.Apply(context.Background(), rel)
-	if err == nil || !strings.Contains(err.Error(), "mismatch") {
+	if err := u.Apply(context.Background(), rel); err == nil || !strings.Contains(err.Error(), "mismatch") {
 		t.Fatalf("expected checksum abort, got %v", err)
 	}
-	got, _ := os.ReadFile(binPath)
-	if string(got) != "OLD" {
-		t.Errorf("binary touched despite checksum failure: %q", got)
+	if got, _ := os.ReadFile(binPath); string(got) != "OLD" {
+		t.Fatalf("binary touched despite checksum failure: %q", got)
+	}
+
+	// Missing SHA256SUMS asset must abort.
+	relNoSums := Release{
+		TagName: "v1.1.0",
+		Assets:  []Asset{{Name: "clivpn-linux-" + runtime.GOARCH, BrowserDownloadURL: srv.URL + "/dl/bin"}},
+	}
+	if err := u.Apply(context.Background(), relNoSums); err == nil || !strings.Contains(err.Error(), "no SHA256SUMS") {
+		t.Fatalf("expected missing SHA256SUMS error, got %v", err)
+	}
+
+	// Concurrent lock file prevents simultaneous Apply.
+	lockPath := filepath.Join(filepath.Dir(binPath), ".clivpn-update.lock")
+	_ = os.WriteFile(lockPath, []byte("locked"), 0o600)
+	if err := u.Apply(context.Background(), rel); err == nil || !strings.Contains(err.Error(), "already in progress") {
+		t.Fatalf("expected lock conflict error, got %v", err)
+	}
+	_ = os.Remove(lockPath)
+
+	// Invalid ProxyURL surfaces error cleanly.
+	bad := New(Config{ProxyURL: "://bad"}, Options{})
+	if _, _, err := bad.Check(context.Background(), "v1.0.0", ""); err == nil {
+		t.Fatal("expected error for invalid ProxyURL")
 	}
 }
 
