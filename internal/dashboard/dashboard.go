@@ -76,6 +76,9 @@ type Quality struct {
 	DownloadMbps    *float64 `json:"download_mbps,omitempty"`
 	UploadMbps      *float64 `json:"upload_mbps,omitempty"`
 	RTTP50Ms        *float64 `json:"rtt_p50_ms,omitempty"`
+	RTTP95Ms        *float64 `json:"rtt_p95_ms,omitempty"`
+	LoadedLatencyMs *float64 `json:"loaded_latency_ms,omitempty"`
+	SuccessRate     *float64 `json:"success_rate,omitempty"`
 	JitterMs        *float64 `json:"jitter_ms,omitempty"`
 	PacketLossRate  *float64 `json:"packet_loss_rate,omitempty"`
 	Samples         int      `json:"samples"`
@@ -83,6 +86,25 @@ type Quality struct {
 	TrustLevel      string   `json:"trust_level,omitempty"`
 	Cohort          string   `json:"cohort,omitempty"`
 	LimitationsText string   `json:"limitations,omitempty"`
+}
+
+// TruthFlags keeps distinct Section 7 operational realities explicitly separated
+// so monitoring liveness is never conflated with service connectivity, integrations,
+// autopilot authorization, or active measurement evidence.
+type TruthFlags struct {
+	MonitoringEnabled     bool   `json:"monitoring_enabled"`
+	MonitoringOperational bool   `json:"monitoring_operational"`
+	ServiceHealthKnown    bool   `json:"service_health_known"`
+	IntegrationsConnected int    `json:"integrations_connected"`
+	IntegrationsTotal     int    `json:"integrations_total"`
+	MCPStatus             string `json:"mcp_status,omitempty"`
+	AutopilotAuthorized   bool   `json:"autopilot_authorized"`
+	AutopilotActive       bool   `json:"autopilot_active"`
+	EvidenceAvailable     bool   `json:"evidence_available"`
+	BenchmarkAgents       int    `json:"benchmark_agents"`
+	CoreInventoryCount    int    `json:"core_inventory_count"`
+	LabProfiles           int    `json:"lab_profiles"`
+	LabRuns               int    `json:"lab_runs"`
 }
 
 // Incident is one open incident.
@@ -148,6 +170,7 @@ type Model struct {
 	Evidence             []Evidence        `json:"evidence"`
 	Attention            []Attention       `json:"attention"`
 	Locks                Component         `json:"locks"`
+	Truth                TruthFlags        `json:"truth"`
 	// Facts behind the component lines.
 	AutopilotFacts AutopilotFacts `json:"autopilot_facts"`
 	ReadinessFacts ReadinessFacts `json:"readiness_facts"`
@@ -249,6 +272,7 @@ type Sources struct {
 	N8N         N8NFacts
 	AI          AIFacts
 	DNS         DNSFacts
+	Truth       TruthFlags
 	// Aggregates supplies benchmark evidence; it defaults to the stored aggregates.
 	Aggregates func() ([]aggregate.Aggregate, error)
 }
@@ -338,6 +362,13 @@ func Build(_ context.Context, src Sources) Model {
 	m.Locks = buildLocks(src.Autopilot)
 	m.Quality, m.ISPCoverage, m.MeasurementFreshness, m.MeasurementTrust = buildQuality(src, now, &m, ok)
 	m.AutomationReadiness = buildAutomationReadiness(src.Readiness, src.Autopilot)
+	m.Truth = src.Truth
+	m.Truth.MonitoringEnabled = m.Truth.MonitoringEnabled || telemetry.Grade != GradeMissing || src.Autopilot.Loaded
+	m.Truth.MonitoringOperational = m.Monitoring.State == StateOK
+	m.Truth.ServiceHealthKnown = src.DNS.HealthKnown > 0 || len(m.Incidents) > 0
+	m.Truth.AutopilotAuthorized = src.Readiness.Authorized || (src.Autopilot.Mode == "controlled_auto" && !src.Autopilot.AuthorizationRevoked)
+	m.Truth.AutopilotActive = src.Autopilot.Enabled && src.Autopilot.Loaded && !src.Autopilot.EmergencyStop && !src.Autopilot.GlobalPaused
+	m.Truth.EvidenceAvailable = m.Quality.Grade == GradeMeasured
 	return m
 }
 
@@ -744,7 +775,11 @@ func buildQuality(src Sources, now time.Time, m *Model, telemetryOK bool) (Quali
 		q.Cohort = cohortLabel(best.Key)
 		q.Samples = best.IndependentWindows
 		q.DownloadMbps, q.UploadMbps = medianOf(best.DownloadMbps), medianOf(best.UploadMbps)
-		q.RTTP50Ms, q.JitterMs, q.PacketLossRate = medianOf(best.RTTP50Ms), medianOf(best.JitterMs), medianOf(best.PacketLossRate)
+		q.RTTP50Ms, q.RTTP95Ms, q.JitterMs, q.PacketLossRate = medianOf(best.RTTP50Ms), medianOf(best.RTTP95Ms), medianOf(best.JitterMs), medianOf(best.PacketLossRate)
+		if best.AuthoritativeSuccessRate.Usable() {
+			sr := best.AuthoritativeSuccessRate.Value
+			q.SuccessRate = &sr
+		}
 		q.LimitationsText = strings.Join(best.Caveats, "; ")
 	case stale > 0:
 		q.Grade = GradeStale
@@ -791,13 +826,13 @@ func buildQuality(src Sources, now time.Time, m *Model, telemetryOK bool) (Quali
 		trustComp.Detail = fmt.Sprintf("trust=%s (partial attribution; not independently corroborated)", bestTrust)
 	case unattributed > 0 || stale > 0:
 		trustComp.State = StateDegraded
-		trustComp.Detail = fmt.Sprintf("unattributed=%d stale=%d (INSUFFICIENT_EVIDENCE)", unattributed, stale)
+		trustComp.Detail = fmt.Sprintf("unattributed=%d stale=%d (insufficient verified field evidence)", unattributed, stale)
 	case lab > 0 || synthetic > 0:
 		trustComp.State = StateUnknown
-		trustComp.Detail = fmt.Sprintf("non-production only (lab=%d synthetic=%d; INSUFFICIENT_EVIDENCE)", lab, synthetic)
+		trustComp.Detail = fmt.Sprintf("non-production only (lab=%d synthetic=%d; no real ISP evidence)", lab, synthetic)
 	default:
 		trustComp.State = StateUnknown
-		trustComp.Detail = "INSUFFICIENT_EVIDENCE"
+		trustComp.Detail = "no verified field measurements stored yet"
 	}
 
 	return q, out, freshnessComp, trustComp

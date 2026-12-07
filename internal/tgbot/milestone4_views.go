@@ -16,8 +16,8 @@ func milestone4SubmenuKeyboard(language string) *InlineKeyboardMarkup {
 	if language == "en" {
 		return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 			{button("📦 Verified Runtimes", "m4:runtimes"), button("📈 Lab Knowledge", "m4:knowledge")},
-			{button("📐 Lab MTU Verdicts", "m4:mtu"), button("🇮🇷 Field Readiness (M4)", "m4:readiness")},
-			{button("🧬 M3 Lab Menu", "m3:menu"), button("🏠 Main Menu", "menu")},
+			{button("📐 Lab MTU Verdicts", "m4:mtu"), button("🇮🇷 Field Readiness", "m4:readiness")},
+			{button("🧬 Lab & Capabilities", "m3:menu"), button("🏠 Main Menu", "menu")},
 		}}
 	}
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
@@ -30,7 +30,7 @@ func milestone4SubmenuKeyboard(language string) *InlineKeyboardMarkup {
 func milestone4BackKeyboard(language, refresh string) *InlineKeyboardMarkup {
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 		{
-			button(localized(language, "🛡️ منوی آزمایشگاه واقعی M4", "🛡️ M4 Real Lab Menu"), "m4:menu"),
+			button(localized(language, "🛡️ منوی آزمایشگاه واقعی", "🛡️ Real Lab Menu"), "m4:menu"),
 			button(localized(language, "♻️ بروزرسانی", "♻️ Refresh"), refresh),
 		},
 		{button(localized(language, "🏠 منوی اصلی", "🏠 Main menu"), "menu")},
@@ -75,7 +75,7 @@ func (b *Bot) m4MenuView(_ context.Context) (string, *InlineKeyboardMarkup, erro
 	}
 
 	var sb strings.Builder
-	sb.WriteString("<b>🛡️ آزمایشگاه اعتبارسنجی واقعی و پژوهش ایزوله (Milestone 4)</b>\n")
+	sb.WriteString("<b>🛡️ آزمایشگاه اعتبارسنجی واقعی و پژوهش ایزوله</b>\n")
 	sb.WriteString("🔒 صرفاً خواندنی و مشورتی — <b>بدون اعمال خودکار در تولید</b>\n\n")
 	fmt.Fprintf(&sb, "• باینری‌های ثبت‌شده هسته: <b>%d</b> | صف پژوهش: <b>%d</b>\n", len(arts), len(jobs))
 	fmt.Fprintf(&sb, "• نتایج دانش آزمایشگاهی: <b>%d</b> (اعتبارسنجی واقعی کانتینری: <b>%d</b>)\n", len(kn), realCount)
@@ -227,13 +227,15 @@ func (b *Bot) m4FieldReadinessView(_ context.Context) (string, *InlineKeyboardMa
 	sb.WriteString("<b>🇮🇷 تفکیک آزمایشگاه کانتینری و آمادگی واقعی ISPها</b>\n")
 	fmt.Fprintf(&sb, "• تست واقعی هسته در کانتینر: <b>%d</b> از <b>%d</b> | مصنوعی: <b>%d</b>\n",
 		rep.LabSummary.RealRuntimePassCount, rep.LabSummary.LabRunCount, rep.LabSummary.SyntheticOnlyCount)
-	fmt.Fprintf(&sb, "• اعمال خودکار تولید: <code>%v</code> | تایید میدانی ISP: <code>%v</code>\n\n",
-		rep.ProductionAutoApply, rep.AnyISPFieldVerified)
+	fmt.Fprintf(&sb, "• اعمال خودکار تولید: <b>%s</b> | تایید میدانی ISP: <b>%s</b>\n\n",
+		localizeYesNo(b.cfg.Language, rep.ProductionAutoApply), localizeYesNo(b.cfg.Language, rep.AnyISPFieldVerified))
 	for _, isp := range rep.ISPs {
-		fmt.Fprintf(&sb, "• <b>%s</b> (<code>%s</code>): وضعیت=<code>%s</code> | آزمایشگاه=<code>%v</code> | شواهد واقعی=<code>%v</code>\n",
+		fmt.Fprintf(&sb, "• <b>%s</b> (%s): <b>%s</b> | آزمایشگاه: %s | شواهد واقعی: %s\n",
 			html.EscapeString(isp.ISPFamily), html.EscapeString(isp.DisplayCode),
-			html.EscapeString(string(isp.ReadinessStatus)), isp.LabRuntimeValidated, isp.LiveFieldVerified)
+			html.EscapeString(localizeFieldReadinessStatus(b.cfg.Language, isp.ReadinessStatus)),
+			localizeYesNo(b.cfg.Language, isp.LabRuntimeValidated),
+			localizeYesNo(b.cfg.Language, isp.LiveFieldVerified))
 	}
-	sb.WriteString("\n🔒 داده‌های آزمایشگاه هرگز وضعیت <code>INSUFFICIENT_EVIDENCE</code> اپراتورها را بدون عامل مستقل فعال تغییر نمی‌دهند.")
+	sb.WriteString("\n🔒 داده‌های آزمایشگاه هرگز جایگزین اندازه‌گیری واقعی اپراتورها بدون عامل مستقل فعال نمی‌شوند.")
 	return sb.String(), milestone4BackKeyboard(b.cfg.Language, "m4:readiness"), nil
 }

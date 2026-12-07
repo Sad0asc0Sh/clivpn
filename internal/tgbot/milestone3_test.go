@@ -51,9 +51,9 @@ func TestMilestone3ViewsRequireAdminAndRenderEightPersianViewsWithoutMutation(t 
 		cb   string
 		want string
 	}{
-		{"m3:menu", "رجیستری قابلیت‌ها و آزمایشگاه ایزوله"},
+		{"m3:menu", "هوش پروتکل، قابلیت‌ها و آزمایشگاه ایزوله"},
 		{"m3:inventory", "موجودی هسته و پنل"},
-		{"m3:caps", "خلاصه رجیستری قابلیت‌های پروتکل"},
+		{"m3:caps", "خلاصه فهرست قابلیت‌های پروتکل"},
 		{"m3:matrix", "ماتریس پشتیبانی پروتکل/ترنسپورت"},
 		{"m3:mtu", "هیچ تنظیم سراسری MTU"},
 		{"m3:profiles", "پروفایل‌های تغییرناپذیر آزمایشگاه"},

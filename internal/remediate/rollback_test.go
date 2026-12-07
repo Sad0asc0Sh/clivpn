@@ -336,6 +336,30 @@ func TestLegacyIncompleteSnapshotCannotRollback(t *testing.T) {
 	}
 }
 
+func TestClearBlockEscalatesRollbackFailedAndAbortsCleanly(t *testing.T) {
+	env := newTestEnv(t)
+	now := env.clock.Now()
+	op := storage.Operation{
+		OperationID: "op-rb-failed-1",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		NodeID:      "master",
+		InboundID:   1,
+		Action:      ActionRotatePort,
+		State:       StateRollbackFailed,
+	}
+	if _, err := env.store.InsertOperation(op); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := env.engine.ClearBlock(context.Background(), "op-rb-failed-1", "admin:test")
+	if err != nil {
+		t.Fatalf("ClearBlock from StateRollbackFailed failed: %v", err)
+	}
+	if cleared.State != StateAborted {
+		t.Fatalf("expected final state %q, got %q", StateAborted, cleared.State)
+	}
+}
+
 func itoa(id int64) string {
 	return strings.TrimSpace(strings.Replace(strings.Repeat("", 0)+formatInt(id), "\n", "", -1))
 }

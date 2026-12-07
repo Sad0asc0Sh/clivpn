@@ -19,16 +19,16 @@ func milestone3SubmenuKeyboard(language string) *InlineKeyboardMarkup {
 			{button("🧩 Core & Panel Inventory", "m3:inventory"), button("📚 Capability Registry", "m3:caps")},
 			{button("🗺️ Protocol Support Matrix", "m3:matrix"), button("📏 MTU & Overhead Guide", "m3:mtu")},
 			{button("🧬 Lab Profiles & Revisions", "m3:profiles"), button("🔬 Isolated Lab Validation", "m3:lab")},
-			{button("🛡️ Real Container Lab (M4)", "m4:menu"), button("🧭 Measurement Provenance", "m3:provenance")},
+			{button("🛡️ Real Container Lab", "m4:menu"), button("🧭 Measurement Provenance", "m3:provenance")},
 			{button("🇮🇷 Real-ISP Readiness", "m3:readiness"), button("🧪 Benchmark Menu", "bench:menu")},
 			{button("🏠 Main Menu", "menu")},
 		}}
 	}
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
-		{button("🧩 موجودی هسته و پنل", "m3:inventory"), button("📚 رجیستری قابلیت‌ها", "m3:caps")},
+		{button("🧩 موجودی هسته و پنل", "m3:inventory"), button("📚 فهرست قابلیت‌ها", "m3:caps")},
 		{button("🗺️ ماتریس پشتیبانی پروتکل", "m3:matrix"), button("📏 معنای MTU و سربار", "m3:mtu")},
 		{button("🧬 پروفایل‌های آزمایشگاه", "m3:profiles"), button("🔬 وضعیت آزمایشگاه ایزوله", "m3:lab")},
-		{button("🛡️ آزمایشگاه واقعی کانتینری (M4)", "m4:menu"), button("🧭 اصالت و مسیر اندازه‌گیری", "m3:provenance")},
+		{button("🛡️ آزمایشگاه واقعی کانتینری", "m4:menu"), button("🧭 اصالت و مسیر اندازه‌گیری", "m3:provenance")},
 		{button("🇮🇷 آمادگی پوشش واقعی ISP", "m3:readiness"), button("🧪 منوی اندازه‌گیری", "bench:menu")},
 		{button("🏠 منوی اصلی", "menu")},
 	}}
@@ -84,12 +84,12 @@ func (b *Bot) m3MenuView(_ context.Context) (string, *InlineKeyboardMarkup, erro
 	runs, _ := b.deps.Store.ListLabRuns("", 20)
 
 	var sb strings.Builder
-	sb.WriteString("<b>🧬 هوش پروتکل، رجیستری قابلیت‌ها و آزمایشگاه ایزوله</b>\n")
+	sb.WriteString("<b>🧬 هوش پروتکل، قابلیت‌ها و آزمایشگاه ایزوله</b>\n")
 	sb.WriteString("🔒 صرفاً خواندنی و مشورتی — <b>بدون مجوز اعمال در تولید</b>\n\n")
-	fmt.Fprintf(&sb, "• کشف قابلیت‌ها: <code>%v</code> (حالت: <code>%s</code>)\n",
-		b.deps.CapabilityConfig.Enabled, nonEmptyOr(b.deps.CapabilityConfig.DiscoveryMode, "read_only"))
-	fmt.Fprintf(&sb, "• آزمایشگاه ایزوله: <code>%v</code> (حالت: <code>%s</code> | دسترسی به تولید: <code>false</code>)\n",
-		b.deps.LabConfig.Enabled, nonEmptyOr(b.deps.LabConfig.Mode, "isolated"))
+	fmt.Fprintf(&sb, "• کشف قابلیت‌ها فعال: <b>%s</b> (حالت: فقط‌خواندنی)\n",
+		localizeYesNo(b.cfg.Language, b.deps.CapabilityConfig.Enabled))
+	fmt.Fprintf(&sb, "• آزمایشگاه ایزوله فعال: <b>%s</b> (ایزوله | دسترسی به تولید: <b>خیر</b>)\n",
+		localizeYesNo(b.cfg.Language, b.deps.LabConfig.Enabled))
 	fmt.Fprintf(&sb, "• موجودی هسته/پنل: <b>%d</b> | پروفایل آزمایشگاهی: <b>%d</b> | اجراهای آزمایشگاه: <b>%d</b>\n\n",
 		len(invs), len(profs), len(runs))
 	sb.WriteString("نتایج آزمایشگاه هرگز جایگزین شواهد واقعی ISPهای ایران نمی‌شوند.")
@@ -108,27 +108,27 @@ func (b *Bot) m3InventoryView(_ context.Context) (string, *InlineKeyboardMarkup,
 	var sb strings.Builder
 	sb.WriteString("<b>🧩 موجودی هسته و پنل (فقط خواندنی)</b>\n\n")
 	if len(invs) == 0 {
-		sb.WriteString("هنوز هیچ موجودی محلی ثبت نشده است (<code>UNAVAILABLE</code>).\n")
-		sb.WriteString("برای کشف فقط-خواندنی هسته/پنل دستور <code>clivpn aio capability discover</code> را پس از فعال‌سازی اجرا کنید.\n")
+		sb.WriteString("هنوز هیچ موجودی محلی ثبت نشده است (ناموجود).\n")
+		sb.WriteString("برای کشف فقط-خواندنی هسته/پنل دستور <code>clivpn init</code> یا <code>clivpn capability discover</code> را اجرا کنید.\n")
 	} else {
 		for _, inv := range invs {
-			state := "UNAVAILABLE"
+			state := "ناموجود"
 			if inv.Available {
-				state = "AVAILABLE"
+				state = "موجود"
 			}
 			ver := inv.Version
 			if ver == "" {
-				ver = "unknown"
+				ver = "نامشخص"
 			}
 			shaShort := "-"
 			if len(inv.BinarySHA256) >= 12 {
 				shaShort = inv.BinarySHA256[:12] + "…"
 			}
-			fmt.Fprintf(&sb, "• <b>%s</b> (<code>%s</code>): وضعیت=<b>%s</b> نسخه=<code>%s</code> SHA=<code>%s</code>\n",
+			fmt.Fprintf(&sb, "• <b>%s</b> (%s): وضعیت=<b>%s</b> نسخه=<code>%s</code> SHA=<code>%s</code>\n",
 				html.EscapeString(inv.InventoryID), html.EscapeString(inv.ComponentKind), state,
 				html.EscapeString(ver), html.EscapeString(shaShort))
 			if inv.UnavailableReason != "" {
-				fmt.Fprintf(&sb, "  دلیل عدم دسترس: <code>%s</code>\n", html.EscapeString(inv.UnavailableReason))
+				fmt.Fprintf(&sb, "  دلیل عدم دسترس: %s\n", html.EscapeString(localizeRawText(b.cfg.Language, inv.UnavailableReason)))
 			}
 		}
 	}
@@ -148,13 +148,13 @@ func (b *Bot) m3CapabilitiesView(_ context.Context) (string, *InlineKeyboardMark
 	obs, _ := b.deps.Store.ListCapabilityObservations("", 50)
 
 	var sb strings.Builder
-	sb.WriteString("<b>📚 خلاصه رجیستری قابلیت‌های پروتکل</b>\n\n")
+	sb.WriteString("<b>📚 خلاصه فهرست قابلیت‌های پروتکل</b>\n\n")
 	fmt.Fprintf(&sb, "• نسخه اسکیما: <code>%s</code>\n", html.EscapeString(rev.SchemaVersion))
-	fmt.Fprintf(&sb, "• شناسه رجیستری فعلی: <code>%s</code>\n", html.EscapeString(rev.RevisionID))
+	fmt.Fprintf(&sb, "• شناسه فهرست فعلی: <code>%s</code>\n", html.EscapeString(rev.RevisionID))
 	fmt.Fprintf(&sb, "• تعداد تعاریف ثبت‌شده: <b>%d</b> | مشاهدات ذخیره‌شده: <b>%d</b> | اسنپ‌شات‌ها: <b>%d</b>\n",
 		rev.DefinitionCount, len(obs), len(storedRevs))
-	fmt.Fprintf(&sb, "• حالت کشف: <code>read_only</code> | مجوز اعمال خودکار: <code>false</code>\n\n")
-	sb.WriteString("قانون ایمنی: مقادیر <code>UNKNOWN</code> و <code>CONFLICTING_EVIDENCE</code> همیشه بسته (fail-closed) می‌مانند.")
+	sb.WriteString("• حالت کشف: فقط‌خواندنی | مجوز اعمال خودکار: <b>خیر</b>\n\n")
+	sb.WriteString("قانون ایمنی: قابلیت‌های تاییدنشده یا دارای شواهد متناقض همیشه مسدود (fail-closed) می‌مانند.")
 	return sb.String(), milestone3BackKeyboard(b.cfg.Language, "m3:caps"), nil
 }
 
@@ -198,10 +198,13 @@ func (b *Bot) m3MatrixView(_ context.Context) (string, *InlineKeyboardMarkup, er
 			Protocol:    d.Protocol,
 			Transport:   d.Transport,
 		}, now)
-		fmt.Fprintf(&sb, "• <code>%s</code>: موثر=<b>%s</b> | مشخصات=<code>%s</code> | هسته=<code>%s</code> | پنل=<code>%s</code> | لب=<code>%v</code>\n",
-			html.EscapeString(d.CapabilityID), html.EscapeString(string(ev.EffectiveState)),
-			html.EscapeString(string(ev.SpecState)), html.EscapeString(string(ev.LocalCoreSupported)),
-			html.EscapeString(string(ev.PanelExposed)), ev.LabValidated)
+		fmt.Fprintf(&sb, "• <code>%s</code>: موثر=<b>%s</b> | مشخصات=%s | هسته=%s | پنل=%s | لب=%s\n",
+			html.EscapeString(d.CapabilityID),
+			html.EscapeString(localizeCapabilityState(b.cfg.Language, string(ev.EffectiveState))),
+			html.EscapeString(localizeCapabilityState(b.cfg.Language, string(ev.SpecState))),
+			html.EscapeString(localizeCapabilityState(b.cfg.Language, string(ev.LocalCoreSupported))),
+			html.EscapeString(localizeCapabilityState(b.cfg.Language, string(ev.PanelExposed))),
+			localizeYesNo(b.cfg.Language, ev.LabValidated))
 	}
 	sb.WriteString("\n🔒 وجود پشتیبانی در مشخصات، جایگزین اعتبارسنجی آزمایشگاه یا تایید هسته محلی نیست.")
 	return sb.String(), milestone3BackKeyboard(b.cfg.Language, "m3:matrix"), nil
@@ -221,9 +224,10 @@ func (b *Bot) m3MTUView(_ context.Context) (string, *InlineKeyboardMarkup, error
 		if len(sb.String()) > 2600 {
 			break
 		}
-		fmt.Fprintf(&sb, "• <code>%s</code> [%s]: وضعیت=<code>%s</code> موجود=<code>%v</code> تغییرتولید=<code>false</code>\n",
+		fmt.Fprintf(&sb, "• <code>%s</code> [%s]: وضعیت=%s موجود=%s تغییرتولید=<b>خیر</b>\n",
 			html.EscapeString(c.ControlID), html.EscapeString(string(c.Scope)),
-			html.EscapeString(string(c.State)), c.ExistsInImplementation)
+			html.EscapeString(localizeCapabilityState(b.cfg.Language, string(c.State))),
+			localizeYesNo(b.cfg.Language, c.ExistsInImplementation))
 	}
 	fmt.Fprintf(&sb, "\nبرآورد تشخیصی سربار (لینک ۱۵۰۰ بایت؛ نه نسخه ISP):\n• WireGuard/IPv4: ~%dB سربار (حداکثر payload ≈ %dB)\n• VLESS-XHTTP/IPv6: ~%dB سربار (حداکثر payload ≈ %dB)",
 		ov4.ApproxHeaderBytes, ov4.MaxPayloadEstimate, ov6.ApproxHeaderBytes, ov6.MaxPayloadEstimate)
@@ -267,19 +271,21 @@ func (b *Bot) m3LabValidationView(_ context.Context) (string, *InlineKeyboardMar
 	}
 	var sb strings.Builder
 	sb.WriteString("<b>🔬 وضعیت آزمایشگاه ایزوله و ۷ مرحله اعتبارسنجی</b>\n")
-	fmt.Fprintf(&sb, "فعال: <code>%v</code> | حالت: <code>%s</code> | دسترسی به تولید: <code>false</code>\n\n",
-		b.deps.LabConfig.Enabled, nonEmptyOr(b.deps.LabConfig.Mode, "isolated"))
+	fmt.Fprintf(&sb, "فعال: <b>%s</b> | حالت: ایزوله | دسترسی به تولید: <b>خیر</b>\n\n",
+		localizeYesNo(b.cfg.Language, b.deps.LabConfig.Enabled))
 	if len(runs) == 0 {
 		sb.WriteString("هیچ اجرای آزمایشگاهی ثبت نشده است. نتایج آزمایشگاه هرگز به پوشش عملیاتی ISP ارتقا نمی‌یابند.\n")
 	} else {
 		for _, r := range runs {
-			fmt.Fprintf(&sb, "• <code>%s</code> (%s@r%d): وضعیت=<b>%s</b> | نوع=<code>%s</code> | هسته‌واقعی=<code>%v</code> | فیکسچر=<code>%v</code> | پاکسازی=<code>%v</code>\n",
+			fmt.Fprintf(&sb, "• <code>%s</code> (%s@r%d): وضعیت=<b>%s</b> | نوع=<code>%s</code> | هسته‌واقعی=%s | فیکسچر=%s | پاکسازی=%s\n",
 				html.EscapeString(r.LabRunID), html.EscapeString(r.ProfileID), r.ProfileRevision,
 				html.EscapeString(r.Status), html.EscapeString(r.ExecutionKind),
-				r.RealRuntimeValidated, r.SyntheticFixturePassed, r.CleanupVerified)
+				localizeYesNo(b.cfg.Language, r.RealRuntimeValidated),
+				localizeYesNo(b.cfg.Language, r.SyntheticFixturePassed),
+				localizeYesNo(b.cfg.Language, r.CleanupVerified))
 		}
 	}
-	sb.WriteString("\n🔒 <code>operational_eligible=false</code> | <code>deployment_approved=false</code>")
+	sb.WriteString("\n🔒 واجد شرایط تولید: <b>خیر</b> | مجوز استقرار خودکار: <b>خیر</b>")
 	return sb.String(), milestone3BackKeyboard(b.cfg.Language, "m3:lab"), nil
 }
 
@@ -292,12 +298,13 @@ func (b *Bot) m3ProvenanceView(_ context.Context) (string, *InlineKeyboardMarkup
 		benchmark.PathUnverified,
 		benchmark.PathControlledLab,
 		benchmark.PathOperatorAttested,
+		benchmark.PathEndpointAuthenticated,
 		benchmark.PathIndependentlyCorroborated,
 	} {
-		fmt.Fprintf(&sb, "• <code>%s</code> (مجاز برای اینباند عملیاتی: <code>%v</code>)\n  %s\n",
-			html.EscapeString(string(pc)), pc.EligibleForInboundOperational(), html.EscapeString(pc.TrustAssumption()))
+		fmt.Fprintf(&sb, "• <code>%s</code> (مجاز برای اینباند عملیاتی: <b>%s</b>)\n  %s\n",
+			html.EscapeString(string(pc)), localizeYesNo(b.cfg.Language, pc.EligibleForInboundOperational()), html.EscapeString(pc.TrustAssumption()))
 	}
-	sb.WriteString("\n⚠️ امضای متادیتای job هرگز اثبات رمزنگاری مسیر شبکه نیست و شواهد <code>lab_validation</code> از آمار اپراتورها جدا هستند.")
+	sb.WriteString("\n⚠️ امضای متادیتای job هرگز اثبات رمزنگاری مسیر شبکه نیست و شواهد آزمایشگاه از آمار اپراتورها جدا هستند.")
 	return sb.String(), milestone3BackKeyboard(b.cfg.Language, "m3:provenance"), nil
 }
 
@@ -314,15 +321,15 @@ func (b *Bot) m3ISPReadinessView(_ context.Context) (string, *InlineKeyboardMark
 	sb.WriteString("<b>🇮🇷 آمادگی و پوشش واقعی ISPهای ایران</b>\n")
 	sb.WriteString("نتایج آزمایشگاه و داده‌های مصنوعی در این پوشش محاسبه نمی‌شوند.\n\n")
 	for _, c := range covs {
-		fmt.Fprintf(&sb, "• <b>%s</b> (<code>%s</code>): وضعیت=<b>%s</b> | عامل تاییدشده=<b>%d</b> | پنجره مستقل=<b>%d</b>\n",
+		fmt.Fprintf(&sb, "• <b>%s</b> (%s): <b>%s</b> | عامل تاییدشده=<b>%d</b> | پنجره مستقل=<b>%d</b>\n",
 			html.EscapeString(c.ISPFamily), html.EscapeString(c.DisplayCode),
-			html.EscapeString(string(c.CoverageStatus)), c.VerifiedAgents, c.IndependentWindows)
+			html.EscapeString(localizeCoverageStatus(b.cfg.Language, string(c.CoverageStatus))), c.VerifiedAgents, c.IndependentWindows)
 	}
 	sb.WriteString("\n<b>چک‌لیست ثبت عامل واقعی مجاز:</b>\n")
 	sb.WriteString("۱) ثبت عامل مجاز با توکن مستقل روی شبکه هر اپراتور (مخابرات، ایرانسل، همراه اول، شاتل)\n")
-	sb.WriteString("۲) تایید مسیر <code>operator_attested_path</code> یا <code>independently_corroborated_path</code>\n")
+	sb.WriteString("۲) تایید مسیر توسط اپراتور یا راستی‌آزمایی مستقل\n")
 	sb.WriteString("۳) حداقل ۲ عامل مستقل یا ۳ پنجره زمانی مجزا برای پوشش معتبر\n")
-	sb.WriteString("🔒 بدون مجوز اعمال خودکار در تولید (<code>deployment_authorized=false</code>)")
+	sb.WriteString("🔒 بدون مجوز اعمال خودکار در تولید")
 	return sb.String(), milestone3BackKeyboard(b.cfg.Language, "m3:readiness"), nil
 }
 

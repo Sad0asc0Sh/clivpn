@@ -116,10 +116,7 @@ func (s *SafetyController) setFlag(key string, paused bool, actor, summary strin
 	if paused {
 		val = "true"
 	}
-	if err := s.store.SetSetting(key, val); err != nil {
-		return err
-	}
-	return s.store.InsertAutomationAuditEvent(storage.AutomationAuditEvent{
+	return s.store.SetSettingWithAuditTx(key, val, storage.AutomationAuditEvent{
 		EventID:   newID("aud"),
 		Actor:     actor,
 		EventType: fmt.Sprintf("%s_%s", key, val),

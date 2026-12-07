@@ -121,7 +121,7 @@ func TestBenchmarkViewsRequireAdminAndRenderEightPersianViewsWithoutMutation(t *
 		cb   string
 		want string
 	}{
-		{"bench:menu", "سامانه اندازه‌گیری هوشمند AIO"},
+		{"bench:menu", "سامانه اندازه‌گیری هوشمند"},
 		{"bench:agents", "وضعیت آزمایشگرها"},
 		{"bench:coverage", "پوشش اندازه‌گیری اپراتورها"},
 		{"bench:speed", "کیفیت دانلود و آپلود"},

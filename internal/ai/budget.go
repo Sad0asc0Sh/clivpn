@@ -13,6 +13,9 @@ import (
 // Callers keep working: every AI-backed feature has a deterministic offline fallback.
 var ErrBudgetExhausted = errors.New("ai request budget exhausted")
 
+// ErrBudgetUnreadable is returned when the AI request ledger cannot be read or written.
+var ErrBudgetUnreadable = errors.New("ai request budget ledger unreadable")
+
 // RequestLedger persists advisory AI request counts across restarts. *storage.Store satisfies it.
 type RequestLedger interface {
 	RecordAIRequest(storage.AIRequestRecord) error
@@ -190,14 +193,17 @@ func (a *Advisor) reserve(kind, incidentKey string) error {
 	for _, k := range []string{RequestKindRouteAnalysis, RequestKindIncidentReport} {
 		n, err := a.requestCountLocked(k, since)
 		if err != nil {
-			return fmt.Errorf("ai request ledger: %w", err)
+			return fmt.Errorf("%w: %w", ErrBudgetUnreadable, err)
 		}
 		total += n
 	}
 	if total >= b.MaxRequestsPerDay {
 		return fmt.Errorf("%w: %d requests already made today (ai.max_requests_per_day)", ErrBudgetExhausted, total)
 	}
-	return a.reserveLocked(kind, incidentKey, a.now())
+	if err := a.reserveLocked(kind, incidentKey, a.now()); err != nil {
+		return fmt.Errorf("%w: %w", ErrBudgetUnreadable, err)
+	}
+	return nil
 }
 
 // SummarizeIncidentManual is the operator-requested variant of SummarizeIncident: it bypasses

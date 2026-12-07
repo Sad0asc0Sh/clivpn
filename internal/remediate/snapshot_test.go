@@ -323,3 +323,34 @@ func TestSnapshotPreservesUnknownFields(t *testing.T) {
 		t.Fatal("unknown nested fields must be preserved")
 	}
 }
+
+func TestParseSnapshotNormalizesRawJSONForStringifiedNestedObjects(t *testing.T) {
+	plain := validInbound(1, 443, true)
+	plainRaw, _ := json.Marshal(plain)
+	plainSnap, err := ParseSnapshot(plainRaw, SnapshotConfig{NodeID: "master", InboundID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state := validInbound(1, 443, true)
+	settings, _ := json.Marshal(state["settings"])
+	stream, _ := json.Marshal(state["streamSettings"])
+	state["settings"] = string(settings)
+	state["streamSettings"] = string(stream)
+	raw, _ := json.Marshal(state)
+
+	snap, err := ParseSnapshot(raw, SnapshotConfig{NodeID: "master", InboundID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := snap.Raw["settings"].(map[string]any); !ok {
+		t.Fatalf("expected snap.Raw settings normalized to object, got %T", snap.Raw["settings"])
+	}
+	if _, ok := snap.Raw["streamSettings"].(map[string]any); !ok {
+		t.Fatalf("expected snap.Raw streamSettings normalized to object, got %T", snap.Raw["streamSettings"])
+	}
+	if snap.Hash != plainSnap.Hash || snap.Revision != plainSnap.Revision {
+		t.Fatalf("hash/revision mismatch between stringified and object forms: %s/%s vs %s/%s",
+			snap.Hash, snap.Revision, plainSnap.Hash, plainSnap.Revision)
+	}
+}

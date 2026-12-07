@@ -198,7 +198,7 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 func NewCallbackHTTPServer(cfg config.N8NConfig, handler *CallbackHandler) (*http.Server, bool, error) {
 	listen := strings.TrimSpace(cfg.CallbackListen)
 	if listen == "" {
-		listen = "127.0.0.1:8091"
+		listen = "127.0.0.1:9455"
 	}
 	host, _, err := net.SplitHostPort(listen)
 	if err != nil {

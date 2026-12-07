@@ -32,7 +32,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.9.1"
+var version = "v1.9.2"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -149,16 +149,6 @@ func main() {
 		msg, err := daemon.SyncOnce(cfg, store)
 		exitOnErr(err)
 		fmt.Println(msg)
-	case "status":
-		cfg := mustConfig(cfgPath)
-		fmt.Print(daemon.StatusLine(cfg))
-		if cfg.Mode == "panel" {
-			if store, err := storage.Open(cfg.Storage.DBPath); err == nil {
-				nodes, _ := store.Nodes()
-				fmt.Print(tui.Nodes(nodes, time.Now().Unix()))
-				store.Close()
-			}
-		}
 	case "daemon":
 		cfg := mustConfig(cfgPath)
 		if *mode == "panel" || *mode == "node" {

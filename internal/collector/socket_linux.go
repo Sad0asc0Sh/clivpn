@@ -4,6 +4,9 @@ package collector
 
 import (
 	"fmt"
+	"net"
+	"strings"
+	"sync"
 
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
@@ -18,23 +21,57 @@ type packetSocket interface {
 }
 
 type afPacket struct {
-	fd int
+	fd            int
+	ifaceFilter   string
+	hasNonVirtual bool
+	mu            sync.Mutex
+	ifNames       map[int]string
 }
 
 func htons(v uint16) uint16 { return v<<8 | v>>8 }
 
 func openSocket(ports []uint16) (packetSocket, error) {
+	return openSocketWithInterface(ports, "")
+}
+
+func openSocketWithInterface(ports []uint16, ifaceName string) (packetSocket, error) {
+	ifaceName = strings.TrimSpace(ifaceName)
 	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, int(htons(unix.ETH_P_ALL)))
 	if err != nil {
 		return nil, fmt.Errorf("AF_PACKET socket (need CAP_NET_RAW): %w", err)
 	}
 	sa := &unix.SockaddrLinklayer{Protocol: htons(unix.ETH_P_ALL)}
+	if ifaceName != "" {
+		ifi, err := net.InterfaceByName(ifaceName)
+		if err != nil {
+			unix.Close(fd)
+			return nil, fmt.Errorf("collector interface %q: %w", ifaceName, err)
+		}
+		sa.Ifindex = ifi.Index
+	}
 	if err := unix.Bind(fd, sa); err != nil {
 		unix.Close(fd)
 		return nil, fmt.Errorf("AF_PACKET bind: %w", err)
 	}
 	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4<<20)
-	s := &afPacket{fd: fd}
+	ifNames := make(map[int]string)
+	hasNonVirtual := false
+	if ifaceName == "" {
+		if ifaces, err := net.Interfaces(); err == nil {
+			for _, ifi := range ifaces {
+				ifNames[ifi.Index] = ifi.Name
+				if ifi.Flags&net.FlagUp != 0 && !strings.EqualFold(ifi.Name, "lo") && !shouldSkipCaptureInterface(ifi.Name, false) {
+					hasNonVirtual = true
+				}
+			}
+		}
+	}
+	s := &afPacket{
+		fd:            fd,
+		ifaceFilter:   ifaceName,
+		hasNonVirtual: hasNonVirtual,
+		ifNames:       ifNames,
+	}
 	if err := s.SetPorts(ports); err != nil {
 		unix.Close(fd)
 		return nil, err
@@ -42,9 +79,55 @@ func openSocket(ports []uint16) (packetSocket, error) {
 	return s, nil
 }
 
+func (s *afPacket) lookupIface(ifindex int) string {
+	if ifindex <= 0 {
+		return ""
+	}
+	s.mu.Lock()
+	name, ok := s.ifNames[ifindex]
+	s.mu.Unlock()
+	if ok {
+		return name
+	}
+	ifi, err := net.InterfaceByIndex(ifindex)
+	if err == nil && ifi != nil {
+		name = ifi.Name
+	}
+	s.mu.Lock()
+	if s.ifNames == nil {
+		s.ifNames = make(map[int]string)
+	}
+	s.ifNames[ifindex] = name
+	s.mu.Unlock()
+	return name
+}
+
 func (s *afPacket) Read(buf []byte) (int, error) {
-	n, _, err := unix.Recvfrom(s.fd, buf, 0)
-	return n, err
+	for {
+		n, from, err := unix.Recvfrom(s.fd, buf, 0)
+		if err != nil {
+			return n, err
+		}
+		if s.ifaceFilter != "" {
+			return n, nil
+		}
+		sll, ok := from.(*unix.SockaddrLinklayer)
+		if !ok {
+			return n, nil
+		}
+		if sll.Pkttype == unix.PACKET_OTHERHOST {
+			continue
+		}
+		ifName := s.lookupIface(sll.Ifindex)
+		isLoopbackOutgoing := strings.EqualFold(ifName, "lo") && sll.Pkttype == unix.PACKET_OUTGOING
+		if isLoopbackOutgoing {
+			continue
+		}
+		if s.hasNonVirtual && shouldSkipCaptureInterface(ifName, isLoopbackOutgoing) {
+			continue
+		}
+		return n, nil
+	}
 }
 
 func (s *afPacket) Close() error { return unix.Close(s.fd) }

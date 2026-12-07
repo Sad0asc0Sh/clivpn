@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"flag"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,7 +13,6 @@ import (
 	"clivpn/internal/config"
 	"clivpn/internal/daemon"
 	"clivpn/internal/dashboard"
-	"clivpn/internal/doctor"
 	"clivpn/internal/orchestration"
 	"clivpn/internal/storage"
 )
@@ -114,6 +111,12 @@ func renderDashboardText(out io.Writer, m dashboard.Model) {
 	fmt.Fprintf(out, "  AI (opt):   %-8s  %s\n", strings.ToUpper(m.AI.State), m.AI.Detail)
 	fmt.Fprintf(out, "  Recovery:   %-8s  %s\n", strings.ToUpper(m.Recovery.State), m.Recovery.Detail)
 	fmt.Fprintf(out, "  Locks:      %-8s  %s\n", strings.ToUpper(m.Locks.State), m.Locks.Detail)
+	fmt.Fprintf(out, "\nTruthful State Summary:\n")
+	fmt.Fprintf(out, "  MonitoringEnabled=%v Operational=%v | ServiceHealthKnown=%v | EvidenceAvailable=%v\n",
+		m.Truth.MonitoringEnabled, m.Truth.MonitoringOperational, m.Truth.ServiceHealthKnown, m.Truth.EvidenceAvailable)
+	fmt.Fprintf(out, "  AutopilotAuthorized=%v Active=%v | Integrations=%d/%d | Agents=%d Cores=%d Lab=%d/%d\n",
+		m.Truth.AutopilotAuthorized, m.Truth.AutopilotActive, m.Truth.IntegrationsConnected, m.Truth.IntegrationsTotal,
+		m.Truth.BenchmarkAgents, m.Truth.CoreInventoryCount, m.Truth.LabProfiles, m.Truth.LabRuns)
 
 	fmt.Fprintf(out, "\nPerformance Quality (grade=%s objective=%s):\n", m.Quality.Grade, m.Quality.Objective)
 	if m.Quality.DownloadMbps != nil || m.Quality.UploadMbps != nil {
@@ -124,7 +127,14 @@ func renderDashboardText(out io.Writer, m dashboard.Model) {
 		if m.Quality.UploadMbps != nil {
 			ul = *m.Quality.UploadMbps
 		}
-		fmt.Fprintf(out, "  Download=%.2f Mbps | Upload=%.2f Mbps | Samples=%d (%s)\n", dl, ul, m.Quality.Samples, m.Quality.Cohort)
+		extra := ""
+		if m.Quality.RTTP95Ms != nil {
+			extra += fmt.Sprintf(" | P95=%.1fms", *m.Quality.RTTP95Ms)
+		}
+		if m.Quality.SuccessRate != nil {
+			extra += fmt.Sprintf(" | Success=%.1f%%", *m.Quality.SuccessRate*100)
+		}
+		fmt.Fprintf(out, "  Download=%.2f Mbps | Upload=%.2f Mbps | Samples=%d (%s)%s\n", dl, ul, m.Quality.Samples, m.Quality.Cohort, extra)
 	} else {
 		fmt.Fprintln(out, "  No fresh real-runtime throughput measurement available (unmeasured).")
 	}
@@ -168,12 +178,19 @@ func runSettingsCLI(out io.Writer, args []string) error {
 	cfgFlag := fs.String("config", "", "config path")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	modeFlag := fs.String("mode", "", "automation mode: monitor|shadow|approval|controlled_auto")
+	autoEnabledFlag := fs.Bool("automation-enabled", false, "enable or disable autopilot monitoring/orchestration")
 	objFlag := fs.String("objective", "", "performance objective: balanced|speed|gaming")
 	srvFlag := fs.String("authorized-servers", "", "comma-separated authorized server IDs (or '-' to clear)")
 	svcFlag := fs.String("authorized-services", "", "comma-separated authorized service IDs (or '-' to clear)")
+	dnsEnabledFlag := fs.Bool("dns-enabled", false, "enable or disable DNS management")
+	dnsZonesFlag := fs.String("dns-zones", "", "comma-separated authorized DNS zones")
+	cfTokenEnvFlag := fs.String("cf-token-env", "", "Cloudflare API token environment variable name")
+	cfTokenFileFlag := fs.String("cf-token-file", "", "Cloudflare API token file path")
 	aiEnabled := fs.Bool("ai-enabled", false, "enable advisory AI")
 	aiProvider := fs.String("ai-provider", "", "OpenAI-compatible AI provider base URL")
 	aiModel := fs.String("ai-model", "", "AI model name")
+	aiKeyEnvFlag := fs.String("ai-key-env", "", "AI API key environment variable name")
+	aiKeyFileFlag := fs.String("ai-key-file", "", "AI API key file path")
 	aiDailyBudget := fs.Int("ai-daily-budget", 0, "max AI requests per day")
 	n8nEnabled := fs.Bool("n8n-enabled", false, "enable n8n orchestration")
 	n8nURL := fs.String("n8n-url", "", "n8n base URL")
@@ -185,7 +202,8 @@ func runSettingsCLI(out io.Writer, args []string) error {
 
 	reordered := reorderFlagsAndPositional(rest, map[string]bool{
 		"config": true, "mode": true, "objective": true, "authorized-servers": true, "authorized-services": true,
-		"ai-provider": true, "ai-model": true, "ai-daily-budget": true, "n8n-url": true,
+		"dns-zones": true, "cf-token-env": true, "cf-token-file": true,
+		"ai-provider": true, "ai-model": true, "ai-key-env": true, "ai-key-file": true, "ai-daily-budget": true, "n8n-url": true,
 		"max-concurrent": true, "max-actions-hour": true, "bench-daily-mb": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
@@ -210,8 +228,32 @@ func runSettingsCLI(out io.Writer, args []string) error {
 			cfg.Operator.AutomationMode = m
 			cfg.Automation.Mode = m
 		}
+		if visited["automation-enabled"] {
+			cfg.Automation.Enabled = *autoEnabledFlag
+		}
 		if visited["objective"] {
 			cfg.Operator.PerformanceObjective = strings.TrimSpace(*objFlag)
+		}
+		if visited["dns-enabled"] {
+			cfg.DNSManager.Enabled = *dnsEnabledFlag
+		}
+		if visited["dns-zones"] {
+			cfg.DNSManager.AllowedZones = splitCommaNonEmpty(*dnsZonesFlag)
+			if len(cfg.DNSManager.AllowedZones) > 0 && cfg.DNSManager.Provider == "" {
+				cfg.DNSManager.Provider = "cloudflare"
+			}
+		}
+		if visited["cf-token-env"] {
+			cfg.DNSManager.APITokenEnv = strings.TrimSpace(*cfTokenEnvFlag)
+			if cfg.DNSManager.Provider == "" {
+				cfg.DNSManager.Provider = "cloudflare"
+			}
+		}
+		if visited["cf-token-file"] {
+			cfg.DNSManager.APITokenFile = strings.TrimSpace(*cfTokenFileFlag)
+			if cfg.DNSManager.Provider == "" {
+				cfg.DNSManager.Provider = "cloudflare"
+			}
 		}
 		if visited["authorized-servers"] {
 			if strings.TrimSpace(*srvFlag) == "-" || strings.TrimSpace(*srvFlag) == "" {
@@ -229,7 +271,7 @@ func runSettingsCLI(out io.Writer, args []string) error {
 				cfg.Operator.AuthorizedServices = splitCommaNonEmpty(*svcFlag)
 			}
 		}
-		if visited["ai-enabled"] || visited["ai-provider"] || visited["ai-model"] || visited["ai-daily-budget"] {
+		if visited["ai-enabled"] || visited["ai-provider"] || visited["ai-model"] || visited["ai-daily-budget"] || visited["ai-key-env"] || visited["ai-key-file"] {
 			if cfg.Operator.AI == nil {
 				cfg.Operator.AI = &config.OperatorAIConfig{}
 			}
@@ -245,6 +287,12 @@ func runSettingsCLI(out io.Writer, args []string) error {
 			}
 			if visited["ai-daily-budget"] {
 				cfg.Operator.AI.MaxRequestsPerDay = *aiDailyBudget
+			}
+			if visited["ai-key-env"] {
+				cfg.AI.APIKeyEnv = strings.TrimSpace(*aiKeyEnvFlag)
+			}
+			if visited["ai-key-file"] {
+				cfg.AI.APIKeyFile = strings.TrimSpace(*aiKeyFileFlag)
 			}
 		}
 		if visited["n8n-enabled"] || visited["n8n-url"] {
@@ -374,104 +422,7 @@ func runSettingsCLI(out io.Writer, args []string) error {
 }
 
 func runInitCLI(out io.Writer, in io.Reader, args []string) error {
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	fs.SetOutput(out)
-	cfgFlag := fs.String("config", "", "config path")
-	nonInteractive := fs.Bool("non-interactive", false, "skip prompts and output dependency & next-action report")
-	deployN8N := fs.Bool("deploy-n8n", false, "deploy dedicated n8n container during init")
-	jsonOut := fs.Bool("json", false, "output JSON")
-	reordered := reorderFlagsAndPositional(args, map[string]bool{"config": true})
-	if err := fs.Parse(reordered); err != nil {
-		return err
-	}
-
-	cfgPath := config.Path(*cfgFlag)
-	created := false
-	var cfg *config.Config
-	var err error
-	if _, statErr := os.Stat(cfgPath); os.IsNotExist(statErr) {
-		cfg = config.Default()
-		cfg.Operator.PerformanceObjective = config.ObjectiveBalanced
-		if err = config.Save(cfgPath, cfg); err != nil {
-			return fmt.Errorf("create default config: %w", err)
-		}
-		created = true
-	}
-	cfg, err = config.Load(cfgPath)
-	if err != nil {
-		return err
-	}
-
-	if !*nonInteractive && in != nil {
-		r := bufio.NewReader(in)
-		fmt.Fprintf(out, "CLIVPN %s Guided Initialization (config: %s)\n", version, cfgPath)
-		fmt.Fprintf(out, "Performance objective [balanced/speed/gaming] (%s): ", cfg.Objective())
-		if ans, _ := r.ReadString('\n'); strings.TrimSpace(ans) != "" {
-			cfg.Operator.PerformanceObjective = strings.TrimSpace(ans)
-		}
-		fmt.Fprintf(out, "Automation mode [monitor/shadow/approval/controlled_auto] (%s): ", cfg.Automation.Mode)
-		if ans, _ := r.ReadString('\n'); strings.TrimSpace(ans) != "" {
-			cfg.Operator.AutomationMode = strings.TrimSpace(ans)
-		}
-		fmt.Fprintf(out, "Deploy dedicated n8n container? [y/N]: ")
-		if ans, _ := r.ReadString('\n'); strings.EqualFold(strings.TrimSpace(ans), "y") {
-			*deployN8N = true
-		}
-		if err := config.Validate(cfg); err != nil {
-			return err
-		}
-		if err := config.Save(cfgPath, cfg); err != nil {
-			return err
-		}
-		cfg, err = config.Load(cfgPath)
-		if err != nil {
-			return err
-		}
-	}
-
-	if *deployN8N {
-		dir := filepath.Join("deploy", "n8n")
-		if st, serr := storage.Open(cfg.Storage.DBPath); serr == nil {
-			defer st.Close()
-			if err := runN8NSetupCLI(out, cfg, cfgPath, st, dir, "", "", "clivpn-init", true, true, false, true, false); err != nil {
-				return err
-			}
-			cfg, _ = config.Load(cfgPath)
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	checks := doctor.Run(ctx, cfg)
-	var actions []string
-	for _, c := range checks {
-		if c.Status == doctor.Fail || (c.Status == doctor.Warn && (c.Name == "3x-ui REST API" || c.Name == "Zero-Touch n8n" || c.Name == "Telegram Bot")) {
-			actions = append(actions, fmt.Sprintf("%s: %s", c.Name, c.Detail))
-		}
-	}
-
-	if *jsonOut {
-		return writeJSONOut(out, map[string]any{
-			"version":          version,
-			"config_path":      cfgPath,
-			"config_created":   created,
-			"checks":           checks,
-			"operator_actions": actions,
-		})
-	}
-	fmt.Fprintf(out, "Initialized CLIVPN %s (config=%s created=%v)\n", version, cfgPath, created)
-	for _, c := range checks {
-		fmt.Fprintf(out, "  [%-4s] %-26s %s\n", strings.ToUpper(string(c.Status)), c.Name, c.Detail)
-	}
-	if len(actions) > 0 {
-		fmt.Fprintln(out, "\nNecessary Operator Actions:")
-		for _, a := range actions {
-			fmt.Fprintf(out, "  - %s\n", a)
-		}
-	} else {
-		fmt.Fprintln(out, "\nAll required subsystems ready; no manual action needed.")
-	}
-	return nil
+	return runGuidedInitCLI(out, in, args)
 }
 
 func syncSettingsToStore(cfg *config.Config, cfgPath string, syncMode, syncObjective bool) error {

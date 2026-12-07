@@ -96,7 +96,30 @@ func BuildAIInput(store *storage.Store, since time.Duration, objective string) a
 	enrichAIWithBenchmarks(store, &in, now)
 	enrichAIWithMilestone3(store, &in, now)
 	enrichAIWithControlPlane(store, &in, now)
+	if len(in.BenchmarkEvidence) == 0 {
+		in.MissingEvidence = append(in.MissingEvidence, "missing_active_benchmark_evidence")
+	}
+	if in.Capability == nil || len(in.Capability.KnownCores) == 0 {
+		in.MissingEvidence = append(in.MissingEvidence, "missing_core_inventory")
+	}
+	in.MissingEvidence = dedupeStrings(in.MissingEvidence)
 	return ai.Sanitize(in)
+}
+
+func dedupeStrings(xs []string) []string {
+	if len(xs) <= 1 {
+		return xs
+	}
+	seen := make(map[string]struct{}, len(xs))
+	out := make([]string, 0, len(xs))
+	for _, s := range xs {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 func enrichAIWithBenchmarks(store *storage.Store, in *ai.Input, now time.Time) {
@@ -216,6 +239,8 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time)
 		sh.TotalServers = len(nodes)
 		offline := 0
 		for _, n := range nodes {
+			sh.ObservedPorts += n.PortsObserved
+			sh.TotalNodePPS += n.PPS
 			if n.Online && now.Sub(n.LastHeartbeat) < 3*time.Minute {
 				sh.OnlineServers++
 			} else {

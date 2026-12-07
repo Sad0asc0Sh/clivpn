@@ -292,7 +292,7 @@ func TestAutopilotTelegramHandlesEmergencyMismatchPersistenceAndCycleErrors(t *t
 		t.Fatal(err)
 	}
 	_, startKB := lastTelegramResponse(t, mock)
-	for _, sec := range []string{"داشبورد", "اتوپایلت هوشمند", "اینباندها و سرورها", "کیفیت اپراتورها", "گزارش عملیات", "تنظیمات", "توقف اضطراری"} {
+	for _, sec := range []string{"اتوپایلت هوشمند", "کیفیت و سلامت", "اینباندها و سرورها", "تنظیمات", "توقف اضطراری"} {
 		if !strings.Contains(startKB, sec) {
 			t.Fatalf("start keyboard missing primary button %q: %s", sec, startKB)
 		}

@@ -5,6 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,7 @@ import (
 
 	"clivpn/internal/automation"
 	"clivpn/internal/config"
+	"clivpn/internal/dnsmanager"
 	"clivpn/internal/orchestration"
 	"clivpn/internal/storage"
 )
@@ -490,6 +493,7 @@ func runDNSCLI(out io.Writer, args []string) error {
 	sni := fs.String("sni", "", "certificate SNI")
 	nodeID := fs.String("node", "", "node ID")
 	inbID := fs.Int("inbound", 0, "inbound ID")
+	verifyLive := fs.Bool("verify-live", false, "query configured DNS provider to verify live record and ownership tag")
 
 	reordered := reorderFlagsAndPositional(rest, map[string]bool{
 		"config": true, "id": true, "zone": true, "name": true, "type": true,
@@ -559,12 +563,14 @@ func runDNSCLI(out io.Writer, args []string) error {
 		if derr != nil {
 			return derr
 		}
+		defer rt.Close()
 		dnsEng := rt.DNS
 		eps, _ := st.ListServiceEndpoints()
 		type verifyRow struct {
 			ServiceID    string `json:"service_id"`
 			ZoneAllowed  bool   `json:"zone_allowed"`
 			ProviderLive string `json:"provider_live,omitempty"`
+			OwnerMatch   bool   `json:"owner_match"`
 			CompatOK     bool   `json:"compat_ok"`
 			Error        string `json:"error,omitempty"`
 		}
@@ -585,6 +591,7 @@ func runDNSCLI(out io.Writer, args []string) error {
 					row.Error = err.Error()
 				} else {
 					row.ProviderLive = rec.Content
+					row.OwnerMatch = rec.OwnerTag == cfg.DNSManager.ManagedRecordOwner
 				}
 			}
 			results = append(results, row)
@@ -593,7 +600,7 @@ func runDNSCLI(out io.Writer, args []string) error {
 			return writeJSONOut(out, results)
 		}
 		for _, r := range results {
-			fmt.Fprintf(out, "%s: zone_allowed=%v compat=%v live=%q err=%s\n", r.ServiceID, r.ZoneAllowed, r.CompatOK, r.ProviderLive, r.Error)
+			fmt.Fprintf(out, "%s: zone_allowed=%v owner_match=%v compat=%v live=%q err=%s\n", r.ServiceID, r.ZoneAllowed, r.OwnerMatch, r.CompatOK, r.ProviderLive, r.Error)
 		}
 		return nil
 
@@ -601,6 +608,7 @@ func runDNSCLI(out io.Writer, args []string) error {
 		if *svcID == "" || *zone == "" || *name == "" || *dest == "" {
 			return fmt.Errorf("--id, --zone, --name, and --dest are required")
 		}
+		now := time.Now().UTC()
 		ep := storage.ServiceEndpointRecord{
 			ServiceID:          *svcID,
 			NodeID:             *nodeID,
@@ -616,11 +624,63 @@ func runDNSCLI(out io.Writer, args []string) error {
 			OwnershipVerified:  true,
 			Authorized:         true,
 			HealthStatus:       "unknown",
-			ConfigRevision:     fmt.Sprintf("rev-%d", time.Now().Unix()),
-			UpdatedAt:          time.Now().UTC(),
+			ConfigRevision:     fmt.Sprintf("rev-%d", now.Unix()),
+			UpdatedAt:          now,
+		}
+		var liveRec *dnsmanager.DNSRecord
+		if *verifyLive && cfg.DNSManager.Enabled {
+			rt, rerr := buildAutomationRuntime(cfg, st)
+			if rerr != nil {
+				return rerr
+			}
+			defer rt.Close()
+			if rt.DNS != nil && rt.DNS.Provider() != nil {
+				if err := rt.DNS.Provider().ValidateZoneAuthorization(context.Background(), ep.DNSZone); err != nil {
+					return fmt.Errorf("verify DNS zone: %w", err)
+				}
+				rec, err := rt.DNS.Provider().GetRecord(context.Background(), ep.DNSZone, ep.RecordName, ep.RecordType)
+				if err != nil {
+					return fmt.Errorf("verify DNS record: %w", err)
+				}
+				ep.RecordID = rec.ID
+				ep.OwnershipVerified = rec.OwnerTag == "" || rec.OwnerTag == cfg.DNSManager.ManagedRecordOwner
+				liveRec = &rec
+			}
 		}
 		if err := st.UpsertServiceEndpoint(ep); err != nil {
 			return err
+		}
+		if liveRec != nil || strings.EqualFold(cfg.DNSManager.Provider, "mock") {
+			prov := firstNonEmptyStr(cfg.DNSManager.Provider, "mock")
+			rec := dnsmanager.DNSRecord{
+				ID:       ep.RecordID,
+				Zone:     ep.DNSZone,
+				Name:     ep.RecordName,
+				Type:     ep.RecordType,
+				Content:  ep.CurrentDestination,
+				TTL:      cfg.DNSManager.DefaultTTL,
+				OwnerTag: cfg.DNSManager.ManagedRecordOwner,
+			}
+			if liveRec != nil {
+				rec = *liveRec
+			}
+			_ = st.UpsertManagedDNSRecord(storage.ManagedDNSRecord{
+				RecordKey:         dnsmanager.CanonicalRecordKey(prov, ep.DNSZone, ep.RecordName, ep.RecordType),
+				Provider:          prov,
+				ProviderRecordID:  rec.ID,
+				ServiceID:         ep.ServiceID,
+				Zone:              ep.DNSZone,
+				Name:              ep.RecordName,
+				RecordType:        ep.RecordType,
+				Content:           rec.Content,
+				TTL:               rec.TTL,
+				Proxied:           rec.Proxied,
+				OwnerTag:          firstNonEmptyStr(rec.OwnerTag, cfg.DNSManager.ManagedRecordOwner),
+				OwnershipVerified: ep.OwnershipVerified,
+				RevisionHash:      dnsmanager.RecordRevisionHash(rec),
+				LastVerifiedAt:    now,
+				UpdatedAt:         now,
+			})
 		}
 		if *jsonOut {
 			return writeJSONOut(out, ep)
@@ -748,11 +808,23 @@ func runN8NSetupCLI(
 	if strings.TrimSpace(baseURLOverride) != "" {
 		nCfg.BaseURL = strings.TrimSpace(baseURLOverride)
 	}
+	if dir == "" || (dir == filepath.Join("deploy", "n8n") && !pathExists(dir)) {
+		dir = filepath.Join(filepath.Dir(cfgPath), "n8n")
+	}
 	detectedContainer, detectedRunning := orchestration.DetectDedicatedN8NContainer(ctx, nil, nCfg.ContainerName)
 	if nCfg.Management == "" || nCfg.Management == "none" {
 		if detectedRunning {
 			nCfg.Management = "docker"
 			nCfg.ContainerName = detectedContainer
+			if strings.TrimSpace(nCfg.BaseURL) == "" {
+				nCfg.BaseURL = orchestration.DefaultDedicatedBaseURL
+			}
+			if isLoopbackRawURL(nCfg.BaseURL) {
+				nCfg.AllowInsecureLoopback = true
+			}
+			if install {
+				nCfg.Enabled = true
+			}
 		}
 	}
 
@@ -766,6 +838,9 @@ func runN8NSetupCLI(
 		}
 		nCfg.Enabled = true
 		nCfg.Management = "docker"
+		if isLoopbackRawURL(nCfg.BaseURL) {
+			nCfg.AllowInsecureLoopback = true
+		}
 		if strings.TrimSpace(nCfg.ContainerName) == "" {
 			nCfg.ContainerName = "clivpn-n8n"
 		}
@@ -782,13 +857,37 @@ func runN8NSetupCLI(
 			nCfg.SigningSecretFile = secretPath
 		}
 		nCfg.BaseURL = d.BaseURL
+		if isLoopbackRawURL(nCfg.BaseURL) {
+			nCfg.AllowInsecureLoopback = true
+		}
 		cfg.N8N = nCfg
 		trueVal := true
 		cfg.Operator.N8N = &config.OperatorN8NConfig{Enabled: &trueVal, URL: d.BaseURL}
+		if err := config.Validate(cfg); err != nil {
+			return fmt.Errorf("validate config after n8n deploy: %w", err)
+		}
 		if err := config.Save(cfgPath, cfg); err != nil {
 			return fmt.Errorf("save config after deploy: %w", err)
 		}
+		if reloaded, rerr := config.Load(cfgPath); rerr != nil {
+			return fmt.Errorf("reload config after deploy: %w", rerr)
+		} else {
+			*cfg = *reloaded
+			nCfg = cfg.N8N
+		}
 		install = true
+	} else if install && detectedRunning && nCfg.Management == "docker" && (!cfg.N8N.Enabled || cfg.N8N.Management != "docker") {
+		cfg.N8N = nCfg
+		trueVal := true
+		cfg.Operator.N8N = &config.OperatorN8NConfig{Enabled: &trueVal, URL: nCfg.BaseURL}
+		if err := config.Validate(cfg); err == nil {
+			if err := config.Save(cfgPath, cfg); err == nil {
+				if reloaded, rerr := config.Load(cfgPath); rerr == nil {
+					*cfg = *reloaded
+					nCfg = cfg.N8N
+				}
+			}
+		}
 	}
 
 	mgr, merr := orchestration.NewWorkflowManager(nCfg, nil)
@@ -843,4 +942,36 @@ func errString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func pathExists(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func isLoopbackRawURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }

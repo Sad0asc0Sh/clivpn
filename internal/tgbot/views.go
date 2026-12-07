@@ -82,15 +82,11 @@ func mainKeyboardWithStop(language string, emergencyStopped bool) *InlineKeyboar
 	}
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 		{
-			button(localized(language, "📊 داشبورد", "📊 Dashboard"), "ux:dash"),
 			button(localized(language, "🤖 اتوپایلت هوشمند", "🤖 Smart Autopilot"), "ux:autopilot"),
+			button(localized(language, "📡 کیفیت و سلامت", "📡 Quality & Health"), "ux:quality"),
 		},
 		{
 			button(localized(language, "🖥️ اینباندها و سرورها", "🖥️ Inbounds & Servers"), "ux:infra"),
-			button(localized(language, "📡 کیفیت اپراتورها", "📡 ISP Quality"), "ux:isp"),
-		},
-		{
-			button(localized(language, "📜 گزارش عملیات", "📜 Operations Log"), "ux:ops"),
 			button(localized(language, "⚙️ تنظیمات", "⚙️ Settings"), "ux:settings"),
 		},
 		{stopBtn},
@@ -345,6 +341,7 @@ func (b *Bot) executiveVerdict(recent, baseline []storage.Cell, inbounds []stora
 			RetransPct: r, UpRetransPct: ur,
 			ThrottlePct: th, UpThrottlePct: uth,
 			P50RTT: c.P50, P95RTT: c.P95, ProbeScore: probeScores[ibKey],
+			Attempts: c.Attempts, DataPkts: c.DataPkts, UpDataPkts: c.UpDataPkts,
 		})
 		cand := candidate{
 			cell: c, sec: sec, score: sc,
@@ -359,11 +356,11 @@ func (b *Bot) executiveVerdict(recent, baseline []storage.Cell, inbounds []stora
 			cp := cand
 			bestAny = &cp
 		}
-		if (ur >= 8 || uth >= 30) && (uploadWarn == nil || ur > uploadWarn.upRetrans) {
+		if ((c.UpDataPkts >= 20 && ur >= 8) || uth >= 30) && (uploadWarn == nil || ur > uploadWarn.upRetrans) {
 			cp := cand
 			uploadWarn = &cp
 		}
-		if (s < 60 || e >= 25 || r >= 8 || th >= 30) && (downWarn == nil || cand.score < downWarn.score) {
+		if ((c.Attempts >= 5 && (s < 60 || e >= 25)) || (c.DataPkts >= 20 && r >= 8) || th >= 30) && (downWarn == nil || cand.score < downWarn.score) {
 			cp := cand
 			downWarn = &cp
 		}
@@ -396,20 +393,22 @@ func (b *Bot) executiveVerdict(recent, baseline []storage.Cell, inbounds []stora
 	case uploadWarn != nil:
 		isp := cleanCellISPLabel(uploadWarn.cell)
 		wRoute := b.routeDisplay(uploadWarn.cell.NodeID, uploadWarn.cell.InboundID)
+		upDiag := analyzer.DiagnoseRetransmission(uploadWarn.cell.UpDataPkts, uploadWarn.cell.UpRetransPkts, uploadWarn.cell.ActiveFlows, uploadWarn.cell.UpGoodputKBps, "upload", b.cfg.Language)
 		line2 = fmt.Sprintf(
 			localized(b.cfg.Language,
-				"⚠️ <b>هشدار آپلود:</b> تروتل/افت آپلود در %s روی %s (Up Retrans %.1f%%)",
-				"⚠️ <b>Upload alert:</b> upload throttling for %s on %s (Up Retrans %.1f%%)"),
-			html.EscapeString(isp), html.EscapeString(wRoute), uploadWarn.upRetrans,
+				"⚠️ <b>هشدار آپلود:</b> %s روی %s — %s (%d بسته)",
+				"⚠️ <b>Upload alert:</b> %s on %s — %s (%d pkts)"),
+			html.EscapeString(isp), html.EscapeString(wRoute), html.EscapeString(upDiag.Summary), uploadWarn.cell.UpDataPkts,
 		)
 	case downWarn != nil:
 		isp := cleanCellISPLabel(downWarn.cell)
 		wRoute := b.routeDisplay(downWarn.cell.NodeID, downWarn.cell.InboundID)
+		downDiag := analyzer.DiagnoseRetransmission(downWarn.cell.DataPkts, downWarn.cell.RetransPkts, downWarn.cell.ActiveFlows, downWarn.cell.GoodputKBps, "download", b.cfg.Language)
 		line2 = fmt.Sprintf(
 			localized(b.cfg.Language,
-				"⚠️ <b>هشدار مسیر:</b> افت/تروتل در %s روی %s (موفقیت %.0f%%، Retrans %.1f%%)",
-				"⚠️ <b>Route alert:</b> drop/throttling for %s on %s (Success %.0f%%, Retrans %.1f%%)"),
-			html.EscapeString(isp), html.EscapeString(wRoute), downWarn.success, downWarn.retrans,
+				"⚠️ <b>هشدار مسیر:</b> افت/نوسان در %s روی %s — %s (موفقیت %.0f%%، %d بسته)",
+				"⚠️ <b>Route alert:</b> issue for %s on %s — %s (Success %.0f%%, %d pkts)"),
+			html.EscapeString(isp), html.EscapeString(wRoute), html.EscapeString(downDiag.Summary), downWarn.success, downWarn.cell.DataPkts,
 		)
 	default:
 		var probedRoute string
@@ -608,16 +607,16 @@ func percentage(value, total int) float64 {
 }
 
 type speedRow struct {
-	ispLabel                                string
-	nodeID                                  string
-	inboundID                               int
-	protocol, transport, security           string
-	activeFlows                             int
-	success, p50, early, retrans, upRetrans float64
-	throttle, upThrottle                    float64
-	goodputKBps, upGoodputKBps              float64
-	score                                   float64
-	probeScore                              int
+	ispLabel                                     string
+	nodeID                                       string
+	inboundID                                    int
+	protocol, transport, security                string
+	activeFlows                                  int
+	success, p50, p95, early, retrans, upRetrans float64
+	throttle, upThrottle                         float64
+	goodputKBps, upGoodputKBps                   float64
+	score                                        float64
+	probeScore                                   int
 }
 
 type protocolSummary struct {
@@ -692,7 +691,7 @@ func (b *Bot) speedFiltered(ctx context.Context, filter string) (string, *Inline
 		row := speedRow{
 			ispLabel: ispLabel, nodeID: cell.NodeID, inboundID: cell.InboundID,
 			protocol: cell.Protocol, transport: cell.Transport, security: sec,
-			activeFlows: cell.ActiveFlows, success: success, p50: cell.P50, early: early,
+			activeFlows: cell.ActiveFlows, success: success, p50: cell.P50, p95: cell.P95, early: early,
 			retrans: retrans, upRetrans: upRetrans, throttle: throttle, upThrottle: upThrottle,
 			goodputKBps: cell.GoodputKBps, upGoodputKBps: cell.UpGoodputKBps,
 			score: score, probeScore: ps,
@@ -799,7 +798,7 @@ func (b *Bot) speedFiltered(ctx context.Context, filter string) (string, *Inline
 	}
 	out.WriteString(localized(b.cfg.Language, "\n\n<b>بهترین مسیر هر ISP</b>", "\n\n<b>Best route per ISP</b>"))
 	for _, row := range rows {
-		badge := statusBadge(b.cfg.Language, row.success, row.early, row.retrans, row.upRetrans, row.throttle, row.upThrottle, row.p50, row.p50, row.probeScore)
+		badge := statusBadge(b.cfg.Language, row.success, row.early, row.retrans, row.upRetrans, row.throttle, row.upThrottle, row.p50, row.p95, row.probeScore)
 		stack := stackLabel(row.protocol, row.transport, row.security)
 		fmt.Fprintf(&out, "\n\n<b>%s</b>\n%s <b>%s</b> (%s)\nSuccess %.0f%% | p50 %s | Retrans %.1f%% (⬆️%.1f%%) | Throttle %.0f%% | ⬇️ %s | ⬆️ %s | Score %.1f",
 			html.EscapeString(row.ispLabel), badge, html.EscapeString(b.routeDisplay(row.nodeID, row.inboundID)), html.EscapeString(stack),
@@ -1298,8 +1297,8 @@ func remediationApplyErrorView(language string, plan remediate.Plan, logID int64
 			"The snapshot and operation ID were retained. No blind retry is sent; retry this exact action to reconcile its status against the server."))
 	keyboard := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 		{button(localized(language, "🔁 تلاش مجدد اعمال", "🔁 Retry apply"), "apply:"+token)},
-		{button(localized(language, "🔄 بازگردانی عملیات", "🔄 Reconcile"), "reconcile")},
-		{button(localized(language, "📜 تاریخچه", "📜 History"), "history")},
+		{button(localized(language, "🔄 بازگردانی عملیات", "🔄 Reconcile"), "reconcile"), button(localized(language, "📜 تاریخچه", "📜 History"), "history")},
+		{button(localized(language, "🏠 داشبورد", "🏠 Dashboard"), "menu")},
 	}}
 	return text, keyboard
 }

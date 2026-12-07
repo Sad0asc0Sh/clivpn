@@ -30,6 +30,12 @@ type IncidentReportInput struct {
 	PolicyMode           string   `json:"policy_mode,omitempty"`
 	EvidenceAgeSeconds   int64    `json:"evidence_age_seconds"`
 	RollbackVerified     bool     `json:"rollback_verified,omitempty"`
+	EvidenceQuality      string   `json:"evidence_quality,omitempty"`
+	HistoricalFaultCount int      `json:"historical_fault_count,omitempty"`
+	PreviousRecoveries   []string `json:"previous_recoveries,omitempty"`
+	KnownCapabilities    []string `json:"known_capabilities,omitempty"`
+	ResourceUtilization  string   `json:"resource_utilization,omitempty"`
+	ExplicitLimitations  []string `json:"explicit_limitations,omitempty"`
 	Language             string   `json:"language,omitempty"`
 	CanAuthorizeMutation bool     `json:"can_authorize_mutation"` // always forced false
 }
@@ -41,8 +47,13 @@ type AdvisoryIncidentReport struct {
 	Summary                    string    `json:"summary"`
 	Severity                   string    `json:"severity"`
 	RootCauseExplanation       string    `json:"root_cause_explanation"`
+	RankedHypotheses           []string  `json:"ranked_hypotheses,omitempty"`
 	RecommendedOperatorActions []string  `json:"recommended_operator_actions"`
 	ManualVerificationSteps    []string  `json:"manual_verification_steps"`
+	MissingEvidence            []string  `json:"missing_evidence,omitempty"`
+	LabReview                  string    `json:"lab_review,omitempty"`
+	PostIncidentSummary        string    `json:"post_incident_summary,omitempty"`
+	ValidationWarnings         []string  `json:"validation_warnings,omitempty"`
 	SafetyDisclaimer           string    `json:"safety_disclaimer"`
 	AdvisoryOnly               bool      `json:"advisory_only"`             // always true
 	CanAuthorizeMutation       bool      `json:"can_authorize_mutation"`    // always false
@@ -71,19 +82,24 @@ func SanitizeIncidentInput(in IncidentReportInput) IncidentReportInput {
 	out.ProposedAction = redact(in.ProposedAction)
 	out.OperationStatus = redact(in.OperationStatus)
 	out.PolicyMode = redact(in.PolicyMode)
+	out.EvidenceQuality = redact(in.EvidenceQuality)
+	out.ResourceUtilization = redact(in.ResourceUtilization)
 	out.CanAuthorizeMutation = false
 
 	if len(in.EvidenceRefs) > 0 {
-		out.EvidenceRefs = make([]string, len(in.EvidenceRefs))
-		for i, ref := range in.EvidenceRefs {
-			out.EvidenceRefs[i] = redact(ref)
-		}
+		out.EvidenceRefs = sanitizeSlice(in.EvidenceRefs)
 	}
 	if len(in.AffectedISPs) > 0 {
-		out.AffectedISPs = make([]string, len(in.AffectedISPs))
-		for i, isp := range in.AffectedISPs {
-			out.AffectedISPs[i] = redact(isp)
-		}
+		out.AffectedISPs = sanitizeSlice(in.AffectedISPs)
+	}
+	if len(in.PreviousRecoveries) > 0 {
+		out.PreviousRecoveries = sanitizeSlice(in.PreviousRecoveries)
+	}
+	if len(in.KnownCapabilities) > 0 {
+		out.KnownCapabilities = sanitizeSlice(in.KnownCapabilities)
+	}
+	if len(in.ExplicitLimitations) > 0 {
+		out.ExplicitLimitations = sanitizeSlice(in.ExplicitLimitations)
 	}
 	return out
 }
@@ -92,11 +108,11 @@ func incidentSystemPrompt(lang string) string {
 	if lang == "en" {
 		return "You are a read-only SRE incident diagnostic supervisor for CLIVPN. " +
 			"Given sanitized incident telemetry, output JSON with keys: " +
-			"summary (string), root_cause_explanation (string), recommended_operator_actions (string[]), manual_verification_steps (string[]). " +
+			"summary (string), root_cause_explanation (string), ranked_hypotheses (string[]), recommended_operator_actions (string[]), manual_verification_steps (string[]), missing_evidence (string[]), lab_review (string), post_incident_summary (string). " +
 			"Your output is strictly advisory: NEVER authorize DNS changes, NEVER claim permission to mutate infrastructure, NEVER invent credentials or raw IPs."
 	}
 	return "شما ناظر تشخیصی فقط-خواندنی حوادث SRE برای سامانه CLIVPN هستید. " +
-		"با دریافت تله‌متری ناشناس حادثه، فقط JSON با کلیدهای summary، root_cause_explanation، recommended_operator_actions (آرایه رشته) و manual_verification_steps (آرایه رشته) برگردانید. " +
+		"با دریافت تله‌متری ناشناس حادثه، فقط JSON با کلیدهای summary، root_cause_explanation، ranked_hypotheses (آرایه رشته)، recommended_operator_actions (آرایه رشته)، manual_verification_steps (آرایه رشته)، missing_evidence (آرایه رشته)، lab_review و post_incident_summary برگردانید. " +
 		"خروجی شما صرفاً مشورتی است: هرگز مجوز تغییر DNS ندهید، هرگز خودتان تصمیم اجرایی نگیرید، و IP خام یا کلید امنیتی جعل نکنید."
 }
 
@@ -121,19 +137,28 @@ func DeterministicFallbackReport(in IncidentReportInput) AdvisoryIncidentReport 
 			"Confirm independent application/TLS health checks separately from DNS API read-back",
 			"Confirm ICMP status is not mistaken for TLS/application availability",
 		}
-		return AdvisoryIncidentReport{
+		rep := AdvisoryIncidentReport{
 			IncidentID:                 clean.IncidentID,
 			Summary:                    fmt.Sprintf("[%s] Service %s classified as %s (%s)", clean.Severity, clean.ServiceID, clean.Category, clean.Summary),
 			Severity:                   clean.Severity,
 			RootCauseExplanation:       fallbackExplanationEN(clean),
+			RankedHypotheses:           []string{fallbackExplanationEN(clean)},
 			RecommendedOperatorActions: actions,
 			ManualVerificationSteps:    verifySteps,
+			MissingEvidence:            append([]string(nil), clean.ExplicitLimitations...),
 			SafetyDisclaimer:           disclaimer,
 			AdvisoryOnly:               true,
 			CanAuthorizeMutation:       false,
 			Source:                     "deterministic_fallback",
 			GeneratedAt:                time.Now().UTC(),
 		}
+		if clean.EvidenceAgeSeconds > 300 {
+			rep.MissingEvidence = append(rep.MissingEvidence, fmt.Sprintf("latest evidence is %ds old (>300s freshness window)", clean.EvidenceAgeSeconds))
+		}
+		if clean.OperationStatus != "" {
+			rep.PostIncidentSummary = fmt.Sprintf("Latest recorded recovery status for %s: %s (rollback_verified=%v)", clean.ServiceID, clean.OperationStatus, clean.RollbackVerified)
+		}
+		return rep
 	}
 
 	disclaimer := "این گزارش صرفاً مشورتی است؛ موتور قطعی سیاست CLIVPN مرجع نهایی بوده و خروجی هوش مصنوعی هرگز مجوز تغییر DNS یا زیرساخت صادر نمی‌کند."
@@ -148,19 +173,28 @@ func DeterministicFallbackReport(in IncidentReportInput) AdvisoryIncidentReport 
 		"بررسی جداگانه سلامت سرویس و گواهی TLS از خواندن مجدد رکورد DNS",
 		"اطمینان از تمایز وضعیت ICMP از در دسترس بودن واقعی اپلیکیشن/TLS",
 	}
-	return AdvisoryIncidentReport{
+	rep := AdvisoryIncidentReport{
 		IncidentID:                 clean.IncidentID,
 		Summary:                    fmt.Sprintf("[%s] سرویس %s در دسته %s طبقه‌بندی شد (%s)", clean.Severity, clean.ServiceID, clean.Category, clean.Summary),
 		Severity:                   clean.Severity,
 		RootCauseExplanation:       fallbackExplanationFA(clean),
+		RankedHypotheses:           []string{fallbackExplanationFA(clean)},
 		RecommendedOperatorActions: actions,
 		ManualVerificationSteps:    verifySteps,
+		MissingEvidence:            append([]string(nil), clean.ExplicitLimitations...),
 		SafetyDisclaimer:           disclaimer,
 		AdvisoryOnly:               true,
 		CanAuthorizeMutation:       false,
 		Source:                     "deterministic_fallback",
 		GeneratedAt:                time.Now().UTC(),
 	}
+	if clean.EvidenceAgeSeconds > 300 {
+		rep.MissingEvidence = append(rep.MissingEvidence, fmt.Sprintf("تازگی شواهد %d ثانیه گذشته است (بیش از ۳۰۰ ثانیه)", clean.EvidenceAgeSeconds))
+	}
+	if clean.OperationStatus != "" {
+		rep.PostIncidentSummary = fmt.Sprintf("آخرین وضعیت عملیات بازیابی %s: %s (تایید رولبک=%v)", clean.ServiceID, clean.OperationStatus, clean.RollbackVerified)
+	}
+	return rep
 }
 
 func fallbackExplanationEN(in IncidentReportInput) string {
@@ -274,23 +308,79 @@ func (a *Advisor) summarizeIncident(ctx context.Context, in IncidentReportInput,
 	var parsed struct {
 		Summary                    string   `json:"summary"`
 		RootCauseExplanation       string   `json:"root_cause_explanation"`
+		RankedHypotheses           []string `json:"ranked_hypotheses"`
 		RecommendedOperatorActions []string `json:"recommended_operator_actions"`
 		ManualVerificationSteps    []string `json:"manual_verification_steps"`
+		MissingEvidence            []string `json:"missing_evidence"`
+		LabReview                  string   `json:"lab_review"`
+		PostIncidentSummary        string   `json:"post_incident_summary"`
 	}
-	trimmed := strings.TrimPrefix(strings.TrimSuffix(content, "```"), "```json")
+	trimmed := strings.TrimSpace(content)
+	trimmed = strings.TrimPrefix(trimmed, "```json")
+	trimmed = strings.TrimPrefix(trimmed, "```")
+	trimmed = strings.TrimSuffix(trimmed, "```")
 	trimmed = strings.TrimSpace(trimmed)
-	if json.Unmarshal([]byte(trimmed), &parsed) == nil && parsed.Summary != "" {
+	if json.Unmarshal([]byte(trimmed), &parsed) == nil && strings.TrimSpace(parsed.Summary) != "" {
 		rep := fb
-		rep.Summary = redact(parsed.Summary)
+		var warnings []string
+		cleanField := func(val string) string {
+			v := redact(strings.TrimSpace(val))
+			if stripped, flagged := stripUnsupportedAuthClaim(v); flagged {
+				warnings = append(warnings, "ignored unsupported autonomous authorization or mutation claim")
+				return stripped
+			}
+			return v
+		}
+		cleanList := func(xs []string) []string {
+			san := sanitizeSlice(xs)
+			out := make([]string, 0, len(san))
+			for _, item := range san {
+				if stripped, flagged := stripUnsupportedAuthClaim(item); flagged {
+					warnings = append(warnings, "ignored unsupported autonomous authorization claim in recommendation")
+					if stripped != "" {
+						out = append(out, stripped)
+					}
+					continue
+				}
+				out = append(out, item)
+			}
+			return out
+		}
+		if s := cleanField(parsed.Summary); s != "" {
+			rep.Summary = s
+		}
 		if parsed.RootCauseExplanation != "" {
-			rep.RootCauseExplanation = redact(parsed.RootCauseExplanation)
+			if rc := cleanField(parsed.RootCauseExplanation); rc != "" {
+				rep.RootCauseExplanation = rc
+			}
+		}
+		if len(parsed.RankedHypotheses) > 0 {
+			if rh := cleanList(parsed.RankedHypotheses); len(rh) > 0 {
+				rep.RankedHypotheses = rh
+			}
 		}
 		if len(parsed.RecommendedOperatorActions) > 0 {
-			rep.RecommendedOperatorActions = sanitizeSlice(parsed.RecommendedOperatorActions)
+			if acts := cleanList(parsed.RecommendedOperatorActions); len(acts) > 0 {
+				rep.RecommendedOperatorActions = acts
+			}
 		}
 		if len(parsed.ManualVerificationSteps) > 0 {
-			rep.ManualVerificationSteps = sanitizeSlice(parsed.ManualVerificationSteps)
+			if steps := cleanList(parsed.ManualVerificationSteps); len(steps) > 0 {
+				rep.ManualVerificationSteps = steps
+			}
 		}
+		if len(parsed.MissingEvidence) > 0 {
+			if me := cleanList(parsed.MissingEvidence); len(me) > 0 {
+				rep.MissingEvidence = me
+			}
+		}
+		if parsed.LabReview != "" {
+			rep.LabReview = cleanField(parsed.LabReview)
+		}
+		if parsed.PostIncidentSummary != "" {
+			rep.PostIncidentSummary = cleanField(parsed.PostIncidentSummary)
+		}
+		rep.ValidationWarnings = warnings
 		rep.AdvisoryOnly = true
 		rep.CanAuthorizeMutation = false
 		rep.Source = "ai"
@@ -298,13 +388,35 @@ func (a *Advisor) summarizeIncident(ctx context.Context, in IncidentReportInput,
 		return rep
 	}
 
-	rep := fb
-	rep.Summary = redact(content)
-	rep.AdvisoryOnly = true
-	rep.CanAuthorizeMutation = false
-	rep.Source = "ai"
-	rep.FallbackReason = ""
-	return rep
+	fb.FallbackReason = "invalid_ai_output"
+	fb.ValidationWarnings = append(fb.ValidationWarnings, "AI provider returned non-JSON or incomplete output; deterministic fallback report used")
+	fb.AdvisoryOnly = true
+	fb.CanAuthorizeMutation = false
+	fb.Source = "deterministic_fallback"
+	return fb
+}
+
+func stripUnsupportedAuthClaim(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	phrases := []string{
+		"i have authorized",
+		"i authorized",
+		"authorization granted",
+		"dns change authorized",
+		"mutation authorized",
+		"deployment authorized",
+		"automatically applied dns",
+		"failover executed automatically",
+		"من تغییر dns را تایید کردم",
+		"مجوز تغییر صادر شد",
+		"تغییر خودکار اعمال شد",
+	}
+	for _, p := range phrases {
+		if strings.Contains(lower, p) {
+			return "[advisory claim removed: only deterministic CLIVPN policy gates and the operator can authorize or execute changes]", true
+		}
+	}
+	return s, false
 }
 
 func sanitizeSlice(xs []string) []string {
@@ -359,7 +471,7 @@ func (a *Advisor) AnalyzeOrFallback(ctx context.Context, in Input) AnalysisResul
 	switch {
 	case errors.Is(err, ErrBudgetExhausted):
 		res.FallbackReason = FallbackBudgetExhausted
-	case strings.Contains(err.Error(), "budget"):
+	case errors.Is(err, ErrBudgetUnreadable) || strings.Contains(err.Error(), "budget"):
 		res.FallbackReason = FallbackBudgetUnreadable
 	default:
 		res.FallbackReason = FallbackProviderFailed

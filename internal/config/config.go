@@ -57,6 +57,7 @@ type GeoIPConfig struct {
 type CollectorConfig struct {
 	TargetCountries     []string `yaml:"target_countries"`
 	IncludeAllCountries bool     `yaml:"include_all_countries,omitempty"`
+	Interface           string   `yaml:"interface,omitempty"`
 }
 
 type StorageConfig struct {
@@ -74,6 +75,8 @@ type AIConfig struct {
 	Enabled     bool   `yaml:"enabled"`
 	APIBaseURL  string `yaml:"api_base_url"` // OpenAI / OpenRouter / Ollama ...
 	APIKey      string `yaml:"api_key,omitempty"`
+	APIKeyEnv   string `yaml:"api_key_env,omitempty"`
+	APIKeyFile  string `yaml:"api_key_file,omitempty"`
 	Model       string `yaml:"model"`
 	Language    string `yaml:"language"` // fa | en
 	DailyDigest bool   `yaml:"daily_digest"`
@@ -82,6 +85,23 @@ type AIConfig struct {
 	MaxRequestsPerDay int `yaml:"max_requests_per_day"`
 	// MaxIncidentReportsPerEpisode bounds automatic incident briefs per episode per day (default 3).
 	MaxIncidentReportsPerEpisode int `yaml:"max_incident_reports_per_episode"`
+}
+
+// ResolveAPIKey resolves the AI provider API key using precedence: env > file > inline api_key.
+func (c AIConfig) ResolveAPIKey() string {
+	if envName := strings.TrimSpace(c.APIKeyEnv); envName != "" {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			return v
+		}
+	}
+	if filePath := strings.TrimSpace(c.APIKeyFile); filePath != "" {
+		if raw, err := os.ReadFile(filePath); err == nil {
+			if v := strings.TrimSpace(string(raw)); v != "" {
+				return v
+			}
+		}
+	}
+	return strings.TrimSpace(c.APIKey)
 }
 
 // TelegramBotConfig controls the outbound-only interactive Telegram panel.

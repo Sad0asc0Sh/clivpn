@@ -103,6 +103,92 @@ type flowKey struct {
 	clientPrefix string // masked /24 or /48, memory only
 	clientPort   uint16
 	serverPort   uint16
+	proto        L4Proto
+}
+
+const (
+	seqRingSize         = 64
+	MaxSeqRetransWindow = 4 << 20
+)
+
+type seqSpan struct {
+	start uint32
+	end   uint32
+}
+
+func appendSeqSpan(ring *[seqRingSize]seqSpan, head, count *int, sp seqSpan) {
+	ring[*head] = sp
+	*head = (*head + 1) % seqRingSize
+	if *count < seqRingSize {
+		*count++
+	}
+}
+
+func spansOverlap(a, b seqSpan) bool {
+	return int32(a.start-b.end) < 0 && int32(b.start-a.end) < 0
+}
+
+// recordTCPSegment tracks seen TCP sequence spans within a bounded ring so
+// harmless out-of-order fills, 1-byte keepalive probes, and unrelated CGNAT /24
+// port-reuse sequence jumps are not misclassified as retransmissions.
+func recordTCPSegment(seq uint32, payloadLen int, seqInit *bool, maxSeq *uint32, ring *[seqRingSize]seqSpan, head, count *int) bool {
+	if payloadLen <= 0 {
+		return false
+	}
+	endSeq := seq + uint32(payloadLen)
+	if !*seqInit {
+		*seqInit = true
+		*maxSeq = endSeq
+		appendSeqSpan(ring, head, count, seqSpan{start: seq, end: endSeq})
+		return false
+	}
+	if payloadLen == 1 && endSeq == *maxSeq {
+		return false
+	}
+	delta := int32(seq - *maxSeq)
+	if delta >= 0 {
+		if delta > MaxSeqRetransWindow {
+			*maxSeq = endSeq
+			*head = 0
+			*count = 0
+			appendSeqSpan(ring, head, count, seqSpan{start: seq, end: endSeq})
+			return false
+		}
+		appendSeqSpan(ring, head, count, seqSpan{start: seq, end: endSeq})
+		if int32(endSeq-*maxSeq) > 0 {
+			*maxSeq = endSeq
+		}
+		return false
+	}
+	behind := int32(*maxSeq - seq)
+	if behind < 0 || behind > MaxSeqRetransWindow {
+		return false
+	}
+	cand := seqSpan{start: seq, end: endSeq}
+	retrans := false
+	hasEarliest := false
+	var earliestStart uint32
+	for i := 0; i < *count; i++ {
+		sp := ring[i]
+		if !hasEarliest || int32(sp.start-earliestStart) < 0 {
+			earliestStart = sp.start
+			hasEarliest = true
+		}
+		if spansOverlap(cand, sp) {
+			retrans = true
+			break
+		}
+	}
+	if !retrans && *count == seqRingSize && hasEarliest && int32(endSeq-earliestStart) <= 0 {
+		retrans = true
+	}
+	if !retrans {
+		appendSeqSpan(ring, head, count, cand)
+	} else if int32(endSeq-*maxSeq) > 0 {
+		*maxSeq = endSeq
+		appendSeqSpan(ring, head, count, cand)
+	}
+	return retrans
 }
 
 func (k flowKey) tuple() string {
@@ -140,6 +226,9 @@ type flow struct {
 	rstInPhaseB          bool
 	seqInit              bool
 	maxSeqSent           uint32
+	downSeqRing          [seqRingSize]seqSpan
+	downSeqHead          int
+	downSeqCount         int
 	downDataPkts         int
 	downRetransPkts      int
 	downBytes            int
@@ -147,6 +236,9 @@ type flow struct {
 	sustainedBytes       int
 	upSeqInit            bool
 	maxUpSeq             uint32
+	upSeqRing            [seqRingSize]seqSpan
+	upSeqHead            int
+	upSeqCount           int
 	upDataPkts           int
 	upRetransPkts        int
 	upBytes              int
@@ -252,7 +344,7 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 	} else {
 		clientPrefix, clientPort = p.Dst.String(), p.DstPort
 	}
-	key := flowKey{clientPrefix, clientPort, meta.Port}
+	key := flowKey{clientPrefix, clientPort, meta.Port, p.Proto}
 	f := ft.flows[key]
 	now := p.Time
 
@@ -275,6 +367,14 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 	if clientToServer {
 		switch {
 		case p.Proto == ProtoTCP && p.Flags&SYN != 0 && p.Flags&ACK == 0:
+			if f != nil && (f.finSeen || now.Sub(f.lastSeen) >= 2*time.Second) {
+				ft.finalizeFlow(f)
+				delete(ft.flows, key)
+				if f.filtered {
+					ft.filteredCount--
+				}
+				f = nil
+			}
 			if f == nil {
 				f = &flow{state: stSyn, synTime: now, attemptCounted: true, route: route}
 				ft.flows[key] = f
@@ -383,19 +483,9 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 					b := ft.bucketFor(route)
 					b.upDataPkts++
 					f.upDataPkts++
-					endSeq := p.Seq + uint32(payloadLen)
-					if !f.upSeqInit {
-						f.maxUpSeq = endSeq
-						f.upSeqInit = true
-					} else {
-						// RFC 1982 wrap-around safe sequence comparison for upload.
-						if int32(p.Seq-f.maxUpSeq) < 0 {
-							f.upRetransPkts++
-							b.upRetransPkts++
-						}
-						if int32(endSeq-f.maxUpSeq) > 0 {
-							f.maxUpSeq = endSeq
-						}
+					if recordTCPSegment(p.Seq, payloadLen, &f.upSeqInit, &f.maxUpSeq, &f.upSeqRing, &f.upSeqHead, &f.upSeqCount) {
+						f.upRetransPkts++
+						b.upRetransPkts++
 					}
 				}
 				if f.state == stEstablished {
@@ -413,19 +503,9 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 					b := ft.bucketFor(route)
 					b.dataPkts++
 					f.downDataPkts++
-					endSeq := p.Seq + uint32(payloadLen)
-					if !f.seqInit {
-						f.maxSeqSent = endSeq
-						f.seqInit = true
-					} else {
-						// RFC 1982 wrap-around safe sequence comparison for download.
-						if int32(p.Seq-f.maxSeqSent) < 0 {
-							f.downRetransPkts++
-							b.retransPkts++
-						}
-						if int32(endSeq-f.maxSeqSent) > 0 {
-							f.maxSeqSent = endSeq
-						}
+					if recordTCPSegment(p.Seq, payloadLen, &f.seqInit, &f.maxSeqSent, &f.downSeqRing, &f.downSeqHead, &f.downSeqCount) {
+						f.downRetransPkts++
+						b.retransPkts++
 					}
 				}
 				if f.state == stEstablished {
@@ -457,6 +537,13 @@ func (ft *FlowTracker) handleFilteredPacket(key flowKey, f *flow, p *Packet, met
 	if clientToServer {
 		switch {
 		case p.Proto == ProtoTCP && p.Flags&SYN != 0 && p.Flags&ACK == 0:
+			if f != nil && (f.finSeen || now.Sub(f.lastSeen) >= 2*time.Second) {
+				delete(ft.flows, key)
+				if f.filtered {
+					ft.filteredCount--
+				}
+				f = nil
+			}
 			if f == nil && ft.filteredCount < maxFilteredFlows {
 				f = &flow{state: stSyn, synTime: now, lastSeen: now, attemptCounted: true, filtered: true, route: route}
 				ft.flows[key] = f

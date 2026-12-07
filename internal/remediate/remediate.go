@@ -36,6 +36,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"clivpn/internal/config"
@@ -108,6 +109,7 @@ type Engine struct {
 	cfg   config.RemediationConfig
 
 	locks *lockManager
+	krMu  sync.Mutex
 	keys  *KeyRing
 	now   func() time.Time
 
@@ -331,6 +333,8 @@ func (e *Engine) Preview(ctx context.Context, p Plan) (before, after map[string]
 // A key is never silently regenerated when protected snapshots already exist,
 // because that would make every existing backup unreadable.
 func (e *Engine) keyRing() (*KeyRing, error) {
+	e.krMu.Lock()
+	defer e.krMu.Unlock()
 	if e.keys != nil {
 		return e.keys, nil
 	}
