@@ -241,6 +241,33 @@ func TestRecurringIssuesSeparateNoiseFromPatterns(t *testing.T) {
 	}
 }
 
+func TestSummaryKeepsISPcohortsSeparate(t *testing.T) {
+	start := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	var ws []Window
+	for _, isp := range []string{"MCI", "Irancell"} {
+		for i := 0; i < 5; i++ {
+			w := testWindow(start.Add(time.Duration(i)*10*time.Minute), 100, 100, 50, 0.01)
+			w.ISPFamily = isp
+			w.ResourceKey = "node-1|1" // same inbound observed through two ISPs
+			ws = append(ws, w)
+		}
+	}
+	sum := BuildSummary(nil, SummaryOptions{Windows: ws, Now: start.Add(time.Hour)})
+	if len(sum.Trends) != 2 {
+		t.Fatalf("the same inbound in two ISP cohorts must produce two series, got %d: %+v", len(sum.Trends), sum.Trends)
+	}
+	for _, tr := range sum.Trends {
+		if !strings.Contains(tr.ResourceKey, "MCI") && !strings.Contains(tr.ResourceKey, "IRANCELL") {
+			t.Fatalf("series lost its cohort identity: %s", tr.ResourceKey)
+		}
+		for _, sh := range tr.Shifts {
+			if sh.Kind == "measurement_scope_changed" {
+				t.Fatalf("unrelated cohorts were compared in one series: %+v", tr)
+			}
+		}
+	}
+}
+
 func TestSummaryKeepsEvidenceSourcesDistinct(t *testing.T) {
 	start := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
 	var windows []Window
@@ -267,6 +294,39 @@ func TestSummaryKeepsEvidenceSourcesDistinct(t *testing.T) {
 	}
 	if len(sum.Trends) == 0 {
 		t.Fatal("fresh windows must still be analyzed when decision memory is empty")
+	}
+}
+
+func TestCapacitySeriesStaySeparatePerNodeAndMetric(t *testing.T) {
+	at := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	f := func(v float64) *float64 { return &v }
+	samples := []storage.NodeCapacitySample{
+		{NodeID: "node-a", ObservedAt: at, CPUUtilPct: f(10), AvailableCapacityPct: f(80)},
+		{NodeID: "node-a", ObservedAt: at.Add(time.Minute), CPUUtilPct: f(20)},
+		{NodeID: "node-b", ObservedAt: at, CPUUtilPct: f(90), AvailableCapacityPct: f(10)},
+		{NodeID: "node-b", ObservedAt: at.Add(time.Minute), CPUUtilPct: f(95)},
+		{NodeID: "node-b", ObservedAt: at.Add(2 * time.Minute), CPUUtilPct: f(99)},
+	}
+	series := CapacitySeriesFromSamples(samples)
+	for _, s := range series {
+		if s.Metric == MetricHostCPUUtilization {
+			for _, p := range s.Points {
+				if s.NodeID == "node-a" && p.Observed > 50 {
+					t.Fatalf("node histories were mixed: %+v", s)
+				}
+				if s.NodeID == "node-b" && p.Observed < 50 {
+					t.Fatalf("node histories were mixed: %+v", s)
+				}
+			}
+		}
+		if s.Metric == MetricObservedDemandMbps && s.Points[0].Capacity != 0 {
+			t.Fatalf("observed demand must not invent a capacity limit: %+v", s)
+		}
+	}
+	// Only node-b CPU has three comparable points, so only it may be forecast.
+	sum := BuildSummary(nil, SummaryOptions{CapacitySeries: series, Now: at.Add(time.Hour)})
+	if len(sum.Forecasts) != 1 || sum.Forecasts[0].ResourceID != "node-b" || sum.Forecasts[0].Metric != MetricHostCPUUtilization {
+		t.Fatalf("expected one bounded node-b CPU forecast, got %+v", sum.Forecasts)
 	}
 }
 

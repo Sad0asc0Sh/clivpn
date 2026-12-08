@@ -241,6 +241,13 @@ func AnalyzeWindowSeries(windows []Window, opts TrendOptions) TrendReport {
 		}
 	}
 	segment := windows[start:]
+	for _, w := range segment {
+		if w.RevisionSource == RevisionSourceHistory {
+			rep.Uncertainty = append(rep.Uncertainty,
+				"configuration revisions are bound from observations at or before each window; they are not proof of the live configuration at measurement time")
+			break
+		}
+	}
 	if len(segment) < opts.MinWindows {
 		rep.MissingEvidence = append(rep.MissingEvidence, fmt.Sprintf("insufficient_windows:%d<%d", len(segment), opts.MinWindows))
 		rep.Uncertainty = append(rep.Uncertainty, "trend declared inconclusive rather than extrapolated from too few windows")
@@ -335,6 +342,9 @@ type CapacityOptions struct {
 
 // CapacityForecast is a documented, uncertainty-bounded capacity projection.
 type CapacityForecast struct {
+	// ResourceID identifies the node whose history was analyzed. It is never shared
+	// across nodes.
+	ResourceID      string     `json:"resource_id,omitempty"`
 	Metric          string     `json:"metric"`
 	Verdict         string     `json:"verdict"`
 	Points          int        `json:"points"`

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -568,6 +569,28 @@ func (s *Store) UpsertInbounds(inbs []Inbound) error {
 		return err
 	}
 	defer tx.Rollback()
+	// The primary key is (id, node_id), so a node-attribution change would otherwise leave
+	// the old attribution row behind forever. Reconcile only the inbound IDs present in
+	// this batch: rows for IDs not observed here (another panel or an offline node) are
+	// preserved, while genuinely duplicated IDs observed together stay duplicated.
+	keepByID := map[int]map[string]bool{}
+	for _, i := range inbs {
+		if keepByID[i.ID] == nil {
+			keepByID[i.ID] = map[string]bool{}
+		}
+		keepByID[i.ID][i.NodeID] = true
+	}
+	for id, keep := range keepByID {
+		placeholders := make([]string, 0, len(keep))
+		args := []any{id}
+		for node := range keep {
+			placeholders = append(placeholders, "?")
+			args = append(args, node)
+		}
+		if _, err := tx.Exec(`DELETE FROM inbounds WHERE id=? AND node_id NOT IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+			return err
+		}
+	}
 	for _, i := range inbs {
 		d := 0
 		if i.Direct {

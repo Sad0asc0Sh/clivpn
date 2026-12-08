@@ -53,4 +53,17 @@ func TestCapacityHistoryPreservesMissingVersusMeasuredZero(t *testing.T) {
 	if list, _ := st2.ListNodeCapacitySamples(at.Add(-time.Hour), "", 10); len(list) != 1 {
 		t.Fatalf("expected one retained sample, got %+v", list)
 	}
+
+	// A bounded query keeps the newest evidence and still returns it oldest-first.
+	third := 3.0
+	if err := st2.RecordNodeCapacitySamples([]NodeCapacitySample{
+		{NodeID: "node-2", ObservedAt: at.Add(10 * time.Minute), CPUUtilPct: &third},
+		{NodeID: "node-2", ObservedAt: at.Add(11 * time.Minute), CPUUtilPct: &third},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = st2.ListNodeCapacitySamples(at.Add(-time.Hour), "node-2", 1)
+	if len(list) != 1 || !list[0].ObservedAt.Equal(at.Add(11*time.Minute)) {
+		t.Fatalf("bounded query must keep the newest sample, got %+v", list)
+	}
 }

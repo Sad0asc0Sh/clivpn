@@ -90,29 +90,23 @@ func runLearningCLI(out io.Writer, args []string) error {
 	capacityState := learning.CapacityLimitUnknown
 	var capacityPoints []learning.CapacityPoint
 	capacityMetric := "aggregate_throughput_mbps"
+	var capacitySeries []learning.CapacitySeries
 	if samples, serr := st.ListNodeCapacitySamples(since, "", 2000); serr != nil {
 		capacityState = learning.CapacityUnreadable
-	} else if len(samples) > 0 {
-		for _, sm := range samples {
-			if sm.AvailableCapacityPct == nil {
-				continue
-			}
-			capacityPoints = append(capacityPoints, learning.CapacityPoint{
-				At: sm.ObservedAt, Observed: 100 - *sm.AvailableCapacityPct, Capacity: 100,
-			})
-		}
-		if len(capacityPoints) > 0 {
+	} else {
+		capacitySeries = learning.CapacitySeriesFromSamples(samples)
+		switch {
+		case len(capacitySeries) > 0:
 			capacityState = learning.CapacityAvailable
-			capacityMetric = "capacity_utilization_pct"
-		} else {
+		case *capacity > 0:
+			capacityState = learning.CapacityAvailable
+			for _, w := range aggregateWindows {
+				capacityPoints = append(capacityPoints, learning.CapacityPoint{
+					At: w.End, Observed: w.DownloadMbps + w.UploadMbps, Capacity: *capacity,
+				})
+			}
+		case len(samples) > 0:
 			capacityState = learning.CapacityHistoryMissing
-		}
-	} else if *capacity > 0 {
-		capacityState = learning.CapacityAvailable
-		for _, w := range aggregateWindows {
-			capacityPoints = append(capacityPoints, learning.CapacityPoint{
-				At: w.End, Observed: w.DownloadMbps + w.UploadMbps, Capacity: *capacity,
-			})
 		}
 	}
 	summary := learning.BuildSummary(records, learning.SummaryOptions{
@@ -120,6 +114,7 @@ func runLearningCLI(out io.Writer, args []string) error {
 		AggregateWindows: aggregateWindows,
 		Faults:           learningFaults(st),
 		Capacity:         capacityPoints,
+		CapacitySeries:   capacitySeries,
 		CapacityMetric:   capacityMetric,
 		CapacityLimit:    *capacity,
 		CapacityState:    capacityState,
@@ -191,8 +186,8 @@ func printLearningSummary(out io.Writer, s learning.Summary) {
 			ri.Recurring, ri.Category, ri.ResourceKey, ri.Occurrences, ri.DistinctDays, ri.DistinctWindows)
 	}
 	for _, f := range s.Forecasts {
-		fmt.Fprintf(out, "Capacity forecast [%s]: verdict=%s current=%.2f threshold=%.2f slope/day=%.3f days=%.1f range=[%.1f,%.1f]\n",
-			f.Metric, f.Verdict, f.Current, f.Threshold, f.SlopePerDay, f.DaysToThreshold, f.RangeDays[0], f.RangeDays[1])
+		fmt.Fprintf(out, "Capacity forecast [node=%s metric=%s]: verdict=%s current=%.2f threshold=%.2f slope/day=%.3f days=%.1f range=[%.1f,%.1f]\n",
+			f.ResourceID, f.Metric, f.Verdict, f.Current, f.Threshold, f.SlopePerDay, f.DaysToThreshold, f.RangeDays[0], f.RangeDays[1])
 		for _, a := range f.Assumptions {
 			fmt.Fprintf(out, "  assumption: %s\n", a)
 		}

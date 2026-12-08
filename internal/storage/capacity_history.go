@@ -102,7 +102,9 @@ func (s *Store) ListNodeCapacitySamples(since time.Time, nodeID string, limit in
 		q += " AND node_id=?"
 		args = append(args, nodeID)
 	}
-	q += " ORDER BY observed_at ASC, id ASC LIMIT ?"
+	// Select the newest bounded window, then return it in ascending time order so the
+	// limit drops old history rather than the recent evidence analysts need.
+	q += " ORDER BY observed_at DESC, id DESC LIMIT ?"
 	args = append(args, limit)
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
@@ -125,7 +127,13 @@ func (s *Store) ListNodeCapacitySamples(since time.Time, nodeID string, limit in
 		sm.AvailableCapacityPct = nullableFloat(avail)
 		out = append(out, sm)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
 }
 
 // PruneCapacityHistory removes capacity samples older than the cutoff.

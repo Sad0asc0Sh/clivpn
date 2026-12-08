@@ -30,7 +30,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.12.0"
+var version = "v1.12.1"
 
 func main() {
 	if len(os.Args) < 2 {

@@ -2,6 +2,7 @@ package learning
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"clivpn/internal/storage"
@@ -25,10 +26,13 @@ type SummaryOptions struct {
 	AggregateWindows []Window
 	Faults           []FaultEvent
 	Capacity         []CapacityPoint
-	CapacityMetric   string
-	CapacityLimit    float64
-	CapacityState    string
-	Now              time.Time
+	// CapacitySeries are per-node, per-metric histories. When present they replace the
+	// legacy single Capacity slice so unrelated nodes are never one time series.
+	CapacitySeries []CapacitySeries
+	CapacityMetric string
+	CapacityLimit  float64
+	CapacityState  string
+	Now            time.Time
 }
 
 // Summary is the complete deterministic learning view: decision effectiveness,
@@ -79,10 +83,14 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 	// Trends per ISP/objective cohort. Mixed cohorts are never merged into one series.
 	groups := map[string][]Window{}
 	for _, w := range opts.Windows {
-		k := w.ResourceKey
-		if k == "" {
-			k = w.ISPFamily + "|" + w.Objective
-		}
+		// One analytical series per full cohort: the same inbound seen through
+		// different ISPs, objectives, or workloads must never be compared together.
+		k := strings.Join([]string{
+			strings.TrimSpace(w.ResourceKey),
+			strings.ToUpper(strings.TrimSpace(w.ISPFamily)),
+			strings.TrimSpace(w.Objective),
+			strings.TrimSpace(w.WorkloadID),
+		}, "|")
 		groups[k] = append(groups[k], w)
 	}
 	keys := make([]string, 0, len(groups))
@@ -129,12 +137,31 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 		sum.Recurring = sum.Recurring[:12]
 	}
 
-	switch opts.CapacityState {
-	case CapacityUnreadable:
+	switch {
+	case len(opts.CapacitySeries) > 0:
+		for _, cs := range opts.CapacitySeries {
+			// Never generate a forecast from fewer than three comparable points.
+			if len(cs.Points) < 3 {
+				continue
+			}
+			if len(sum.Forecasts) >= 8 {
+				break
+			}
+			f := ForecastCapacity(cs.Points, CapacityOptions{
+				Metric:        cs.Metric,
+				AbsoluteLimit: opts.CapacityLimit,
+			})
+			f.ResourceID = cs.NodeID
+			sum.Forecasts = append(sum.Forecasts, f)
+		}
+		if len(sum.Forecasts) == 0 {
+			sum.MissingEvidence = append(sum.MissingEvidence, "capacity_series_insufficient")
+		}
+	case opts.CapacityState == CapacityUnreadable:
 		sum.MissingEvidence = append(sum.MissingEvidence, "capacity_history_unreadable")
-	case CapacityLimitUnknown:
+	case opts.CapacityState == CapacityLimitUnknown:
 		sum.MissingEvidence = append(sum.MissingEvidence, "capacity_limit_unknown")
-	case CapacityHistoryMissing:
+	case opts.CapacityState == CapacityHistoryMissing:
 		sum.MissingEvidence = append(sum.MissingEvidence, "capacity_history_empty")
 	default:
 		if len(opts.Capacity) > 0 {
@@ -146,6 +173,10 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 		} else {
 			sum.MissingEvidence = append(sum.MissingEvidence, "capacity_history_empty")
 		}
+	}
+	if len(sum.Forecasts) > 0 {
+		sum.Uncertainty = append(sum.Uncertainty,
+			"host capacity is management-plane resource pressure, not a user's maximum connection speed")
 	}
 
 	if sum.Stats.Pending > 0 {

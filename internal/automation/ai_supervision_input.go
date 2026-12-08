@@ -96,21 +96,15 @@ func enrichAIWithSupervisionContext(store *storage.Store, cfg *config.Config, in
 		windows, aggregateWindows, werr := passiveLearningWindows(store, now.Add(-6*time.Hour), now)
 		faults, ferr := faultEventsFromIncidents(store)
 		capacityState := learning.CapacityLimitUnknown
-		capacityMetric := ""
-		var capacityPoints []learning.CapacityPoint
+		var capacitySeries []learning.CapacitySeries
 		if samples, serr := store.ListNodeCapacitySamples(now.Add(-24*time.Hour), "", 1000); serr != nil {
 			capacityState = learning.CapacityUnreadable
-		} else if len(samples) > 0 {
-			for _, sm := range samples {
-				if sm.AvailableCapacityPct == nil {
-					continue
-				}
-				capacityPoints = append(capacityPoints, learning.CapacityPoint{At: sm.ObservedAt, Observed: 100 - *sm.AvailableCapacityPct, Capacity: 100})
-			}
-			if len(capacityPoints) > 0 {
+		} else {
+			capacitySeries = learning.CapacitySeriesFromSamples(samples)
+			switch {
+			case len(capacitySeries) > 0:
 				capacityState = learning.CapacityAvailable
-				capacityMetric = "capacity_utilization_pct"
-			} else {
+			case len(samples) > 0:
 				capacityState = learning.CapacityHistoryMissing
 			}
 		}
@@ -118,8 +112,7 @@ func enrichAIWithSupervisionContext(store *storage.Store, cfg *config.Config, in
 			Windows:          windows,
 			AggregateWindows: aggregateWindows,
 			Faults:           faults,
-			Capacity:         capacityPoints,
-			CapacityMetric:   capacityMetric,
+			CapacitySeries:   capacitySeries,
 			CapacityState:    capacityState,
 			Now:              now,
 		})
@@ -238,11 +231,15 @@ func toAIDecisionMemory(s learning.Summary) *ai.DecisionMemorySummary {
 		dm.RecurringIssues = append(dm.RecurringIssues, item)
 	}
 	for _, f := range s.Forecasts {
-		dm.CapacityForecasts = append(dm.CapacityForecasts, ai.CapacityForecastSummary{
+		item := ai.CapacityForecastSummary{
 			Metric: f.Metric, Verdict: f.Verdict, Points: f.Points, Current: f.Current,
 			Threshold: f.Threshold, SlopePerDay: f.SlopePerDay, DaysToThreshold: f.DaysToThreshold,
 			RangeDays: f.RangeDays, Assumptions: f.Assumptions, Uncertainty: f.Uncertainty, Causality: f.Causality,
-		})
+		}
+		if f.ResourceID != "" {
+			item.ResourceID = ai.NodeResourceID(f.ResourceID)
+		}
+		dm.CapacityForecasts = append(dm.CapacityForecasts, item)
 	}
 	for _, sh := range s.Shifts {
 		if len(dm.InfrastructureShifts) >= 12 {
