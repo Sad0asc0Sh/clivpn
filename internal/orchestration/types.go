@@ -154,7 +154,23 @@ var (
 
 func isSensitiveKey(k string) bool {
 	lk := strings.ToLower(strings.TrimSpace(k))
-	for _, tok := range sensitiveKeyTokens {
+	if lk == "" {
+		return false
+	}
+	// Match whole key segments, never arbitrary substrings: "authorized" is a benign
+	// boolean flag, while "auth", "auth_token", and "authorization_ref" are sensitive.
+	segments := strings.FieldsFunc(lk, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+	for _, seg := range segments {
+		for _, tok := range sensitiveKeyTokens {
+			if seg == tok {
+				return true
+			}
+		}
+	}
+	// Compound forms that span separators.
+	for _, tok := range []string{"api_key", "apikey", "private_key", "session_key", "signing_key"} {
 		if strings.Contains(lk, tok) {
 			return true
 		}

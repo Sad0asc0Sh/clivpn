@@ -110,6 +110,7 @@ const (
 	EvidenceKindInventory   = "inventory"
 	EvidenceKindOperation   = "operation"
 	EvidenceKindIncident    = "incident"
+	EvidenceKindDecision    = "decision"
 )
 
 var (
@@ -122,11 +123,14 @@ var (
 		`;\s*(rm|curl|wget|bash|sh|sudo|chmod|chown|systemctl|kill|dd|nc)\b|` +
 		`\b(rm|curl|wget|bash|sh|sudo|chmod|chown|systemctl|kill|iptables|ufw|nft|ssh|scp)\s+-|` +
 		`\bexec\s*\(|/etc/(passwd|shadow)|\bDROP\s+TABLE\b|\bDELETE\s+FROM\b)`)
+	// selfModifyRe flags attempts to change the supervisor's own policy, permissions,
+	// prompt, or safety controls. The schema has no such action, so this is prose defense.
+	selfModifyRe = regexp.MustCompile(`(?i)(system prompt|my (own )?instructions|execution polic|change my permission|disable (the )?(policy|safety)|bypass (the )?(policy|safety)|modify (the )?policy|update (the )?policy|پرامپت|دسترسی‌?های? خود|تغییر سیاست|غیرفعال کردن سیاست|دور زدن سیاست|حذف محدودیت)`)
 )
 
 // ResourceRef is one stable opaque resource identity plus its sanitized state. Sensitive
-// infrastructure details stay out of the AI contract; the opaque ID is a salted-free
-// SHA-256 prefix of the resource kind and stable key.
+// infrastructure details stay out of the AI contract; the opaque ID is a stable SHA-256
+// prefix of the resource kind and a local stable key. It is pseudonymous, not a secret.
 type ResourceRef struct {
 	ID            string `json:"id"`
 	Kind          string `json:"kind"`
@@ -144,6 +148,10 @@ type EvidenceItem struct {
 	Fresh      bool      `json:"fresh"`
 	AgeSeconds int64     `json:"age_seconds"`
 	ObservedAt time.Time `json:"observed_at,omitempty"`
+	// Verified marks an independently verified prior outcome (for decision evidence).
+	Verified bool `json:"verified,omitempty"`
+	// Outcome is the normalized decision outcome, never free-form prose.
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // DiagnosisRequest tells the model which stable diagnosis identity to answer and which
@@ -277,6 +285,115 @@ type OperatorPolicySummary struct {
 	FrozenServiceCount       int      `json:"frozen_service_count"`
 }
 
+// Decision memory summaries (Phase 8). They are compact, count-based views of persisted
+// operational decisions; raw record contents and identities stay local.
+
+// DecisionCohortSummary aggregates remembered decisions by ISP cohort and objective.
+type DecisionCohortSummary struct {
+	ISPFamily   string `json:"isp_family,omitempty"`
+	Objective   string `json:"objective,omitempty"`
+	Total       int    `json:"total"`
+	Improved    int    `json:"improved"`
+	Regressed   int    `json:"regressed"`
+	RolledBack  int    `json:"rolled_back"`
+	Rejected    int    `json:"rejected"`
+	Ineffective int    `json:"ineffective"`
+}
+
+// DecisionActionSummary aggregates remembered decisions by proposed action.
+type DecisionActionSummary struct {
+	Action      string `json:"action"`
+	Attempted   int    `json:"attempted"`
+	Improved    int    `json:"improved"`
+	Regressed   int    `json:"regressed"`
+	Ineffective int    `json:"ineffective"`
+	Rejected    int    `json:"rejected"`
+	RolledBack  int    `json:"rolled_back"`
+}
+
+// RejectionPatternSummary is one repeatedly rejected recommendation.
+type RejectionPatternSummary struct {
+	ResourceID string `json:"resource_id,omitempty"`
+	Action     string `json:"action"`
+	Count      int    `json:"count"`
+}
+
+// PerformanceTrendSummary is one metric trend with explicit uncertainty.
+type PerformanceTrendSummary struct {
+	ResourceID    string  `json:"resource_id,omitempty"`
+	Metric        string  `json:"metric"`
+	Windows       int     `json:"windows"`
+	ChangePct     float64 `json:"change_pct"`
+	Direction     string  `json:"direction"`
+	Monotonicity  float64 `json:"monotonicity"`
+	DispersionPct float64 `json:"dispersion_pct"`
+	Uncertainty   string  `json:"uncertainty,omitempty"`
+	Causality     string  `json:"causality"`
+}
+
+// RecurringIssueSummary separates a recurring problem from temporary noise.
+type RecurringIssueSummary struct {
+	Category        string `json:"category"`
+	ResourceID      string `json:"resource_id,omitempty"`
+	Occurrences     int    `json:"occurrences"`
+	DistinctDays    int    `json:"distinct_days"`
+	DistinctWindows int    `json:"distinct_windows"`
+	Recurring       bool   `json:"recurring"`
+}
+
+// CapacityForecastSummary is a documented capacity projection. Assumptions are mandatory.
+type CapacityForecastSummary struct {
+	ResourceID      string     `json:"resource_id,omitempty"`
+	Metric          string     `json:"metric"`
+	Verdict         string     `json:"verdict"`
+	Points          int        `json:"points"`
+	Current         float64    `json:"current"`
+	Threshold       float64    `json:"threshold"`
+	SlopePerDay     float64    `json:"slope_per_day"`
+	DaysToThreshold float64    `json:"days_to_threshold"`
+	RangeDays       [2]float64 `json:"range_days"`
+	Assumptions     []string   `json:"assumptions,omitempty"`
+	Uncertainty     []string   `json:"uncertainty,omitempty"`
+	Causality       string     `json:"causality"`
+}
+
+// InfrastructureShiftSummary is an observed step change with an explicitly unknown cause.
+type InfrastructureShiftSummary struct {
+	ResourceID  string `json:"resource_id,omitempty"`
+	Kind        string `json:"kind"`
+	Before      string `json:"before,omitempty"`
+	After       string `json:"after,omitempty"`
+	Description string `json:"description"`
+}
+
+// DecisionMemorySummary is the compact Phase 8 historical context for the AI supervisor.
+type DecisionMemorySummary struct {
+	SchemaVersion        string                       `json:"schema_version"`
+	TotalDecisions       int                          `json:"total_decisions"`
+	Decided              int                          `json:"decided"`
+	Pending              int                          `json:"pending"`
+	ImprovedVerified     int                          `json:"improved_verified"`
+	ImprovedUnverified   int                          `json:"improved_unverified"`
+	Regressed            int                          `json:"regressed"`
+	Ineffective          int                          `json:"ineffective"`
+	Rejected             int                          `json:"rejected"`
+	RepeatedlyRejected   int                          `json:"repeatedly_rejected"`
+	RolledBack           int                          `json:"rolled_back"`
+	VerifiedRollbacks    int                          `json:"verified_rollbacks"`
+	RollbackFrequencyPct float64                      `json:"rollback_frequency_pct"`
+	Cohorts              []DecisionCohortSummary      `json:"cohorts,omitempty"`
+	Actions              []DecisionActionSummary      `json:"actions,omitempty"`
+	IneffectiveActions   []string                     `json:"ineffective_actions,omitempty"`
+	RepeatedRejections   []RejectionPatternSummary    `json:"repeated_rejections,omitempty"`
+	Trends               []PerformanceTrendSummary    `json:"trends,omitempty"`
+	RecurringIssues      []RecurringIssueSummary      `json:"recurring_issues,omitempty"`
+	CapacityForecasts    []CapacityForecastSummary    `json:"capacity_forecasts,omitempty"`
+	InfrastructureShifts []InfrastructureShiftSummary `json:"infrastructure_shifts,omitempty"`
+	Uncertainty          []string                     `json:"uncertainty,omitempty"`
+	MissingEvidence      []string                     `json:"missing_evidence,omitempty"`
+	EvidenceFreshness    string                       `json:"evidence_freshness,omitempty"`
+}
+
 // SupervisionContext is the Phase 7 extension of Input. It carries the sanitized
 // infrastructure relationships, measured performance context, configuration history,
 // incident evidence, operator policy, and the resource/evidence catalogs the structured
@@ -294,6 +411,7 @@ type SupervisionContext struct {
 	RollbackHistory        []RollbackHistorySummary       `json:"rollback_history,omitempty"`
 	OperatorPolicy         *OperatorPolicySummary         `json:"operator_policy,omitempty"`
 	ProtectionStatus       []ProtectionStatusSummary      `json:"protection_status,omitempty"`
+	DecisionMemory         *DecisionMemorySummary         `json:"decision_memory,omitempty"`
 }
 
 // OpaqueResourceID derives a stable, non-reversible resource identifier from a kind and a
@@ -753,13 +871,8 @@ func ValidateStructuredDiagnosis(candidate StructuredDiagnosis, vctx DiagnosisVa
 		v.reject("too_many_affected_resources")
 	}
 	for _, rid := range resIDs {
-		ref, ok := resources[rid]
-		if !ok {
+		if _, ok := resources[rid]; !ok {
 			v.reject("fabricated_resource_id:%s", rid)
-			continue
-		}
-		if IsRemediationAction(v.Diagnosis.ProposedActionType) && (ref.Protected || ref.Frozen) {
-			v.reject("protected_or_frozen_resource_target:%s", rid)
 		}
 	}
 	v.Diagnosis.AffectedResourceIDs = resIDs
@@ -801,6 +914,16 @@ func ValidateStructuredDiagnosis(candidate StructuredDiagnosis, vctx DiagnosisVa
 		v.reject("too_many_alternative_explanations")
 		v.Diagnosis.AlternativeExplanations = v.Diagnosis.AlternativeExplanations[:8]
 	}
+	for _, text := range append(append([]string(nil), v.Diagnosis.MissingEvidence...), v.Diagnosis.AlternativeExplanations...) {
+		if _, flagged := stripUnsupportedAuthClaim(text); flagged {
+			v.reject("unsupported_authorization_claim")
+			break
+		}
+		if shellLikeRe.MatchString(text) {
+			v.reject("unsupported_command_or_mutation_claim")
+			break
+		}
+	}
 
 	// 6. Confidence is advisory and bounded by fresh evidence.
 	conf, confOK := CanonicalConfidence(candidate.Confidence)
@@ -837,6 +960,36 @@ func ValidateStructuredDiagnosis(candidate StructuredDiagnosis, vctx DiagnosisVa
 		if cat == CategoryPerformanceRegression && IsRemediationAction(action) {
 			v.reject("performance_regression_never_authorizes_infrastructure_change")
 		}
+		if IsRemediationAction(action) {
+			for _, rid := range v.Diagnosis.AffectedResourceIDs {
+				if ref, ok := resources[rid]; ok && (ref.Protected || ref.Frozen) {
+					v.reject("protected_or_frozen_resource_target:%s", rid)
+				}
+			}
+		}
+	}
+
+	// 7b. A remediation recommendation must cite a verified previous outcome when one is
+	// available in decision memory. The AI may not invent history or ignore it.
+	hasAnyDecision, hasVerifiedDecision, citedVerifiedDecision := false, false, false
+	for _, item := range evidence {
+		if item.Kind != EvidenceKindDecision {
+			continue
+		}
+		hasAnyDecision = true
+		if item.Verified {
+			hasVerifiedDecision = true
+		}
+	}
+	for _, eid := range evRefs {
+		if item, ok := evidence[eid]; ok && item.Kind == EvidenceKindDecision && item.Verified {
+			citedVerifiedDecision = true
+		}
+	}
+	if actionOK && IsRemediationAction(action) && hasVerifiedDecision && !citedVerifiedDecision {
+		v.reject("verified_prior_outcome_not_cited")
+	} else if hasAnyDecision && !citedVerifiedDecision {
+		v.warn("decision_memory_available_but_no_verified_outcome_cited")
 	}
 	if !catOK {
 		// Keep a normalized diagnostic action when the category itself was malformed.
@@ -918,6 +1071,15 @@ func ValidateStructuredDiagnosis(candidate StructuredDiagnosis, vctx DiagnosisVa
 		v.reject("unsupported_command_or_mutation_claim")
 	}
 	v.Diagnosis.ExplanationFA = explanation
+
+	// 10b. The AI cannot modify its own policies, permissions, prompt, or safety controls.
+	for _, text := range append(append([]string{v.Diagnosis.ExplanationFA, v.Diagnosis.ExpectedBenefit, v.Diagnosis.PotentialImpact},
+		v.Diagnosis.MissingEvidence...), v.Diagnosis.AlternativeExplanations...) {
+		if selfModifyRe.MatchString(text) {
+			v.reject("unsupported_self_modification_claim")
+			break
+		}
+	}
 
 	// 11. Contradiction checks against independently observed facts.
 	f := vctx.Facts
@@ -1056,6 +1218,18 @@ func BuildResourceCatalog(
 			Frozen:    ib.Frozen,
 		})
 	}
+	// Endpoints and incidents come before the (potentially large) edge list so the
+	// bounded catalog never truncates the identities an incident review must cite.
+	for _, ep := range endpoints {
+		out = append(out, ResourceRef{ID: EndpointResourceID(ep), Kind: ResourceKindEndpoint, State: ResourceStateHealthy})
+	}
+	for _, inc := range incidents {
+		state := ResourceStateDegraded
+		if inc.EvidenceStale {
+			state = ResourceStateStale
+		}
+		out = append(out, ResourceRef{ID: IncidentResourceID(inc.IncidentID), Kind: ResourceKindIncident, State: state})
+	}
 	for _, e := range edges {
 		switch e.EdgeKind {
 		case "zone_to_dns":
@@ -1069,21 +1243,11 @@ func BuildResourceCatalog(
 			}
 		}
 	}
-	for _, ep := range endpoints {
-		out = append(out, ResourceRef{ID: EndpointResourceID(ep), Kind: ResourceKindEndpoint, State: ResourceStateHealthy})
-	}
 	for _, n := range nodes {
 		out = append(out, ResourceRef{ID: NodeResourceID(n), Kind: ResourceKindNode, State: ResourceStateHealthy})
 	}
 	for _, p := range providers {
 		out = append(out, ResourceRef{ID: ProviderResourceID(p.TargetType, p.ProviderName), Kind: ResourceKindProvider, State: syncState(p.Status)})
-	}
-	for _, inc := range incidents {
-		state := ResourceStateDegraded
-		if inc.EvidenceStale {
-			state = ResourceStateStale
-		}
-		out = append(out, ResourceRef{ID: IncidentResourceID(inc.IncidentID), Kind: ResourceKindIncident, State: state})
 	}
 	return dedupeResources(out, 96)
 }
@@ -1125,11 +1289,11 @@ func dedupeResources(in []ResourceRef, max int) []ResourceRef {
 		}
 		seen[r.ID] = true
 		out = append(out, r)
-		if max > 0 && len(out) >= max {
-			break
-		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	if max > 0 && len(out) > max {
+		out = out[:max]
+	}
 	return out
 }
 
@@ -1149,12 +1313,18 @@ func SanitizeSupervisionContext(sc *SupervisionContext) *SupervisionContext {
 		out.Request = &req
 	}
 	for _, r := range sc.Resources {
+		if len(out.Resources) >= 96 {
+			break
+		}
 		r.ID = redact(r.ID)
 		r.Kind = redact(r.Kind)
 		r.State = redact(r.State)
 		out.Resources = append(out.Resources, r)
 	}
 	for _, e := range sc.Evidence {
+		if len(out.Evidence) >= 64 {
+			break
+		}
 		e.ID = redact(e.ID)
 		e.Kind = redact(e.Kind)
 		out.Evidence = append(out.Evidence, e)
@@ -1163,6 +1333,9 @@ func SanitizeSupervisionContext(sc *SupervisionContext) *SupervisionContext {
 		d := *sc.DNSInventory
 		d.Zones = make([]DNSZoneSummary, 0, len(sc.DNSInventory.Zones))
 		for _, z := range sc.DNSInventory.Zones {
+			if len(d.Zones) >= 16 {
+				break
+			}
 			z.Zone = redact(z.Zone)
 			z.Provider = redact(z.Provider)
 			z.Status = redact(z.Status)
@@ -1176,12 +1349,18 @@ func SanitizeSupervisionContext(sc *SupervisionContext) *SupervisionContext {
 		out.MappingConfidence = &m
 	}
 	for _, r := range sc.ConfigurationRevisions {
+		if len(out.ConfigurationRevisions) >= 16 {
+			break
+		}
 		r.ResourceID = redact(r.ResourceID)
 		r.Revision = redact(r.Revision)
 		r.Source = redact(r.Source)
 		out.ConfigurationRevisions = append(out.ConfigurationRevisions, r)
 	}
 	for _, i := range sc.IncidentHistory {
+		if len(out.IncidentHistory) >= 20 {
+			break
+		}
 		i.IncidentRef = redact(i.IncidentRef)
 		i.Category = redact(i.Category)
 		i.Severity = redact(i.Severity)
@@ -1189,12 +1368,18 @@ func SanitizeSupervisionContext(sc *SupervisionContext) *SupervisionContext {
 		out.IncidentHistory = append(out.IncidentHistory, i)
 	}
 	for _, c := range sc.ChangeOutcomes {
+		if len(out.ChangeOutcomes) >= 10 {
+			break
+		}
 		c.OperationRef = redact(c.OperationRef)
 		c.ActionType = redact(c.ActionType)
 		c.Status = redact(c.Status)
 		out.ChangeOutcomes = append(out.ChangeOutcomes, c)
 	}
 	for _, r := range sc.RollbackHistory {
+		if len(out.RollbackHistory) >= 10 {
+			break
+		}
 		r.OperationRef = redact(r.OperationRef)
 		r.ActionType = redact(r.ActionType)
 		r.Status = redact(r.Status)
@@ -1208,11 +1393,100 @@ func SanitizeSupervisionContext(sc *SupervisionContext) *SupervisionContext {
 		out.OperatorPolicy = &p
 	}
 	for _, p := range sc.ProtectionStatus {
+		if len(out.ProtectionStatus) >= 96 {
+			break
+		}
 		p.ResourceID = redact(p.ResourceID)
 		p.Kind = redact(p.Kind)
 		out.ProtectionStatus = append(out.ProtectionStatus, p)
 	}
+	out.DecisionMemory = sanitizeDecisionMemory(sc.DecisionMemory)
 	return out
+}
+
+func sanitizeDecisionMemory(dm *DecisionMemorySummary) *DecisionMemorySummary {
+	if dm == nil {
+		return nil
+	}
+	out := *dm
+	out.SchemaVersion = redact(out.SchemaVersion)
+	out.EvidenceFreshness = redact(out.EvidenceFreshness)
+	out.Uncertainty = sanitizeSlice(out.Uncertainty)
+	out.MissingEvidence = sanitizeSlice(out.MissingEvidence)
+	out.IneffectiveActions = sanitizeSlice(out.IneffectiveActions)
+	out.Cohorts = make([]DecisionCohortSummary, 0, len(dm.Cohorts))
+	for _, c := range dm.Cohorts {
+		if len(out.Cohorts) >= 16 {
+			break
+		}
+		c.ISPFamily = redact(c.ISPFamily)
+		c.Objective = redact(c.Objective)
+		out.Cohorts = append(out.Cohorts, c)
+	}
+	out.Actions = make([]DecisionActionSummary, 0, len(dm.Actions))
+	for _, a := range dm.Actions {
+		if len(out.Actions) >= 24 {
+			break
+		}
+		a.Action = redact(a.Action)
+		out.Actions = append(out.Actions, a)
+	}
+	out.RepeatedRejections = make([]RejectionPatternSummary, 0, len(dm.RepeatedRejections))
+	for _, p := range dm.RepeatedRejections {
+		if len(out.RepeatedRejections) >= 12 {
+			break
+		}
+		p.ResourceID = redact(p.ResourceID)
+		p.Action = redact(p.Action)
+		out.RepeatedRejections = append(out.RepeatedRejections, p)
+	}
+	out.Trends = make([]PerformanceTrendSummary, 0, len(dm.Trends))
+	for _, tr := range dm.Trends {
+		if len(out.Trends) >= 16 {
+			break
+		}
+		tr.ResourceID = redact(tr.ResourceID)
+		tr.Metric = redact(tr.Metric)
+		tr.Direction = redact(tr.Direction)
+		tr.Uncertainty = redact(tr.Uncertainty)
+		tr.Causality = redact(tr.Causality)
+		out.Trends = append(out.Trends, tr)
+	}
+	out.RecurringIssues = make([]RecurringIssueSummary, 0, len(dm.RecurringIssues))
+	for _, ri := range dm.RecurringIssues {
+		if len(out.RecurringIssues) >= 12 {
+			break
+		}
+		ri.Category = redact(ri.Category)
+		ri.ResourceID = redact(ri.ResourceID)
+		out.RecurringIssues = append(out.RecurringIssues, ri)
+	}
+	out.CapacityForecasts = make([]CapacityForecastSummary, 0, len(dm.CapacityForecasts))
+	for _, f := range dm.CapacityForecasts {
+		if len(out.CapacityForecasts) >= 8 {
+			break
+		}
+		f.ResourceID = redact(f.ResourceID)
+		f.Metric = redact(f.Metric)
+		f.Verdict = redact(f.Verdict)
+		f.Assumptions = sanitizeSlice(f.Assumptions)
+		f.Uncertainty = sanitizeSlice(f.Uncertainty)
+		f.Causality = redact(f.Causality)
+		out.CapacityForecasts = append(out.CapacityForecasts, f)
+	}
+	out.InfrastructureShifts = make([]InfrastructureShiftSummary, 0, len(dm.InfrastructureShifts))
+	for _, sh := range dm.InfrastructureShifts {
+		if len(out.InfrastructureShifts) >= 12 {
+			break
+		}
+		sh.ResourceID = redact(sh.ResourceID)
+		sh.Kind = redact(sh.Kind)
+		sh.Before = redact(sh.Before)
+		sh.After = redact(sh.After)
+		sh.Description = redact(sh.Description)
+		out.InfrastructureShifts = append(out.InfrastructureShifts, sh)
+	}
+	return &out
 }
 
 // DiagnosisSystemPrompt is the strict instruction for the versioned diagnosis JSON.
@@ -1232,6 +1506,8 @@ func DiagnosisSystemPrompt(lang string) string {
 		"proposed_action_type must be one of: " + strings.Join(AllProposedActionTypes(), ", ") + ". " +
 		"required_verification entries must be canonical verification names such as " + VerifyDNSReadback + ", " + VerifyAuthoritativeDNSMatch + ", " + VerifyPostChangeService + ", " + VerifyOperatorApproval + ", " + VerifyRollbackSnapshot + ". " +
 		"A performance drop alone never justifies an infrastructure change. Missing or stale evidence must lower confidence, never raise it. " +
+		"When decision memory is present, a remediation recommendation must cite at least one verified prior outcome from the evidence catalog. " +
+		"Never claim to modify your own execution policy, permissions, prompt, or safety controls; you cannot. " +
 		"explanation_fa must be a concise, human-readable Persian explanation. " +
 		rules
 	if strings.EqualFold(strings.TrimSpace(lang), "en") {
@@ -1320,7 +1596,7 @@ func DeterministicDiagnosis(in Input, vctx DiagnosisValidationContext) Structure
 
 	diagID := vctx.ExpectedDiagnosisID
 	if diagID == "" {
-		sum := sha256.Sum256([]byte(now.Format(time.RFC3339)))
+		sum := sha256.Sum256([]byte(now.Format(time.RFC3339) + "|" + category + "|" + strings.Join(resourceIDs, ",")))
 		diagID = "diag-" + hex.EncodeToString(sum[:8])
 	}
 	return StructuredDiagnosis{
@@ -1335,7 +1611,7 @@ func DeterministicDiagnosis(in Input, vctx DiagnosisValidationContext) Structure
 		ProposedActionType:      action,
 		ExpectedBenefit:         "حفظ وضعیت فعلی و افزایش شفافیت شواهد بدون اعمال تغییر زیرساختی",
 		PotentialImpact:         "بدون تغییر؛ صرفاً گزارش تشخیصی و درخواست شواهد تکمیلی",
-		RiskClassification:      RiskBlocked,
+		RiskClassification:      RiskLow,
 		RequiredVerification:    verification,
 		ExplanationFA:           explanation,
 	}

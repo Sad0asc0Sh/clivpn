@@ -12,6 +12,7 @@ import (
 
 	"clivpn/internal/ai"
 	"clivpn/internal/config"
+	"clivpn/internal/learning"
 	"clivpn/internal/storage"
 )
 
@@ -84,13 +85,23 @@ func (o *Orchestrator) SuperviseIncident(ctx context.Context, incidentID string)
 	}
 	now := o.now().UTC()
 
+	// Copy the configuration while holding the orchestrator lock: SetMode and the mode
+	// reconciler mutate o.cfg under the same lock, so reading fields from the shared
+	// pointer afterwards would race with a concurrent mode change.
 	o.mu.Lock()
-	cfg := o.cfg
+	var cfg *config.Config
+	if o.cfg != nil {
+		c := *o.cfg
+		cfg = &c
+	}
 	o.mu.Unlock()
 	objective := ""
 	if cfg != nil {
 		objective = cfg.Objective()
 	}
+	// Refresh the persistent decision projection before reading it. Sync is idempotent and
+	// only writes the local decision_memory table; it never touches infrastructure.
+	_, _ = learning.SyncDecisionMemory(o.store, objective, now)
 	in := BuildAIInputWithPolicy(o.store, cfg, time.Hour, objective)
 
 	diagID := supervisionDiagnosisID(inc, ep)
@@ -101,6 +112,26 @@ func (o *Orchestrator) SuperviseIncident(ctx context.Context, incidentID string)
 	for _, r := range in.Supervision.Resources {
 		known[r.ID] = true
 	}
+	// The incident's own identities must always be citable, even when discovery has not
+	// populated a twin or an edge for them yet.
+	ensureResource := func(id, kind, state string) {
+		if id == "" || known[id] {
+			return
+		}
+		known[id] = true
+		in.Supervision.Resources = append(in.Supervision.Resources, ai.ResourceRef{
+			ID: id, Kind: kind, State: state, EvidenceFresh: true,
+		})
+	}
+	ensureResource(ai.IncidentResourceID(inc.IncidentID), ai.ResourceKindIncident, ai.ResourceStateDegraded)
+	ensureResource(ai.EndpointResourceID(ep.ServiceID), ai.ResourceKindEndpoint, ai.ResourceStateDegraded)
+	if ep.NodeID != "" && ep.InboundID > 0 {
+		ensureResource(ai.InboundResourceID(ep.NodeID, ep.InboundID), ai.ResourceKindInbound, ai.ResourceStateUnknown)
+	}
+	if ep.DNSZone != "" && ep.RecordName != "" {
+		ensureResource(ai.DNSRecordResourceID(ep.DNSZone, ep.RecordName), ai.ResourceKindDNSRecord, ai.ResourceStateUnknown)
+	}
+
 	var requestResources []string
 	for _, id := range []string{
 		ai.EndpointResourceID(ep.ServiceID),
@@ -133,7 +164,7 @@ func (o *Orchestrator) SuperviseIncident(ctx context.Context, incidentID string)
 		OperatorLanguage: lang,
 	}
 
-	facts := buildDiagnosisFacts(o.store, in, inc, ep, now)
+	facts := buildDiagnosisFacts(o.store, in, inc, ep)
 	vctx := ai.BuildDiagnosisValidationContext(in, facts, now)
 	res := o.advisor.Supervise(ctx, in, vctx, ai.RequestKindIncidentReport)
 
@@ -212,7 +243,7 @@ func jsonMarshalSupervision(rep SupervisionReport) (string, error) {
 
 // buildDiagnosisFacts derives independent, non-circular observations for contradiction
 // checks from the stored incident, the sanitized input catalogs, and recent outcomes.
-func buildDiagnosisFacts(store *storage.Store, in ai.Input, inc storage.ServiceIncidentRecord, ep storage.ServiceEndpointRecord, now time.Time) ai.DiagnosisFacts {
+func buildDiagnosisFacts(store *storage.Store, in ai.Input, inc storage.ServiceIncidentRecord, ep storage.ServiceEndpointRecord) ai.DiagnosisFacts {
 	facts := ai.DiagnosisFacts{ICMPOnly: inc.ICMPOnly}
 	cat, _ := ai.CanonicalDiagnosisCategory(inc.Category)
 
@@ -278,7 +309,6 @@ func buildDiagnosisFacts(store *storage.Store, in ai.Input, inc storage.ServiceI
 			}
 		}
 	}
-	_ = now
 	return facts
 }
 
@@ -327,12 +357,25 @@ func EvaluateAIActionPolicy(
 	}
 	if !ai.IsRemediationAction(action) {
 		dec.MappedPolicyAction = ActionDiagnosticOnly
+		dec.RequiresOperatorApproval = false
 		dec.Reasons = append(dec.Reasons, "typed action is non-mutating diagnostics only")
 		return dec
 	}
 	dec.MappedPolicyAction = mapAIActionToPolicyAction(action)
 	if dec.MappedPolicyAction == "" {
 		dec.MappedPolicyAction = action
+	}
+
+	// Defense in depth: even if a malformed diagnosis bypassed validation, these causes
+	// never authorize an infrastructure mutation from AI advice.
+	if cat, ok := ai.CanonicalDiagnosisCategory(diagnosis.IncidentCategory); ok {
+		switch cat {
+		case ai.CategoryPerformanceRegression, ai.CategoryMeasurementFailure,
+			ai.CategoryWidespreadIncident, ai.CategoryInsufficientEvidence, ai.CategoryUnknownRootCause:
+			dec.Decision = SupervisionDecisionBlocked
+			dec.Allowed = false
+			dec.Reasons = append(dec.Reasons, "category "+cat+" never authorizes an infrastructure mutation from AI advice")
+		}
 	}
 
 	// Live operator gates always dominate AI advice.
@@ -379,7 +422,7 @@ func EvaluateAIActionPolicy(
 			dec.Decision = SupervisionDecisionBlocked
 			dec.Allowed = false
 			dec.Reasons = append(dec.Reasons, fmt.Sprintf("AI action %s does not match deterministic plan action %s", dec.MappedPolicyAction, plan.ProposedAction))
-		} else {
+		} else if dec.Allowed {
 			dec.RequiresOperatorApproval = plan.Status != "approved"
 			dec.Reasons = append(dec.Reasons, "deterministic plan is eligible for "+plan.ProposedAction)
 			if cfg.Mode == ModeControlledAuto && cfg.AIAutoRecoveryOptIn && plan.Status == "approved" && plan.RiskLevel == "low" &&
@@ -393,7 +436,7 @@ func EvaluateAIActionPolicy(
 				dec.Reasons = append(dec.Reasons, "explicit operator approval is required before production recovery")
 			}
 		}
-	} else {
+	} else if dec.Allowed {
 		// Panel/subscription/rollback/capacity intents have no autonomous path here. They can
 		// only be considered through the remediation preflight and explicit operator approval.
 		dec.Decision = SupervisionDecisionOperatorApprove

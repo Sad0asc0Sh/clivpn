@@ -2,11 +2,13 @@ package automation
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	"clivpn/internal/ai"
 	"clivpn/internal/config"
+	"clivpn/internal/learning"
 	"clivpn/internal/storage"
 )
 
@@ -69,8 +71,164 @@ func enrichAIWithSupervisionContext(store *storage.Store, cfg *config.Config, in
 			})
 		}
 	}
-	sc.Evidence = buildSupervisionEvidence(store, in, now)
+	if rems, err := store.Operations(10); err == nil {
+		for _, op := range rems {
+			if op.OperationID == "" {
+				continue
+			}
+			sc.Resources = append(sc.Resources, ai.ResourceRef{
+				ID:    operationResourceID(op.OperationID),
+				Kind:  ai.ResourceKindOperation,
+				State: ai.ResourceStateUnknown,
+			})
+		}
+	}
+	decisions, derr := store.ListDecisionMemory(storage.DecisionMemoryFilter{Limit: 400})
+	sc.Evidence = buildSupervisionEvidence(store, in, now, decisions)
+	switch {
+	case derr != nil:
+		// Unreadable history is not the same as empty history and must be reported as such.
+		sc.DecisionMemory = &ai.DecisionMemorySummary{
+			SchemaVersion:   "clivpn.decision_memory.v1",
+			MissingEvidence: []string{"decision_memory_unreadable"},
+		}
+	case len(decisions) > 0:
+		windows, werr := passiveLearningWindows(store, now.Add(-6*time.Hour), now)
+		faults, ferr := faultEventsFromIncidents(store)
+		summ := learning.BuildSummary(decisions, learning.SummaryOptions{
+			Windows: windows,
+			Faults:  faults,
+			Now:     now,
+		})
+		if werr != nil {
+			summ.MissingEvidence = append(summ.MissingEvidence, "measurement_windows_unreadable")
+		}
+		if ferr != nil {
+			summ.MissingEvidence = append(summ.MissingEvidence, "incident_history_unreadable")
+		}
+		sc.DecisionMemory = toAIDecisionMemory(summ)
+	default:
+		sc.DecisionMemory = &ai.DecisionMemorySummary{
+			SchemaVersion:   "clivpn.decision_memory.v1",
+			MissingEvidence: []string{"decision_memory_empty"},
+		}
+	}
 	in.Supervision = sc
+}
+
+// passiveLearningWindows aggregates persisted 5-minute passive rows into comparable
+// learning windows per ISP. It never synthesizes missing counters as zeros.
+func passiveLearningWindows(store *storage.Store, since, until time.Time) ([]learning.Window, error) {
+	rows, err := store.ListPassiveRouteWindows(since, until, "", 0)
+	if err != nil {
+		return nil, err
+	}
+	revByTarget := map[string]string{}
+	if twins, terr := store.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true}); terr == nil {
+		for _, tw := range twins {
+			revByTarget[fmt.Sprintf("%s|%d", tw.NodeID, tw.InboundID)] = tw.ConfigRevision
+		}
+	}
+	return learning.WindowsFromPassive(rows, revByTarget), nil
+}
+
+func faultEventsFromIncidents(store *storage.Store) ([]learning.FaultEvent, error) {
+	incs, err := store.ListServiceIncidents("", 200)
+	if err != nil {
+		return nil, err
+	}
+	var out []learning.FaultEvent
+	for _, inc := range incs {
+		cat, ok := ai.CanonicalDiagnosisCategory(inc.Category)
+		if !ok {
+			cat = ai.CategoryUnknownRootCause
+		}
+		out = append(out, learning.FaultEvent{Category: cat, ResourceKey: inc.ServiceID, At: inc.LastObservedAt})
+	}
+	return out, nil
+}
+
+func toAIDecisionMemory(s learning.Summary) *ai.DecisionMemorySummary {
+	dm := &ai.DecisionMemorySummary{
+		SchemaVersion:        "clivpn.decision_memory.v1",
+		TotalDecisions:       s.Stats.Total,
+		Decided:              s.Stats.Decided,
+		Pending:              s.Stats.Pending,
+		ImprovedVerified:     s.Stats.ImprovedVerified,
+		ImprovedUnverified:   s.Stats.ImprovedUnverified,
+		Regressed:            s.Stats.Regressed,
+		Ineffective:          s.Stats.Ineffective,
+		Rejected:             s.Stats.Rejected,
+		RepeatedlyRejected:   s.Stats.RepeatedlyRejected,
+		RolledBack:           s.Stats.RolledBack,
+		VerifiedRollbacks:    s.Stats.VerifiedRollbacks,
+		RollbackFrequencyPct: s.Stats.RollbackFrequencyPct,
+		IneffectiveActions:   append([]string(nil), s.Stats.IneffectiveActions...),
+		Uncertainty:          append([]string(nil), s.Uncertainty...),
+		MissingEvidence:      append([]string(nil), s.MissingEvidence...),
+		EvidenceFreshness:    s.EvidenceFreshness,
+	}
+	for _, c := range s.Stats.Cohorts {
+		dm.Cohorts = append(dm.Cohorts, ai.DecisionCohortSummary{
+			ISPFamily: c.ISPFamily, Objective: c.Objective, Total: c.Total,
+			Improved: c.Improved, Regressed: c.Regressed, RolledBack: c.RolledBack,
+			Rejected: c.Rejected, Ineffective: c.Ineffective,
+		})
+	}
+	for _, a := range s.Stats.Actions {
+		dm.Actions = append(dm.Actions, ai.DecisionActionSummary{
+			Action: a.Action, Attempted: a.Attempted, Improved: a.Improved,
+			Regressed: a.Regressed, Ineffective: a.Ineffective, Rejected: a.Rejected, RolledBack: a.RolledBack,
+		})
+	}
+	for _, p := range s.Stats.RepeatedRejections {
+		dm.RepeatedRejections = append(dm.RepeatedRejections, ai.RejectionPatternSummary{
+			ResourceID: ai.SupervisionResourceID("resource", p.ResourceKey), Action: p.Action, Count: p.Count,
+		})
+	}
+	for _, tr := range s.Trends {
+		for _, m := range tr.Metrics {
+			if len(dm.Trends) >= 16 {
+				break
+			}
+			dm.Trends = append(dm.Trends, ai.PerformanceTrendSummary{
+				ResourceID: ai.SupervisionResourceID("cohort", tr.ResourceKey),
+				Metric:     m.Metric, Windows: m.Windows, ChangePct: m.ChangePct, Direction: m.Direction,
+				Monotonicity: m.Monotonicity, DispersionPct: m.DispersionPct,
+				Uncertainty: m.Uncertainty, Causality: m.Causality,
+			})
+		}
+	}
+	for _, ri := range s.Recurring {
+		if len(dm.RecurringIssues) >= 12 {
+			break
+		}
+		item := ai.RecurringIssueSummary{
+			Category: ri.Category, Occurrences: ri.Occurrences,
+			DistinctDays: ri.DistinctDays, DistinctWindows: ri.DistinctWindows, Recurring: ri.Recurring,
+		}
+		if ri.ResourceKey != "" {
+			item.ResourceID = ai.EndpointResourceID(ri.ResourceKey)
+		}
+		dm.RecurringIssues = append(dm.RecurringIssues, item)
+	}
+	for _, f := range s.Forecasts {
+		dm.CapacityForecasts = append(dm.CapacityForecasts, ai.CapacityForecastSummary{
+			Metric: f.Metric, Verdict: f.Verdict, Points: f.Points, Current: f.Current,
+			Threshold: f.Threshold, SlopePerDay: f.SlopePerDay, DaysToThreshold: f.DaysToThreshold,
+			RangeDays: f.RangeDays, Assumptions: f.Assumptions, Uncertainty: f.Uncertainty, Causality: f.Causality,
+		})
+	}
+	for _, sh := range s.Shifts {
+		if len(dm.InfrastructureShifts) >= 12 {
+			break
+		}
+		dm.InfrastructureShifts = append(dm.InfrastructureShifts, ai.InfrastructureShiftSummary{
+			ResourceID: ai.SupervisionResourceID("cohort", sh.ResourceKey),
+			Kind:       sh.Kind, Before: sh.Before, After: sh.After, Description: sh.Description,
+		})
+	}
+	return dm
 }
 
 func operationResourceID(operationID string) string {
@@ -98,6 +256,7 @@ func buildDNSInventorySummary(store *storage.Store, now time.Time) *ai.DNSInvent
 	}
 	sum := &ai.DNSInventorySummary{ZoneCount: len(statuses), RecordCount: len(records)}
 	byZone := map[string]*ai.DNSZoneSummary{}
+	fromStatus := map[string]bool{}
 	for _, st := range statuses {
 		z := &ai.DNSZoneSummary{
 			Zone:                   st.Zone,
@@ -136,6 +295,7 @@ func buildDNSInventorySummary(store *storage.Store, now time.Time) *ai.DNSInvent
 			z.DiscoveryEvidenceFresh = now.Sub(st.LastSuccessAt) <= dnsDiscoveryFreshWindow
 		}
 		byZone[st.Zone] = z
+		fromStatus[st.Zone] = true
 	}
 	for _, r := range records {
 		z := byZone[r.Zone]
@@ -144,17 +304,21 @@ func buildDNSInventorySummary(store *storage.Store, now time.Time) *ai.DNSInvent
 			byZone[r.Zone] = z
 			sum.ZoneCount++
 		}
-		switch strings.ToUpper(r.RecordClass) {
-		case "A":
-			z.ACount++
-		case "AAAA":
-			z.AAAACount++
-		case "CNAME":
-			z.CNAMECount++
-		default:
-			z.OtherCount++
+		// Status rows already carry authoritative counts; record rows only fill gaps so
+		// the same record is never counted twice.
+		if !fromStatus[r.Zone] {
+			switch strings.ToUpper(r.RecordClass) {
+			case "A":
+				z.ACount++
+			case "AAAA":
+				z.AAAACount++
+			case "CNAME":
+				z.CNAMECount++
+			default:
+				z.OtherCount++
+			}
+			z.TotalRecords++
 		}
-		z.TotalRecords++
 		if r.Stale {
 			sum.StaleCount++
 		}
@@ -168,14 +332,17 @@ func buildDNSInventorySummary(store *storage.Store, now time.Time) *ai.DNSInvent
 			sum.MatchedCount++
 		}
 	}
+	zones := make([]ai.DNSZoneSummary, 0, len(byZone))
 	for _, z := range byZone {
 		sum.UnmatchedCount += z.UnmatchedCount
 		sum.AmbiguousCount += z.AmbiguousCount
-		sum.Zones = append(sum.Zones, *z)
-		if len(sum.Zones) >= 16 {
-			break
-		}
+		zones = append(zones, *z)
 	}
+	sort.Slice(zones, func(i, j int) bool { return zones[i].Zone < zones[j].Zone })
+	if len(zones) > 16 {
+		zones = zones[:16]
+	}
+	sum.Zones = zones
 	return sum
 }
 
@@ -271,7 +438,7 @@ func buildIncidentHistory(store *storage.Store, now time.Time) []ai.IncidentHist
 func buildChangeHistory(store *storage.Store) ([]ai.ChangeOutcomeSummary, []ai.RollbackHistorySummary) {
 	ops, err := store.ListAutomationOperations("", 10)
 	if err != nil {
-		return nil, nil
+		ops = nil
 	}
 	var changes []ai.ChangeOutcomeSummary
 	var rollbacks []ai.RollbackHistorySummary
@@ -301,7 +468,43 @@ func buildChangeHistory(store *storage.Store) ([]ai.ChangeOutcomeSummary, []ai.R
 			})
 		}
 	}
+	// Panel-side remediation history is equally relevant to "what happened last time".
+	if rems, rerr := store.Operations(10); rerr == nil {
+		for _, op := range rems {
+			if op.OperationID == "" {
+				continue
+			}
+			changes = append(changes, ai.ChangeOutcomeSummary{
+				OperationRef:     operationResourceID(op.OperationID),
+				ActionType:       ai.Redact(op.Action),
+				Status:           op.State,
+				Verified:         op.State == storage.StateApplied && !op.VerifiedAt.IsZero(),
+				RollbackRequired: remediationRollbackRequired(op.State),
+				At:               op.UpdatedAt,
+			})
+			if !op.RollbackVerifiedAt.IsZero() || op.State == storage.StateRolledBack ||
+				op.State == storage.StateRollbackFailed || op.State == storage.StateManualInterventionNeeded {
+				rollbacks = append(rollbacks, ai.RollbackHistorySummary{
+					OperationRef: operationResourceID(op.OperationID),
+					ActionType:   ai.Redact(op.Action),
+					Status:       op.State,
+					Verified:     !op.RollbackVerifiedAt.IsZero(),
+					At:           op.UpdatedAt,
+				})
+			}
+		}
+	}
 	return changes, rollbacks
+}
+
+func remediationRollbackRequired(state string) bool {
+	switch state {
+	case storage.StateVerificationFailed, storage.StateConflictDetected,
+		storage.StateRollbackFailed, storage.StateManualInterventionNeeded, storage.StateOutcomeUnknown:
+		return true
+	default:
+		return false
+	}
 }
 
 func rollbackRequiredStatus(status string) bool {
@@ -389,7 +592,7 @@ func buildProtectionStatus(store *storage.Store) []ai.ProtectionStatusSummary {
 	return out
 }
 
-func buildSupervisionEvidence(store *storage.Store, in *ai.Input, now time.Time) []ai.EvidenceItem {
+func buildSupervisionEvidence(store *storage.Store, in *ai.Input, now time.Time, decisions []storage.DecisionMemoryRecord) []ai.EvidenceItem {
 	seen := map[string]bool{}
 	var out []ai.EvidenceItem
 	add := func(id, kind string, observedAt time.Time, fresh bool) {
@@ -409,7 +612,10 @@ func buildSupervisionEvidence(store *storage.Store, in *ai.Input, now time.Time)
 
 	if incs, err := store.ListServiceIncidents("", supervisionIncidentHistoryMax); err == nil {
 		for _, inc := range incs {
-			fresh := inc.EvidenceExpiresAt.IsZero() || !now.After(inc.EvidenceExpiresAt)
+			fresh := !inc.EvidenceExpiresAt.IsZero() && !now.After(inc.EvidenceExpiresAt)
+			if inc.EvidenceExpiresAt.IsZero() {
+				fresh = !inc.LastObservedAt.IsZero() && now.Sub(inc.LastObservedAt) <= 5*time.Minute
+			}
 			for _, ref := range inc.EvidenceRefs {
 				add(ai.OpaqueEvidenceID(ai.EvidenceKindIncident, inc.IncidentID+"|"+ref), ai.EvidenceKindIncident, inc.LastObservedAt, fresh)
 			}
@@ -444,6 +650,19 @@ func buildSupervisionEvidence(store *storage.Store, in *ai.Input, now time.Time)
 			}
 			fresh := !at.IsZero() && now.Sub(at) <= operationEvidenceFreshWindow
 			add(ai.OpaqueEvidenceID(ai.EvidenceKindOperation, op.OperationID), ai.EvidenceKindOperation, at, fresh)
+		}
+	}
+	// Decision-memory evidence carries the verified/unverified outcome so the diagnosis
+	// validator can demand that remediation recommendations cite prior verified results.
+	for _, rec := range decisions {
+		eff := learning.EvaluateDecision(rec)
+		fresh := !rec.DecidedAt.IsZero() && now.Sub(rec.DecidedAt) <= 90*24*time.Hour
+		id := ai.OpaqueEvidenceID(ai.EvidenceKindDecision, rec.DecisionID)
+		before := len(out)
+		add(id, ai.EvidenceKindDecision, rec.DecidedAt, fresh)
+		if len(out) > before {
+			out[len(out)-1].Verified = eff.Verified
+			out[len(out)-1].Outcome = eff.Outcome
 		}
 	}
 	return out

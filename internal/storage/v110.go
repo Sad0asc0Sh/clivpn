@@ -1000,7 +1000,7 @@ func (s *Store) PruneAIReports(keepPerKind int) error {
 	if keepPerKind <= 0 {
 		keepPerKind = 30
 	}
-	kinds := []string{"on_demand", "daily_digest", "incident"}
+	kinds := []string{"on_demand", "daily_digest", "incident", "incident_supervision"}
 	for _, k := range kinds {
 		if _, err := s.db.Exec(`DELETE FROM ai_reports WHERE kind=? AND id NOT IN (
 			SELECT id FROM ai_reports WHERE kind=? ORDER BY ts DESC, id DESC LIMIT ?

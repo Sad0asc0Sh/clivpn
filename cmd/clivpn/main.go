@@ -30,7 +30,7 @@ import (
 	"clivpn/internal/tui"
 )
 
-var version = "v1.10.0"
+var version = "v1.11.1"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -132,6 +132,8 @@ func main() {
 		exitOnErr(showAlerts(os.Stdout, cfgPath, *demo, *limit))
 	case "ai-analyze":
 		exitOnErr(aiAnalyze(os.Stdout, cfgPath, *demo))
+	case "learning":
+		exitOnErr(runLearningCLI(os.Stdout, os.Args[2:]))
 	case "doctor":
 		exitOnErr(runDoctor(os.Stdout, cfgPath, *demo))
 	case "update":
@@ -215,6 +217,7 @@ Usage:
   clivpn inventory <subcmd>                status|sync|drift|inbounds|inbound --node N --id ID|graph [--json]|unmatched
   clivpn dns <subcmd>                      discover|inventory|status|endpoints|records|verify|register-endpoint
   clivpn ai-analyze                        Advisory AI review with offline deterministic fallback
+  clivpn learning <subcmd>                 summary|decisions|trends|forecast|sync [--json]
   clivpn remediate <subcmd>                plan|apply|rollback|history|pause|resume|status|reconcile
   clivpn aio|benchmark|agent|endpoint|experiment|capability|profile|lab <subcmd> [flags]
   clivpn menu [--demo]                     Interactive terminal menu

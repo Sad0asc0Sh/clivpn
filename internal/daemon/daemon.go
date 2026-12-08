@@ -31,6 +31,7 @@ import (
 	"clivpn/internal/dashboard"
 	"clivpn/internal/doctor"
 	"clivpn/internal/geoip"
+	"clivpn/internal/learning"
 	"clivpn/internal/lifecycle"
 	"clivpn/internal/mcp"
 	"clivpn/internal/notify"
@@ -575,6 +576,8 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	defer pruneTick.Stop()
 	analyzeTick := time.NewTicker(5 * time.Minute)
 	defer analyzeTick.Stop()
+	learnTick := time.NewTicker(10 * time.Minute)
+	defer learnTick.Stop()
 	digestCheckTick := time.NewTicker(time.Hour)
 	defer digestCheckTick.Stop()
 	updateTick := time.NewTicker(24 * time.Hour)
@@ -598,6 +601,11 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		_ = store.PruneMilestone6(cfg.Automation.RetentionDays, time.Now().UTC())
 	}
 	_ = store.PruneAIReports(30)
+	// Decision memory is an idempotent projection of the authoritative ledgers; syncing it
+	// at startup makes historical context available immediately after a restart.
+	if _, lerr := learning.SyncDecisionMemory(store, cfg.Objective(), time.Now().UTC()); lerr == nil {
+		_ = store.PruneDecisionMemory(5000)
+	}
 
 	probeInterval := time.Duration(cfg.Automation.ProbeIntervalSeconds) * time.Second
 	if probeInterval <= 0 {
@@ -612,7 +620,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	outboxTick := time.NewTicker(outboxInterval)
 	defer outboxTick.Stop()
 
-	var autoBusy, outboxBusy, analyzeBusy, digestBusy, syncBusy, dnsSyncBusy, healthBusy, capBusy atomic.Bool
+	var autoBusy, outboxBusy, analyzeBusy, digestBusy, syncBusy, dnsSyncBusy, healthBusy, capBusy, learnBusy atomic.Bool
 
 	for {
 		select {
@@ -647,6 +655,16 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 				go func() {
 					defer analyzeBusy.Store(false)
 					RunAnalysisWithEvents(store, az, notifier, rt)
+				}()
+			}
+		case <-learnTick.C:
+			if learnBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer learnBusy.Store(false)
+					if _, lerr := learning.SyncDecisionMemory(store, cfg.Objective(), time.Now().UTC()); lerr != nil {
+						fmt.Fprintf(os.Stderr, "decision memory sync: %s\n", orchestration.RedactString(lerr.Error()))
+					}
+					_ = store.PruneDecisionMemory(5000)
 				}()
 			}
 		case <-digestCheckTick.C:

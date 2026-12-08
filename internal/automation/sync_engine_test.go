@@ -75,7 +75,7 @@ type phase3MockPanelState struct {
 	eventCursor string
 }
 
-func newPhase3MockPanel(t *testing.T, state *phase3MockPanelState) *httptest.Server {
+func newPhase3MockPanel(t testing.TB, state *phase3MockPanelState) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {

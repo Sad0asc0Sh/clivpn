@@ -184,6 +184,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	// The database holds node credentials, audit events, and AI reports. Restrict it to
+	// the service account; SQLite creates WAL/SHM sidecars with the same mode. Best effort
+	// because Windows only models the read-only attribute and some filesystems reject chmod.
+	_ = os.Chmod(path, 0o600)
 	return &Store{db: db}, nil
 }
 
@@ -248,6 +252,9 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	if err := migrateOrchestrationPhase6(db); err != nil {
+		return err
+	}
+	if err := migrateDecisionMemory(db); err != nil {
 		return err
 	}
 	return migrateV110(db)
