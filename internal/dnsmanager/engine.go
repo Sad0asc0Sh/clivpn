@@ -19,6 +19,7 @@ import (
 // EngineConfig configures the isolated transactional DNS recovery engine.
 type EngineConfig struct {
 	Enabled                    bool
+	ProviderName               string
 	AllowedZones               []string
 	ManagedRecordOwner         string
 	SnapshotKeyPath            string
@@ -86,6 +87,18 @@ func NewEngine(
 
 // Provider returns the active DNS provider (may be nil when disabled).
 func (e *Engine) Provider() Provider { return e.provider }
+
+// DiscoverInventory runs read-only DNS inventory discovery for configured allowed zones
+// without altering remote DNS records, comments, TTLs, proxy settings, or ownership metadata.
+func (e *Engine) DiscoverInventory(ctx context.Context, opts DiscoveryOptions) (DiscoveryReport, error) {
+	if e == nil {
+		return DiscoveryReport{}, errors.New("dns engine is nil")
+	}
+	if opts.Now == nil {
+		opts.Now = e.now
+	}
+	return DiscoverInventory(ctx, e.store, e.provider, e.cfg, opts)
+}
 
 // Paused reports whether the engine currently refuses recovery mutations through the shared
 // pause reader: the persistent operator pause controls or the emergency stop.

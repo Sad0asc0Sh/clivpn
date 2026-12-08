@@ -32,6 +32,7 @@ type ReconcileDeps struct {
 // ReconcileSummary captures what routine startup reconciliation verified or healed.
 type ReconcileSummary struct {
 	MigratedLegacyTokens  int      `json:"migrated_legacy_tokens"`
+	RecoveredInFlightSync int64    `json:"recovered_inflight_sync"`
 	RecoveredOutbox       int64    `json:"recovered_outbox"`
 	RecoveredLabJobs      int64    `json:"recovered_lab_jobs"`
 	SyncedMode            bool     `json:"synced_mode"`
@@ -93,7 +94,10 @@ func RunStartupReconciliation(
 		sum.MigratedLegacyTokens = n
 	}
 
-	// 2. Safely recover interrupted outbox dispatches and lab jobs.
+	// 2. Recover interrupted in-flight infrastructure syncs, outbox dispatches, and lab jobs.
+	if n, serr := store.MarkInFlightInfraSyncsInterrupted(now); serr == nil {
+		sum.RecoveredInFlightSync = n
+	}
 	if cfg.N8N.Enabled {
 		if n, rerr := store.RecoverStuckOutbox(now, 5*time.Minute); rerr == nil {
 			sum.RecoveredOutbox = n
@@ -177,8 +181,8 @@ func RunStartupReconciliation(
 	}
 
 	// 7. Record truthful maintenance event.
-	summaryText := fmt.Sprintf("startup reconcile: migrated=%d outbox=%d lab=%d workflows_reconciled=%v swept=%d",
-		sum.MigratedLegacyTokens, sum.RecoveredOutbox, sum.RecoveredLabJobs, sum.WorkflowsReconciled, sum.SweptNodes)
+	summaryText := fmt.Sprintf("startup reconcile: migrated=%d inflight_sync=%d outbox=%d lab=%d workflows_reconciled=%v swept=%d",
+		sum.MigratedLegacyTokens, sum.RecoveredInFlightSync, sum.RecoveredOutbox, sum.RecoveredLabJobs, sum.WorkflowsReconciled, sum.SweptNodes)
 	_ = store.RecordMaintenanceEvent(storage.MaintenanceEventRecord{
 		Timestamp: now,
 		Kind:      "startup_reconcile",

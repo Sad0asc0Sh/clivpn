@@ -68,29 +68,35 @@ type RouteKey struct {
 
 // BucketSnapshot is one flushed 1-minute route bucket.
 type BucketSnapshot struct {
-	Route            RouteKey  `json:"route"`
-	WindowStart      time.Time `json:"window_start"`
-	Attempts         int       `json:"total_attempts"`
-	HandshakeOK      int       `json:"handshake_ok"`
-	HandshakeFail    int       `json:"handshake_fail"`
-	EarlyDrops       int       `json:"early_drops"`
-	P50              float64   `json:"rtt_ms_p50"`
-	P95              float64   `json:"rtt_ms_p95"`
-	Samples          []float64 `json:"rtt_samples"`
-	DataPkts         int       `json:"data_pkts"`
-	RetransPkts      int       `json:"retrans_pkts"`
-	ActiveFlows      int       `json:"active_flows"`
-	ThrottledFlows   int       `json:"throttled_flows"`
-	GoodputKBps      float64   `json:"goodput_kbps"`
-	UpDataPkts       int       `json:"up_data_pkts"`
-	UpRetransPkts    int       `json:"up_retrans_pkts"`
-	UpThrottledFlows int       `json:"up_throttled_flows"`
-	UpGoodputKBps    float64   `json:"up_goodput_kbps"`
+	Route               RouteKey  `json:"route"`
+	WindowStart         time.Time `json:"window_start"`
+	Attempts            int       `json:"total_attempts"`
+	HandshakeOK         int       `json:"handshake_ok"`
+	HandshakeFail       int       `json:"handshake_fail"`
+	EarlyDrops          int       `json:"early_drops"`
+	P50                 float64   `json:"rtt_ms_p50"`
+	P95                 float64   `json:"rtt_ms_p95"`
+	Samples             []float64 `json:"rtt_samples"`
+	HandshakeSamples    []float64 `json:"handshake_samples,omitempty"`
+	SessionDurations    []float64 `json:"session_durations_s,omitempty"`
+	PeakConcurrentConns *int      `json:"peak_concurrent_conns,omitempty"`
+	DataPkts            int       `json:"data_pkts"`
+	RetransPkts         int       `json:"retrans_pkts"`
+	ActiveFlows         int       `json:"active_flows"`
+	ThrottledFlows      int       `json:"throttled_flows"`
+	GoodputKBps         float64   `json:"goodput_kbps"`
+	UpDataPkts          int       `json:"up_data_pkts"`
+	UpRetransPkts       int       `json:"up_retrans_pkts"`
+	UpThrottledFlows    int       `json:"up_throttled_flows"`
+	UpGoodputKBps       float64   `json:"up_goodput_kbps"`
 }
 
 type bucket struct {
 	attempts, ok, fail, early   int
 	samples                     []float64
+	handshakeSamples            []float64
+	sessionDurations            []float64
+	peakConcurrent              int
 	dataPkts, retransPkts       int
 	activeFlows, throttledFlows int
 	goodputSamples              []float64
@@ -245,6 +251,8 @@ type flow struct {
 	upBurstBytes         int
 	upSustainedBytes     int
 	flowRecorded         bool
+	countedConcurrent    bool
+	sessionRecorded      bool
 }
 
 // FlowTracker is the passive per-flow state machine. All timestamps come
@@ -256,6 +264,7 @@ type FlowTracker struct {
 	probes          *ProbeDetector
 	flows           map[flowKey]*flow
 	buckets         map[RouteKey]*bucket
+	liveEst         map[RouteKey]int
 	windowStart     time.Time
 	targetCountries []string
 	includeAll      bool
@@ -270,10 +279,22 @@ func NewFlowTracker(metas []InboundMeta, resolve func(string) geoip.Info, probes
 		probes:     probes,
 		flows:      make(map[flowKey]*flow),
 		buckets:    make(map[RouteKey]*bucket),
+		liveEst:    make(map[RouteKey]int),
 		includeAll: true,
 	}
 	ft.UpdateInbounds(metas)
 	return ft
+}
+
+// ConcurrentConns returns the count of currently established non-filtered flows.
+func (ft *FlowTracker) ConcurrentConns() int {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	total := 0
+	for _, c := range ft.liveEst {
+		total += c
+	}
+	return total
 }
 
 // SetCountryFilter configures target countries for ISP matrix isolation.
@@ -369,6 +390,7 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 		case p.Proto == ProtoTCP && p.Flags&SYN != 0 && p.Flags&ACK == 0:
 			if f != nil && (f.finSeen || now.Sub(f.lastSeen) >= 2*time.Second) {
 				ft.finalizeFlow(f)
+				ft.releaseFlow(f, now)
 				delete(ft.flows, key)
 				if f.filtered {
 					ft.filteredCount--
@@ -413,6 +435,7 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 			}
 		case p.Proto == ProtoTCP && p.Flags&RST != 0:
 			ft.terminate(f, route, now, true)
+			ft.releaseFlow(f, now)
 			delete(ft.flows, key)
 			return
 		case p.Proto == ProtoTCP && p.Flags&ACK != 0:
@@ -446,6 +469,7 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 			}
 		case p.Proto == ProtoTCP && p.Flags&RST != 0:
 			ft.terminate(f, route, now, true)
+			ft.releaseFlow(f, now)
 			delete(ft.flows, key)
 			return
 		case p.TLSHandshakeType == 2 || p.TLSContentType == 23:
@@ -627,10 +651,54 @@ func (ft *FlowTracker) handleFilteredPacket(key flowKey, f *flow, p *Packet, met
 }
 
 func (ft *FlowTracker) complete(f *flow, route RouteKey, now time.Time) {
+	wasEstablished := f.state == stEstablished
 	f.state = stEstablished
 	f.estTime = now
-	ft.bucketFor(route).ok++
+	b := ft.bucketFor(route)
+	b.ok++
+	if !f.synTime.IsZero() && now.After(f.synTime) {
+		if hsMs := now.Sub(f.synTime).Seconds() * 1000; hsMs >= 0 && hsMs <= float64(HandshakeTimeout/time.Millisecond) && len(b.handshakeSamples) < 1024 {
+			b.handshakeSamples = append(b.handshakeSamples, hsMs)
+		}
+	}
+	if !wasEstablished && !f.filtered && !f.countedConcurrent {
+		f.countedConcurrent = true
+		ft.liveEst[route]++
+		if ft.liveEst[route] > b.peakConcurrent {
+			b.peakConcurrent = ft.liveEst[route]
+		}
+	}
 	ft.probes.ObserveHandshakeOK(route.InboundID, now)
+}
+
+func (ft *FlowTracker) releaseFlow(f *flow, now time.Time) {
+	if f == nil || f.filtered {
+		return
+	}
+	if f.state == stEstablished && !f.estTime.IsZero() && !f.sessionRecorded {
+		endAt := f.lastSeen
+		if endAt.Before(now) && now.Sub(endAt) < FlowTTL {
+			endAt = now
+		}
+		if !endAt.Before(f.estTime) {
+			durSec := endAt.Sub(f.estTime).Seconds()
+			if durSec >= 0 {
+				b := ft.bucketFor(f.route)
+				if len(b.sessionDurations) < 1024 {
+					b.sessionDurations = append(b.sessionDurations, durSec)
+				}
+			}
+		}
+		f.sessionRecorded = true
+	}
+	if f.countedConcurrent {
+		f.countedConcurrent = false
+		if ft.liveEst[f.route] > 1 {
+			ft.liveEst[f.route]--
+		} else {
+			delete(ft.liveEst, f.route)
+		}
+	}
 }
 
 func (ft *FlowTracker) terminate(f *flow, route RouteKey, now time.Time, rst bool) {
@@ -791,22 +859,39 @@ func (ft *FlowTracker) Flush(now time.Time) ([]BucketSnapshot, []ProbeEvent) {
 		return nil, ft.probes.DrainEvents()
 	}
 
+	for rk, cnt := range ft.liveEst {
+		if cnt > 0 {
+			b := ft.bucketFor(rk)
+			if cnt > b.peakConcurrent {
+				b.peakConcurrent = cnt
+			}
+		}
+	}
+
 	out := make([]BucketSnapshot, 0, len(ft.buckets))
 	for route, b := range ft.buckets {
+		peak := b.peakConcurrent
+		if cur := ft.liveEst[route]; cur > peak {
+			peak = cur
+		}
+		peakPtr := &peak
 		out = append(out, BucketSnapshot{
 			Route: route, WindowStart: ft.windowStart,
 			Attempts: b.attempts, HandshakeOK: b.ok, HandshakeFail: b.fail, EarlyDrops: b.early,
 			P50: stats.Percentile(b.samples, 50), P95: stats.Percentile(b.samples, 95),
-			Samples:          b.samples,
-			DataPkts:         b.dataPkts,
-			RetransPkts:      b.retransPkts,
-			ActiveFlows:      b.activeFlows,
-			ThrottledFlows:   b.throttledFlows,
-			GoodputKBps:      stats.Percentile(b.goodputSamples, 50),
-			UpDataPkts:       b.upDataPkts,
-			UpRetransPkts:    b.upRetransPkts,
-			UpThrottledFlows: b.upThrottledFlows,
-			UpGoodputKBps:    stats.Percentile(b.upGoodputSamples, 50),
+			Samples:             b.samples,
+			HandshakeSamples:    b.handshakeSamples,
+			SessionDurations:    b.sessionDurations,
+			PeakConcurrentConns: peakPtr,
+			DataPkts:            b.dataPkts,
+			RetransPkts:         b.retransPkts,
+			ActiveFlows:         b.activeFlows,
+			ThrottledFlows:      b.throttledFlows,
+			GoodputKBps:         stats.Percentile(b.goodputSamples, 50),
+			UpDataPkts:          b.upDataPkts,
+			UpRetransPkts:       b.upRetransPkts,
+			UpThrottledFlows:    b.upThrottledFlows,
+			UpGoodputKBps:       stats.Percentile(b.upGoodputSamples, 50),
 		})
 	}
 	ft.buckets = make(map[RouteKey]*bucket)
@@ -862,6 +947,7 @@ func (ft *FlowTracker) sweep(now time.Time) {
 			}
 		}
 		if idle > FlowTTL {
+			ft.releaseFlow(f, now)
 			delete(ft.flows, key)
 		}
 	}

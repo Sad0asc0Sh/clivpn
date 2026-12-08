@@ -63,6 +63,9 @@ func main() {
 	case "incidents":
 		exitOnErr(runIncidentsCLI(os.Stdout, os.Args[2:]))
 		return
+	case "inventory":
+		exitOnErr(runInventoryCLI(os.Stdout, os.Args[2:]))
+		return
 	case "dns":
 		exitOnErr(runDNSCLI(os.Stdout, os.Args[2:]))
 		return
@@ -209,7 +212,8 @@ Usage:
   clivpn automation <subcmd>               status|mode|pause|resume|emergency-stop|protect-inbound|freeze|unfreeze|approve|reject|rollback|reconcile|eval
   clivpn n8n <subcmd>                      setup [--deploy --yes|--install]|status|validate|workflows|outbox
   clivpn incidents <subcmd>                list|show|report [--json]
-  clivpn dns <subcmd>                      status|endpoints|records|verify|register-endpoint
+  clivpn inventory <subcmd>                status|sync|drift|inbounds|inbound --node N --id ID|graph [--json]|unmatched
+  clivpn dns <subcmd>                      discover|inventory|status|endpoints|records|verify|register-endpoint
   clivpn ai-analyze                        Advisory AI review with offline deterministic fallback
   clivpn remediate <subcmd>                plan|apply|rollback|history|pause|resume|status|reconcile
   clivpn aio|benchmark|agent|endpoint|experiment|capability|profile|lab <subcmd> [flags]

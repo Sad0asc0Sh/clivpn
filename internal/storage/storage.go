@@ -18,30 +18,33 @@ import (
 // Bucket is the storage-side 1-minute bucket received from a collector
 // (local or remote). Route fields contain geo attributes only.
 type Bucket struct {
-	NodeID           string    `json:"node_id"`
-	InboundID        int       `json:"inbound_id"`
-	Port             uint16    `json:"port"`
-	Protocol         string    `json:"protocol"`
-	Transport        string    `json:"transport"`
-	Security         string    `json:"security,omitempty"`
-	ASN              uint      `json:"asn"`
-	ISP              string    `json:"isp"`
-	Province         string    `json:"province"`
-	WindowStart      time.Time `json:"window_start"`
-	Attempts         int       `json:"total_attempts"`
-	OK               int       `json:"handshake_ok"`
-	Fail             int       `json:"handshake_fail"`
-	EarlyDrops       int       `json:"early_drops"`
-	Samples          []float64 `json:"rtt_samples"`
-	DataPkts         int       `json:"data_pkts,omitempty"`
-	RetransPkts      int       `json:"retrans_pkts,omitempty"`
-	ActiveFlows      int       `json:"active_flows,omitempty"`
-	ThrottledFlows   int       `json:"throttled_flows,omitempty"`
-	GoodputKBps      float64   `json:"goodput_kbps,omitempty"`
-	UpDataPkts       int       `json:"up_data_pkts,omitempty"`
-	UpRetransPkts    int       `json:"up_retrans_pkts,omitempty"`
-	UpThrottledFlows int       `json:"up_throttled_flows,omitempty"`
-	UpGoodputKBps    float64   `json:"up_goodput_kbps,omitempty"`
+	NodeID              string    `json:"node_id"`
+	InboundID           int       `json:"inbound_id"`
+	Port                uint16    `json:"port"`
+	Protocol            string    `json:"protocol"`
+	Transport           string    `json:"transport"`
+	Security            string    `json:"security,omitempty"`
+	ASN                 uint      `json:"asn"`
+	ISP                 string    `json:"isp"`
+	Province            string    `json:"province"`
+	WindowStart         time.Time `json:"window_start"`
+	Attempts            int       `json:"total_attempts"`
+	OK                  int       `json:"handshake_ok"`
+	Fail                int       `json:"handshake_fail"`
+	EarlyDrops          int       `json:"early_drops"`
+	Samples             []float64 `json:"rtt_samples"`
+	HandshakeSamples    []float64 `json:"handshake_samples,omitempty"`
+	SessionDurations    []float64 `json:"session_durations_s,omitempty"`
+	PeakConcurrentConns *int      `json:"peak_concurrent_conns,omitempty"`
+	DataPkts            int       `json:"data_pkts,omitempty"`
+	RetransPkts         int       `json:"retrans_pkts,omitempty"`
+	ActiveFlows         int       `json:"active_flows,omitempty"`
+	ThrottledFlows      int       `json:"throttled_flows,omitempty"`
+	GoodputKBps         float64   `json:"goodput_kbps,omitempty"`
+	UpDataPkts          int       `json:"up_data_pkts,omitempty"`
+	UpRetransPkts       int       `json:"up_retrans_pkts,omitempty"`
+	UpThrottledFlows    int       `json:"up_throttled_flows,omitempty"`
+	UpGoodputKBps       float64   `json:"up_goodput_kbps,omitempty"`
 }
 
 // ProbeEvent mirrors collector.ProbeEvent for ingestion/storage.
@@ -201,6 +204,11 @@ func migrate(db *sql.DB) error {
 		{name: "up_retrans_pkts", ddl: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "up_throttled_flows", ddl: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "up_goodput_kbps", ddl: "REAL NOT NULL DEFAULT 0"},
+		{name: "handshake_samples", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "handshake_p50", ddl: "REAL NOT NULL DEFAULT 0"},
+		{name: "handshake_p95", ddl: "REAL NOT NULL DEFAULT 0"},
+		{name: "session_durations", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "peak_concurrent_conns", ddl: "INTEGER NOT NULL DEFAULT -1"},
 	}); err != nil {
 		return err
 	}
@@ -224,7 +232,22 @@ func migrate(db *sql.DB) error {
 	if err := migrateMilestone5(db); err != nil {
 		return err
 	}
+	if err := migrateDNSInventory(db); err != nil {
+		return err
+	}
+	if err := migrateInfraInventory(db); err != nil {
+		return err
+	}
+	if err := migrateInfraSync(db); err != nil {
+		return err
+	}
 	if err := migrateMilestone6(db); err != nil {
+		return err
+	}
+	if err := migratePerfTelemetry(db); err != nil {
+		return err
+	}
+	if err := migrateOrchestrationPhase6(db); err != nil {
 		return err
 	}
 	return migrateV110(db)
@@ -253,6 +276,13 @@ func migrateRemediation(db *sql.DB) error {
 		{name: "error_code", ddl: "TEXT"},
 		{name: "error_detail", ddl: "TEXT"},
 		{name: "attempt_count", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "lifecycle_stage", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "impact_json", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "port_plan_json", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "authorization_ref", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "lab_run_id", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "service_health_verified_at", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "service_health_status", ddl: "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
 	}
@@ -279,6 +309,12 @@ func migrateRemediation(db *sql.DB) error {
 		operation_id TEXT NOT NULL, from_state TEXT, to_state TEXT NOT NULL,
 		at INTEGER NOT NULL, reason TEXT, detail TEXT
 	)`); err != nil {
+		return err
+	}
+	if err := ensureColumns(db, "remediation_transitions", []colDef{
+		{name: "from_stage", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "to_stage", ddl: "TEXT NOT NULL DEFAULT ''"},
+	}); err != nil {
 		return err
 	}
 	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_transitions_operation
@@ -333,12 +369,14 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 	defer tx.Rollback()
 	for _, b := range buckets {
 		w := b.WindowStart.Truncate(5 * time.Minute).Unix()
-		var existing sql.NullString
+		var existing, existingHS, existingDur sql.NullString
 		var oldSec string
 		var a, ok, f, e, oldData, oldRetrans, oldActive, oldThrottled int
 		var oldUpData, oldUpRetrans, oldUpThrottled int
+		var oldPeak int = -1
 		var oldGoodput, oldUpGoodput float64
 		err := tx.QueryRow(`SELECT attempts, handshake_ok, handshake_fail, early_drops, rtt_samples,
+			COALESCE(handshake_samples,''), COALESCE(session_durations,''), COALESCE(peak_concurrent_conns,-1),
 			COALESCE(security,''), COALESCE(data_pkts,0), COALESCE(retrans_pkts,0),
 			COALESCE(active_flows,0), COALESCE(throttled_flows,0), COALESCE(goodput_kbps,0),
 			COALESCE(up_data_pkts,0), COALESCE(up_retrans_pkts,0),
@@ -346,7 +384,8 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			FROM route_metrics_5m WHERE window_start=? AND node_id=? AND inbound_id=? AND port=?
 			AND protocol=? AND transport=? AND asn=? AND isp=? AND province=?`,
 			w, b.NodeID, b.InboundID, b.Port, b.Protocol, b.Transport, b.ASN, b.ISP, b.Province).
-			Scan(&a, &ok, &f, &e, &existing, &oldSec, &oldData, &oldRetrans, &oldActive, &oldThrottled, &oldGoodput,
+			Scan(&a, &ok, &f, &e, &existing, &existingHS, &existingDur, &oldPeak,
+				&oldSec, &oldData, &oldRetrans, &oldActive, &oldThrottled, &oldGoodput,
 				&oldUpData, &oldUpRetrans, &oldUpThrottled, &oldUpGoodput)
 		if err != nil && err != sql.ErrNoRows {
 			return err
@@ -362,6 +401,46 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			samples = samples[len(samples)-maxSamples:]
 		}
 		sb, _ := json.Marshal(samples)
+
+		hsSamples := append([]float64(nil), b.HandshakeSamples...)
+		if existingHS.Valid && existingHS.String != "" {
+			var old []float64
+			if json.Unmarshal([]byte(existingHS.String), &old) == nil {
+				hsSamples = append(old, hsSamples...)
+			}
+		}
+		if len(hsSamples) > maxSamples {
+			hsSamples = hsSamples[len(hsSamples)-maxSamples:]
+		}
+		var hsJSON string
+		if len(hsSamples) > 0 {
+			hb, _ := json.Marshal(hsSamples)
+			hsJSON = string(hb)
+		}
+
+		durSamples := append([]float64(nil), b.SessionDurations...)
+		if existingDur.Valid && existingDur.String != "" {
+			var old []float64
+			if json.Unmarshal([]byte(existingDur.String), &old) == nil {
+				durSamples = append(old, durSamples...)
+			}
+		}
+		if len(durSamples) > maxSamples {
+			durSamples = durSamples[len(durSamples)-maxSamples:]
+		}
+		var durJSON string
+		if len(durSamples) > 0 {
+			db, _ := json.Marshal(durSamples)
+			durJSON = string(db)
+		}
+
+		peak := oldPeak
+		if b.PeakConcurrentConns != nil && *b.PeakConcurrentConns >= 0 {
+			if peak < 0 || *b.PeakConcurrentConns > peak {
+				peak = *b.PeakConcurrentConns
+			}
+		}
+
 		sec := oldSec
 		if b.Security != "" {
 			sec = b.Security
@@ -371,13 +450,16 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 		_, err = tx.Exec(`INSERT INTO route_metrics_5m
 			(window_start,node_id,inbound_id,port,protocol,transport,asn,isp,province,
 			 attempts,handshake_ok,handshake_fail,early_drops,rtt_samples,rtt_p50,rtt_p95,
+			 handshake_samples,handshake_p50,handshake_p95,session_durations,peak_concurrent_conns,
 			 security,data_pkts,retrans_pkts,active_flows,throttled_flows,goodput_kbps,
 			 up_data_pkts,up_retrans_pkts,up_throttled_flows,up_goodput_kbps)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT DO UPDATE SET
 			 attempts=excluded.attempts, handshake_ok=excluded.handshake_ok,
 			 handshake_fail=excluded.handshake_fail, early_drops=excluded.early_drops,
 			 rtt_samples=excluded.rtt_samples, rtt_p50=excluded.rtt_p50, rtt_p95=excluded.rtt_p95,
+			 handshake_samples=excluded.handshake_samples, handshake_p50=excluded.handshake_p50, handshake_p95=excluded.handshake_p95,
+			 session_durations=excluded.session_durations, peak_concurrent_conns=excluded.peak_concurrent_conns,
 			 security=excluded.security, data_pkts=excluded.data_pkts,
 			 retrans_pkts=excluded.retrans_pkts, active_flows=excluded.active_flows,
 			 throttled_flows=excluded.throttled_flows, goodput_kbps=excluded.goodput_kbps,
@@ -386,6 +468,8 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			w, b.NodeID, b.InboundID, b.Port, b.Protocol, b.Transport, b.ASN, b.ISP, b.Province,
 			a+b.Attempts, ok+b.OK, f+b.Fail, e+b.EarlyDrops, string(sb),
 			stats.Percentile(samples, 50), stats.Percentile(samples, 95),
+			hsJSON, stats.Percentile(hsSamples, 50), stats.Percentile(hsSamples, 95),
+			durJSON, peak,
 			sec, oldData+b.DataPkts, oldRetrans+b.RetransPkts,
 			oldActive+b.ActiveFlows, oldThrottled+b.ThrottledFlows, goodput,
 			oldUpData+b.UpDataPkts, oldUpRetrans+b.UpRetransPkts,
@@ -722,6 +806,9 @@ func (s *Store) Prune(retentionDays int) error {
 		return err
 	}
 	if _, err := s.db.Exec(`DELETE FROM probe_events WHERE ts<?`, cutoff); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM service_probe_samples WHERE observed_at<?`, cutoff); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`DELETE FROM alerts_log WHERE ts<?`, cutoff); err != nil {

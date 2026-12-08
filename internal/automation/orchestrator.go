@@ -648,6 +648,25 @@ func (o *Orchestrator) EvaluateObservations(
 			EventType:  "ai_incident_brief",
 			Summary:    fmt.Sprintf("incident brief source=%s fallback_reason=%s", adv.Source, adv.FallbackReason),
 		})
+		o.enqueueEvent(orchestration.EventEnvelope{
+			EventType:      orchestration.EventAIDiagnosticRequested,
+			CorrelationID:  inc.IncidentID,
+			OperationID:    inc.IncidentID,
+			Scope:          scopeForEndpoint(ep),
+			ConfigRevision: ep.ConfigRevision,
+			EvidenceRefs:   inc.EvidenceRefs,
+			Severity:       normalizeSeverityForEvent(inc.Severity),
+			Priority:       orchestration.PriorityNormal,
+			IdempotencyKey: fmt.Sprintf("ai-diag-%s-%s", inc.IncidentID, inc.Severity),
+			Payload: map[string]any{
+				"incident_id":     inc.IncidentID,
+				"service_id":      ep.ServiceID,
+				"category":        inc.Category,
+				"source":          adv.Source,
+				"fallback_reason": adv.FallbackReason,
+				"proposed_action": plan.ProposedAction,
+			},
+		})
 	} else {
 		inc.AISummary = prev.AISummary
 		brief := ai.DeterministicFallbackReport(input)
@@ -708,29 +727,37 @@ func (o *Orchestrator) EvaluateObservations(
 	res.Plan = &plan
 
 	// Notify n8n asynchronously/safely if enabled; outages never interrupt services.
-	if o.n8n != nil && o.cfg != nil && o.cfg.N8N.Enabled && !o.safety.IsN8NPaused() {
-		req := orchestration.WorkflowDispatchRequest{
-			OperationID:    inc.IncidentID,
-			WorkflowName:   orchestration.WorkflowIncidentNotification,
-			IdempotencyKey: "notify-" + inc.IncidentID,
-			IncidentID:     inc.IncidentID,
-			PlanID:         plan.PlanID,
-			ServiceID:      ep.ServiceID,
-			Payload: map[string]any{
-				"category":        inc.Category,
-				"severity":        inc.Severity,
-				"summary":         inc.Summary,
-				"proposed_action": plan.ProposedAction,
-				"policy_mode":     autoCfg.Mode,
-			},
-		}
-		if _, derr := o.n8n.DispatchWorkflow(ctx, req); derr != nil {
-			_, _ = o.n8n.EnqueueWorkflow(req)
-			res.N8NError = derr.Error()
-		} else {
-			res.N8NDispatched = true
-			res.N8NWorkflow = orchestration.WorkflowIncidentNotification
-		}
+	primaryEventType := orchestration.EventIncidentClassified
+	if strings.EqualFold(inc.Severity, "critical") {
+		primaryEventType = orchestration.EventCriticalIncidentEscalated
+	} else if inc.Category == CatResourceExhaustion {
+		primaryEventType = orchestration.EventServerCapacityAlert
+	}
+	incEnv := orchestration.EventEnvelope{
+		EventType:      primaryEventType,
+		CorrelationID:  inc.IncidentID,
+		OperationID:    inc.IncidentID,
+		Scope:          scopeForEndpoint(ep),
+		ConfigRevision: ep.ConfigRevision,
+		EvidenceRefs:   inc.EvidenceRefs,
+		Severity:       normalizeSeverityForEvent(inc.Severity),
+		Priority:       priorityForSeverity(inc.Severity),
+		IdempotencyKey: "notify-" + inc.IncidentID,
+		Payload: map[string]any{
+			"incident_id":     inc.IncidentID,
+			"plan_id":         plan.PlanID,
+			"category":        inc.Category,
+			"severity":        inc.Severity,
+			"summary":         inc.Summary,
+			"proposed_action": plan.ProposedAction,
+			"policy_mode":     autoCfg.Mode,
+		},
+	}
+	if dispatched, wfName, derr := o.dispatchEventEnvelope(ctx, incEnv); derr != nil {
+		res.N8NError = derr.Error()
+	} else if dispatched {
+		res.N8NDispatched = true
+		res.N8NWorkflow = wfName
 	}
 
 	// Only controlled_auto + eligible low-risk + passing safety guard triggers autonomous execution.
@@ -838,69 +865,80 @@ func (o *Orchestrator) ExecutePlan(ctx context.Context, planID, actor string) (s
 		return storage.AutomationOperationRecord{}, err
 	}
 
-	// Optional pre-execution n8n workflow orchestration (failures never block safe local recovery unless strict).
-	if o.n8n != nil && o.cfg != nil && o.cfg.N8N.Enabled && !o.safety.IsN8NPaused() {
-		req := orchestration.WorkflowDispatchRequest{
-			OperationID:    plan.PlanID,
-			WorkflowName:   orchestration.WorkflowAuthorizedDNSRecovery,
-			IdempotencyKey: "exec-" + plan.PlanID,
-			IncidentID:     plan.IncidentID,
-			PlanID:         plan.PlanID,
-			ServiceID:      plan.ServiceID,
-			Payload: map[string]any{
-				"authorized":         plan.Status == "approved" && plan.PolicyEligible,
-				"proposed_action":    plan.ProposedAction,
-				"target_hostname":    plan.TargetHostname,
-				"target_destination": plan.TargetDestination,
-				"approved_by":        plan.ApprovedBy,
-			},
-		}
-		if _, derr := o.n8n.DispatchWorkflow(ctx, req); derr != nil {
-			_, _ = o.n8n.EnqueueWorkflow(req)
+	var ep storage.ServiceEndpointRecord
+	if sep, serr := o.store.GetServiceEndpoint(plan.ServiceID); serr == nil {
+		ep = sep
+	} else {
+		ep = storage.ServiceEndpointRecord{
+			ServiceID:  plan.ServiceID,
+			DNSZone:    inc.IncidentID,
+			RecordName: plan.TargetHostname,
 		}
 	}
+
+	// Optional pre-execution n8n workflow orchestration (failures never block safe local recovery unless strict).
+	_, _, _ = o.dispatchEventEnvelope(ctx, orchestration.EventEnvelope{
+		EventType:      orchestration.EventDNSRecoveryAuthorized,
+		CorrelationID:  plan.IncidentID,
+		OperationID:    plan.PlanID,
+		Scope:          scopeForEndpoint(ep),
+		ConfigRevision: ep.ConfigRevision,
+		EvidenceRefs:   plan.EvidenceRefs,
+		Severity:       "warning",
+		Priority:       orchestration.PriorityUrgent,
+		IdempotencyKey: "exec-" + plan.PlanID,
+		Payload: map[string]any{
+			"incident_id":        plan.IncidentID,
+			"plan_id":            plan.PlanID,
+			"authorized":         plan.Status == "approved" && plan.PolicyEligible,
+			"proposed_action":    plan.ProposedAction,
+			"target_hostname":    plan.TargetHostname,
+			"target_destination": plan.TargetDestination,
+			"approved_by":        plan.ApprovedBy,
+		},
+	})
 
 	op, execErr := o.dns.ExecuteRecoveryPlan(ctx, plan, actor)
 
 	// Notify n8n verification or failure report workflow based on verified outcome.
-	if o.n8n != nil && o.cfg != nil && o.cfg.N8N.Enabled && !o.safety.IsN8NPaused() {
-		if execErr == nil && op.Status == storage.AutoStateRecovered {
-			req := orchestration.WorkflowDispatchRequest{
-				OperationID:    op.OperationID,
-				WorkflowName:   orchestration.WorkflowRecoveryVerification,
-				IdempotencyKey: "verify-" + op.OperationID,
-				IncidentID:     op.IncidentID,
-				PlanID:         op.PlanID,
-				ServiceID:      op.ServiceID,
-				Payload: map[string]any{
-					"record_name":        plan.TargetHostname,
-					"target_destination": plan.TargetDestination,
-					"dns_readback_ok":    op.DNSReadbackOK,
-					"service_health_ok":  op.ServiceHealthOK,
-				},
-			}
-			if _, derr := o.n8n.DispatchWorkflow(ctx, req); derr != nil {
-				_, _ = o.n8n.EnqueueWorkflow(req)
-			}
-		} else if op.OperationID != "" {
-			req := orchestration.WorkflowDispatchRequest{
-				OperationID:    op.OperationID,
-				WorkflowName:   orchestration.WorkflowRecoveryFailureReport,
-				IdempotencyKey: "failrep-" + op.OperationID,
-				IncidentID:     op.IncidentID,
-				PlanID:         op.PlanID,
-				ServiceID:      op.ServiceID,
-				Payload: map[string]any{
-					"outcome":           op.Status,
-					"error_code":        op.ErrorCode,
-					"error_detail":      op.ErrorDetail,
-					"rollback_verified": op.RollbackVerified,
-				},
-			}
-			if _, derr := o.n8n.DispatchWorkflow(ctx, req); derr != nil {
-				_, _ = o.n8n.EnqueueWorkflow(req)
-			}
-		}
+	if execErr == nil && op.Status == storage.AutoStateRecovered {
+		_, _, _ = o.dispatchEventEnvelope(ctx, orchestration.EventEnvelope{
+			EventType:      orchestration.EventRecoveryVerified,
+			CorrelationID:  op.IncidentID,
+			OperationID:    op.OperationID,
+			Scope:          scopeForEndpoint(ep),
+			ConfigRevision: ep.ConfigRevision,
+			Severity:       "info",
+			Priority:       orchestration.PriorityNormal,
+			IdempotencyKey: "verify-" + op.OperationID,
+			Payload: map[string]any{
+				"incident_id":        op.IncidentID,
+				"plan_id":            op.PlanID,
+				"record_name":        plan.TargetHostname,
+				"target_destination": plan.TargetDestination,
+				"dns_readback_ok":    op.DNSReadbackOK,
+				"service_health_ok":  op.ServiceHealthOK,
+			},
+		})
+	} else if op.OperationID != "" {
+		_, _, _ = o.dispatchEventEnvelope(ctx, orchestration.EventEnvelope{
+			EventType:      orchestration.EventRecoveryFailed,
+			CorrelationID:  op.IncidentID,
+			OperationID:    op.OperationID,
+			Scope:          scopeForEndpoint(ep),
+			ConfigRevision: ep.ConfigRevision,
+			Severity:       "critical",
+			Priority:       orchestration.PriorityUrgent,
+			IdempotencyKey: "failrep-" + op.OperationID,
+			Payload: map[string]any{
+				"incident_id":       op.IncidentID,
+				"plan_id":           op.PlanID,
+				"outcome":           op.Status,
+				"error_code":        op.ErrorCode,
+				"error_detail":      op.ErrorDetail,
+				"rollback_verified": op.RollbackVerified,
+			},
+		})
 	}
 	return op, execErr
 }
@@ -911,23 +949,30 @@ func (o *Orchestrator) RollbackOperation(ctx context.Context, opID, actor string
 		return storage.AutomationOperationRecord{}, errors.New("dnsmanager engine is required")
 	}
 	op, err := o.dns.RollbackOperation(ctx, opID, actor)
-	if err == nil && o.n8n != nil && o.cfg != nil && o.cfg.N8N.Enabled && !o.safety.IsN8NPaused() {
-		req := orchestration.WorkflowDispatchRequest{
+	if err == nil {
+		ep := storage.ServiceEndpointRecord{ServiceID: op.ServiceID}
+		if o.store != nil {
+			if sep, serr := o.store.GetServiceEndpoint(op.ServiceID); serr == nil {
+				ep = sep
+			}
+		}
+		_, _, _ = o.dispatchEventEnvelope(ctx, orchestration.EventEnvelope{
+			EventType:      orchestration.EventRollbackReported,
+			CorrelationID:  op.IncidentID,
 			OperationID:    op.OperationID,
-			WorkflowName:   orchestration.WorkflowRecoveryFailureReport,
+			Scope:          scopeForEndpoint(ep),
+			ConfigRevision: ep.ConfigRevision,
+			Severity:       "warning",
+			Priority:       orchestration.PriorityUrgent,
 			IdempotencyKey: "manualrb-" + op.OperationID,
-			IncidentID:     op.IncidentID,
-			PlanID:         op.PlanID,
-			ServiceID:      op.ServiceID,
 			Payload: map[string]any{
+				"incident_id":       op.IncidentID,
+				"plan_id":           op.PlanID,
 				"outcome":           op.Status,
 				"rollback_verified": op.RollbackVerified,
 				"actor":             actor,
 			},
-		}
-		if _, derr := o.n8n.DispatchWorkflow(ctx, req); derr != nil {
-			_, _ = o.n8n.EnqueueWorkflow(req)
-		}
+		})
 	}
 	return op, err
 }
@@ -994,7 +1039,27 @@ func (o *Orchestrator) SummarizeIncidentReport(ctx context.Context, incidentID s
 		frPtr = fr
 	}
 	in := buildSupervisorIncidentInput(o.store, ep, inc, det, frPtr, nodeHealth, storage.RecoveryPlanRecord{}, o.CurrentMode(), o.now().UTC(), nil, protected, protReason)
-	return o.advisorReport(ctx, in, true), nil
+	adv := o.advisorReport(ctx, in, true)
+	o.enqueueEvent(orchestration.EventEnvelope{
+		EventType:      orchestration.EventAIDiagnosticRequested,
+		CorrelationID:  inc.IncidentID,
+		OperationID:    inc.IncidentID,
+		Source:         "operator_request",
+		Scope:          scopeForEndpoint(ep),
+		ConfigRevision: ep.ConfigRevision,
+		EvidenceRefs:   inc.EvidenceRefs,
+		Severity:       normalizeSeverityForEvent(inc.Severity),
+		Priority:       orchestration.PriorityNormal,
+		IdempotencyKey: fmt.Sprintf("ai-manual-%s-%d", inc.IncidentID, o.now().UTC().Unix()),
+		Payload: map[string]any{
+			"incident_id":     inc.IncidentID,
+			"service_id":      ep.ServiceID,
+			"category":        inc.Category,
+			"source":          adv.Source,
+			"fallback_reason": adv.FallbackReason,
+		},
+	})
+	return adv, nil
 }
 
 // advisorReport builds an advisory brief, falling back to the deterministic report when no
@@ -1188,4 +1253,96 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func scopeForEndpoint(ep storage.ServiceEndpointRecord) orchestration.ResourceScope {
+	kind := "service_endpoint"
+	if strings.TrimSpace(ep.ServiceID) == "" {
+		if ep.NodeID != "" && ep.InboundID > 0 {
+			kind = "inbound"
+		} else if ep.DNSZone != "" {
+			kind = "zone"
+		} else {
+			kind = "cluster"
+		}
+	}
+	return orchestration.ResourceScope{
+		Kind:      kind,
+		NodeID:    ep.NodeID,
+		InboundID: ep.InboundID,
+		ServiceID: ep.ServiceID,
+		Zone:      ep.DNSZone,
+		FQDN:      ep.RecordName,
+	}
+}
+
+func normalizeSeverityForEvent(sev string) string {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical":
+		return "critical"
+	case "warning", "high", "medium":
+		return "warning"
+	default:
+		return "info"
+	}
+}
+
+func priorityForSeverity(sev string) int {
+	switch normalizeSeverityForEvent(sev) {
+	case "critical":
+		return orchestration.PriorityUrgent
+	case "warning":
+		return orchestration.PriorityNormal
+	default:
+		return orchestration.PriorityRoutine
+	}
+}
+
+func (o *Orchestrator) prepareEventEnvelope(env orchestration.EventEnvelope) orchestration.EventEnvelope {
+	env.SchemaVersion = orchestration.EventSchemaVersion
+	if strings.TrimSpace(env.WorkflowVersion) == "" {
+		env.WorkflowVersion = orchestration.BundledWorkflowVersion
+	}
+	if strings.TrimSpace(env.EventID) == "" {
+		env.EventID = newID("evt")
+	}
+	if strings.TrimSpace(env.CorrelationID) == "" {
+		env.CorrelationID = firstNonEmpty(env.OperationID, env.EventID)
+	}
+	if strings.TrimSpace(env.Source) == "" {
+		env.Source = "orchestrator"
+	}
+	if env.Timestamp.IsZero() {
+		env.Timestamp = o.now().UTC()
+	}
+	env.Severity = normalizeSeverityForEvent(env.Severity)
+	if env.Priority <= 0 || env.Priority > orchestration.PriorityRoutine {
+		env.Priority = priorityForSeverity(env.Severity)
+	}
+	if strings.TrimSpace(env.Scope.Kind) == "" {
+		env.Scope.Kind = "cluster"
+	}
+	return env
+}
+
+func (o *Orchestrator) enqueueEvent(env orchestration.EventEnvelope) {
+	if o == nil || o.n8n == nil || o.cfg == nil || !o.cfg.N8N.Enabled || o.safety.IsN8NPaused() {
+		return
+	}
+	env = o.prepareEventEnvelope(env)
+	_, _ = o.n8n.EnqueueEvent(env)
+}
+
+func (o *Orchestrator) dispatchEventEnvelope(ctx context.Context, env orchestration.EventEnvelope) (bool, string, error) {
+	if o == nil || o.n8n == nil || o.cfg == nil || !o.cfg.N8N.Enabled || o.safety.IsN8NPaused() {
+		return false, "", nil
+	}
+	env = o.prepareEventEnvelope(env)
+	wfName, _ := orchestration.WorkflowForEventType(env.EventType)
+	res, err := o.n8n.DispatchEvent(ctx, env)
+	if err != nil {
+		_, _ = o.n8n.EnqueueEvent(env)
+		return false, wfName, err
+	}
+	return res.Accepted || res.Deduplicated, firstNonEmpty(res.WorkflowName, wfName), nil
 }

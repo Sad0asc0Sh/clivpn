@@ -69,12 +69,18 @@ func (e *Engine) Execute(ctx context.Context, ref, actor string) (*storage.Opera
 	if err := e.assertNotPaused(ctx); err != nil {
 		return &op, err
 	}
-	// A manual protection added after preparation still wins: the prepared change is not sent.
+	// A manual protection or frozen service added after preparation still wins: the prepared change is not sent.
 	if err := e.assertInboundNotProtected(op.NodeID, op.InboundID); err != nil {
+		return &op, err
+	}
+	if err := e.assertServiceNotFrozen(op.NodeID, op.InboundID); err != nil {
 		return &op, err
 	}
 	if err := e.assertInboundAvailable(op.NodeID, op.InboundID); err != nil {
 		return &op, err
+	}
+	if isAutonomousActor(actor) && !e.cfg.AutoApply {
+		return &op, snapshotErr(CodeApprovalRequired, "autonomous execution rejected: explicit human operator approval is required")
 	}
 	// A prepared operation has a bounded confirmation window.
 	if !op.ExpiresAt.IsZero() && e.clock().After(op.ExpiresAt) {
@@ -132,7 +138,32 @@ func (e *Engine) Execute(ctx context.Context, ref, actor string) (*storage.Opera
 		return &op, err
 	}
 
+	// Verify target listener port still has no conflicts immediately before writing.
+	if mutation.Action == ActionRotatePort && mutation.Port != nil && *mutation.Port != live.Port {
+		if conflicts := e.detectPortConflicts(ctx, op.NodeID, op.InboundID, *mutation.Port); len(conflicts) > 0 {
+			c := conflicts[0]
+			msg := fmt.Sprintf("listener port %d conflicts with %s (%s/%d %s)", *mutation.Port, c.Source, c.NodeID, c.InboundID, c.Remark)
+			if terr := e.transition(&op, StateConflictDetected, CodePortConflict, msg); terr != nil {
+				return &op, terr
+			}
+			return &op, snapshotErr(CodePortConflict, "%s", msg)
+		}
+		if e.portChecker != nil {
+			listen, _ := live.Raw["listen"].(string)
+			avail, reason, cerr := e.portChecker.CheckPortAvailable(ctx, op.NodeID, op.InboundID, *mutation.Port, live.Protocol, listen)
+			if cerr != nil || !avail {
+				msg := firstNonEmpty(reason, fmt.Sprint(cerr))
+				if terr := e.transition(&op, StateConflictDetected, CodePortConflict, msg); terr != nil {
+					return &op, terr
+				}
+				return &op, snapshotErr(CodePortConflict, "host listener port %d unavailable: %s", *mutation.Port, msg)
+			}
+		}
+	}
 	// Persist the durable applying state BEFORE sending the external request.
+	if op.AuthorizationRef == "" && !isAutonomousActor(actor) {
+		op.AuthorizationRef = "auth:" + op.OperationID + ":" + actor
+	}
 	op.AttemptCount++
 	if err := e.transition(&op, StateApplying, "", ""); err != nil {
 		return &op, err
@@ -207,15 +238,7 @@ func (e *Engine) resolveAfterUpdate(
 	if verification.Verified {
 		op.ObservedRevision = verification.ObservedRevision
 		op.VerifiedAt = e.clock()
-		if updateErr != nil {
-			// The update reported an error but the intended state is live and
-			// verified. The outcome is applied, and the reported error is kept.
-			e.recordError(op, "update_reported_error_but_verified", updateErr.Error())
-		}
-		if err := e.transition(op, StateApplied, "", "configuration read-back verified"); err != nil {
-			return op, err
-		}
-		return op, nil
+		return e.verifyAndCompensateHealth(ctx, l, op, before, observed, expectedAfter, updateErr)
 	}
 
 	// Verification failed: determine the actual remote state.

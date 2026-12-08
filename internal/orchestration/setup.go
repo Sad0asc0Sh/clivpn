@@ -103,14 +103,15 @@ type SetupFinding struct {
 
 // WorkflowSetupResult reports one bundled workflow against the instance.
 type WorkflowSetupResult struct {
-	File       string `json:"file"`
-	Name       string `json:"name"`
-	TemplateID string `json:"template_id"`
-	RemoteID   string `json:"remote_id,omitempty"`
-	State      string `json:"state"`
-	Action     string `json:"action,omitempty"`
-	Published  bool   `json:"published"`
-	Registered bool   `json:"registered"`
+	File            string `json:"file"`
+	Name            string `json:"name"`
+	WorkflowVersion string `json:"workflow_version,omitempty"`
+	TemplateID      string `json:"template_id"`
+	RemoteID        string `json:"remote_id,omitempty"`
+	State           string `json:"state"`
+	Action          string `json:"action,omitempty"`
+	Published       bool   `json:"published"`
+	Registered      bool   `json:"registered"`
 	// NeedsAttention marks a workflow the operator has to act on.
 	NeedsAttention bool   `json:"needs_attention"`
 	Attempts       int    `json:"attempts,omitempty"`
@@ -873,7 +874,7 @@ func (r *reconciler) reconcileWithRetry(idx, total int, tpl WorkflowTemplate) Wo
 }
 
 func (r *reconciler) reconcileAttempt(ctx context.Context, tpl WorkflowTemplate) (WorkflowSetupResult, bool) {
-	res := WorkflowSetupResult{File: tpl.File, Name: tpl.Name, TemplateID: tpl.ID, State: WorkflowStateMissing}
+	res := WorkflowSetupResult{File: tpl.File, Name: tpl.Name, WorkflowVersion: tpl.WorkflowVersion, TemplateID: tpl.ID, State: WorkflowStateMissing}
 
 	// A same-name workflow only belongs to CLIVPN when it carries the provenance tag.
 	ours := map[string][]byte{}
@@ -1109,8 +1110,8 @@ func (r *reconciler) record(tpl WorkflowTemplate, remoteID string) error {
 	}
 	now := r.now().UTC()
 	rec := storage.N8NInstalledWorkflow{
-		Name: tpl.Name, RemoteID: remoteID, Checksum: tpl.Checksum, Published: true,
-		InstalledBy: r.installedBy(), InstalledAt: now, LastVerifiedAt: now,
+		Name: tpl.Name, RemoteID: remoteID, Checksum: tpl.Checksum, WorkflowVersion: tpl.WorkflowVersion,
+		Published: true, InstalledBy: r.installedBy(), InstalledAt: now, LastVerifiedAt: now,
 	}
 	if prev, ok := r.registry[tpl.Name]; ok && prev.RemoteID == remoteID {
 		if prev.InstalledBy != "" {

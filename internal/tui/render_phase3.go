@@ -95,7 +95,7 @@ func RemediationOperations(ops []storage.Operation, now time.Time) string {
 	if len(ops) == 0 {
 		return "No remediation operations logged yet.\n"
 	}
-	t := table{headers: []string{"ID", "Age", "Node/Inbound", "Action", "State", "Operation", "Actor"}}
+	t := table{headers: []string{"ID", "Age", "Node/Inbound", "Action", "State", "Stage", "Operation", "Actor"}}
 	for _, op := range ops {
 		col := Yellow
 		switch op.State {
@@ -119,14 +119,26 @@ func RemediationOperations(ops []storage.Operation, now time.Time) string {
 			fmt.Sprint(op.ID),
 			fmt.Sprintf("%dm", int(now.Sub(op.CreatedAt).Minutes())),
 			fmt.Sprintf("%s/%d", op.NodeID, op.InboundID),
-			op.Action, op.State, op.OperationID, actor,
+			op.Action, op.State, remediate.LifecycleStageOf(op), op.OperationID, actor,
 		})
-		t.colors = append(t.colors, []string{"", "", "", "", col, "", ""})
+		t.colors = append(t.colors, []string{"", "", "", "", col, "", "", ""})
 	}
 	return Bold + "Remediation Operations" + Reset + "\n" + t.String() +
-		"Inspect:  clivpn remediate inspect <operation-id|log-id>\n" +
-		"Rollback: clivpn remediate rollback <operation-id|log-id>\n" +
+		"Inspect:   clivpn remediate inspect <operation-id|log-id>\n" +
+		"Preflight: clivpn remediate preflight <#>\n" +
+		"Rollback:  clivpn remediate rollback <operation-id|log-id>\n" +
 		"Reconcile: clivpn remediate reconcile\n"
+}
+
+// RemediationPreflight renders a dependency-aware preflight validation and port resource plan.
+func RemediationPreflight(rep remediate.PreflightReport) string {
+	title := Bold + "Preflight Impact & Port Resource Check" + Reset
+	if !rep.Allowed {
+		title = Red + Bold + "Preflight REJECTED [" + rep.RejectionCode + "]" + Reset
+	} else if rep.Impact.Disruption.RequiresExplicitApproval {
+		title = Yellow + Bold + "Preflight Passed (Explicit Operator Approval Required)" + Reset
+	}
+	return title + "\n" + rep.Render()
 }
 
 // RemediationStatus renders the read-only remediation safety status.
@@ -142,6 +154,7 @@ func RemediationStatus(st remediate.Status) string {
 	}
 	fmt.Fprintf(&b, "  mutations paused:   %s\n", paused)
 	fmt.Fprintf(&b, "  auto_apply:         %v (must stay false in v1.4.0)\n", st.AutoApply)
+	fmt.Fprintf(&b, "  health verify:      %v\n", st.HealthCheckArmed)
 	fmt.Fprintf(&b, "  active locks:       %d\n", len(st.ActiveLocks))
 	fmt.Fprintf(&b, "  unfinished ops:     %d\n", len(st.Unfinished))
 	fmt.Fprintf(&b, "  blocking ops:       %d\n", len(st.Blocking))

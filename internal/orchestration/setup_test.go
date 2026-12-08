@@ -790,7 +790,7 @@ func editWorkflow(raw []byte, marker string) []byte {
 func TestDefinitionChecksumIgnoresBookkeepingOnly(t *testing.T) {
 	template, _ := bundle.Template("recovery-failure-report.json")
 	base := mustChecksum(template)
-	reordered := `{"tags":[{"id":"pQR","name":"clivpn-v1.9.0","createdAt":"2026-12-05T09:15:21.035Z"}],"active":true,"activeVersionId":"abc",
+	reordered := `{"tags":` + tagsWithBookkeepingJSON(template) + `,"active":true,"activeVersionId":"abc",
 		"updatedAt":"2026-12-05T09:15:21.031Z","versionCounter":3,"staticData":null,"name":"CLIVPN Recovery Failure Report",
 		"nodes":` + nodesJSON(template) + `,"connections":` + connectionsJSON(template) + `,"settings":{"executionOrder":"v1"},"pinData":{}}`
 	if got := mustChecksum([]byte(reordered)); got != base {
@@ -799,6 +799,31 @@ func TestDefinitionChecksumIgnoresBookkeepingOnly(t *testing.T) {
 	if got := mustChecksum(editWorkflow(template, "edited")); got == base {
 		t.Fatal("a behavioural change must change the checksum")
 	}
+}
+
+func tagsWithBookkeepingJSON(raw []byte) string {
+	var doc map[string]any
+	_ = json.Unmarshal(raw, &doc)
+	tags, _ := doc["tags"].([]any)
+	out := make([]map[string]any, 0, len(tags))
+	for i := len(tags) - 1; i >= 0; i-- { // reverse order + bookkeeping metadata
+		name := ""
+		switch tv := tags[i].(type) {
+		case string:
+			name = tv
+		case map[string]any:
+			name, _ = tv["name"].(string)
+		}
+		if name != "" {
+			out = append(out, map[string]any{
+				"id":        fmt.Sprintf("tag-%d", i),
+				"name":      name,
+				"createdAt": "2026-12-05T09:15:21.035Z",
+			})
+		}
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
 }
 
 func nodesJSON(raw []byte) string {

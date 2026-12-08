@@ -29,13 +29,16 @@ const (
 )
 
 type PanelConfig struct {
-	XUIURL       string `yaml:"xui_url"`
-	APIToken     string `yaml:"api_token,omitempty"`
-	Username     string `yaml:"username,omitempty"`
-	Password     string `yaml:"password,omitempty"`
-	Listen       string `yaml:"listen"`
-	LocalCollect bool   `yaml:"local_collect"`
-	NodeID       string `yaml:"node_id"` // identity of the master node, default "master"
+	XUIURL                     string `yaml:"xui_url"`
+	APIToken                   string `yaml:"api_token,omitempty"`
+	Username                   string `yaml:"username,omitempty"`
+	Password                   string `yaml:"password,omitempty"`
+	Listen                     string `yaml:"listen"`
+	LocalCollect               bool   `yaml:"local_collect"`
+	NodeID                     string `yaml:"node_id"` // identity of the master node, default "master"
+	InboundSyncIntervalSeconds int    `yaml:"inbound_sync_interval_seconds"`
+	SyncTimeoutSeconds         int    `yaml:"sync_timeout_seconds"`
+	SyncMaxRetries             int    `yaml:"sync_max_retries"`
 }
 
 type NodeConfig struct {
@@ -215,26 +218,32 @@ type LabConfig struct {
 // AutomationConfig controls Milestone 5 incident detection, policy engine,
 // and bounded recovery automation. Disabled and defaulted to shadow mode.
 type AutomationConfig struct {
-	Enabled                    bool     `yaml:"enabled"`
-	Mode                       string   `yaml:"mode"` // monitor | shadow | approval | controlled_auto
-	ControlledAutoAuthorizedBy string   `yaml:"controlled_auto_authorized_by,omitempty"`
-	ConfirmWindows             int      `yaml:"confirm_windows"`
-	MinIndependentObservations int      `yaml:"min_independent_observations"`
-	MaxEvidenceAgeSeconds      int      `yaml:"max_evidence_age_seconds"`
-	RecoveryCheckWindows       int      `yaml:"recovery_check_windows"`
-	PlanTTLSeconds             int      `yaml:"plan_ttl_seconds"`
-	CooldownSeconds            int      `yaml:"cooldown_seconds"`
-	OscillationWindowSeconds   int      `yaml:"oscillation_window_seconds"`
-	MaxActionsPerWindow        int      `yaml:"max_actions_per_window"`
-	MaxRetriesPerIncident      int      `yaml:"max_retries_per_incident"`
-	MaxConcurrentOperations    int      `yaml:"max_concurrent_operations"`
-	ProbeIntervalSeconds       int      `yaml:"probe_interval_seconds"`
-	RetentionDays              int      `yaml:"retention_days"`
-	AllowlistedActions         []string `yaml:"allowlisted_actions,omitempty"`
-	AllowSubdomainProvisioning bool     `yaml:"allow_subdomain_provisioning"`
-	MaxApprovedAlternates      int      `yaml:"max_approved_alternates"`
-	AllowSubscriptionRewrite   bool     `yaml:"allow_subscription_rewrite"` // always forced false
-	SnapshotKeyPath            string   `yaml:"snapshot_key_path,omitempty"`
+	Enabled                    bool   `yaml:"enabled"`
+	Mode                       string `yaml:"mode"` // monitor | shadow | approval | controlled_auto
+	ControlledAutoAuthorizedBy string `yaml:"controlled_auto_authorized_by,omitempty"`
+	// AIAutoRecoveryOptIn is the explicit operator opt-in required before an AI-proposed,
+	// deterministically validated low-risk plan may run in controlled_auto. It is forced
+	// false unless controlled_auto itself is validly authorized.
+	AIAutoRecoveryOptIn          bool     `yaml:"ai_auto_recovery_opt_in"`
+	ConfirmWindows               int      `yaml:"confirm_windows"`
+	MinIndependentObservations   int      `yaml:"min_independent_observations"`
+	MaxEvidenceAgeSeconds        int      `yaml:"max_evidence_age_seconds"`
+	RecoveryCheckWindows         int      `yaml:"recovery_check_windows"`
+	PlanTTLSeconds               int      `yaml:"plan_ttl_seconds"`
+	CooldownSeconds              int      `yaml:"cooldown_seconds"`
+	OscillationWindowSeconds     int      `yaml:"oscillation_window_seconds"`
+	MaxActionsPerWindow          int      `yaml:"max_actions_per_window"`
+	MaxRetriesPerIncident        int      `yaml:"max_retries_per_incident"`
+	MaxConcurrentOperations      int      `yaml:"max_concurrent_operations"`
+	ProbeIntervalSeconds         int      `yaml:"probe_interval_seconds"`
+	ServiceHealthIntervalSeconds int      `yaml:"service_health_interval_seconds"`
+	SyncConcurrency              int      `yaml:"sync_concurrency"`
+	RetentionDays                int      `yaml:"retention_days"`
+	AllowlistedActions           []string `yaml:"allowlisted_actions,omitempty"`
+	AllowSubdomainProvisioning   bool     `yaml:"allow_subdomain_provisioning"`
+	MaxApprovedAlternates        int      `yaml:"max_approved_alternates"`
+	AllowSubscriptionRewrite     bool     `yaml:"allow_subscription_rewrite"` // always forced false
+	SnapshotKeyPath              string   `yaml:"snapshot_key_path,omitempty"`
 	// AuthorizedServers and AuthorizedServices further narrow automated recovery to resources
 	// the operator approved by name. They only ever restrict; an endpoint must still be
 	// ownership-verified and authorized on its own. Empty means no extra restriction.
@@ -258,6 +267,8 @@ type DNSManagerConfig struct {
 	LockAcquireTimeoutSeconds int      `yaml:"lock_acquire_timeout_seconds"`
 	VerifyTimeoutSeconds      int      `yaml:"verify_timeout_seconds"`
 	AuthoritativeResolvers    []string `yaml:"authoritative_resolvers,omitempty"`
+	DiscoveryIntervalSeconds  int      `yaml:"discovery_interval_seconds"`
+	PreferChangeEvents        bool     `yaml:"prefer_change_events"`
 	AllowWildcardPerms        bool     `yaml:"allow_wildcard_perms"` // always forced false
 }
 
@@ -301,6 +312,11 @@ type N8NConfig struct {
 	APIKeyEnv string `yaml:"api_key_env,omitempty"`
 	// MinSupportedVersion is the security-reviewed baseline an instance must meet (default 3.4.4).
 	MinSupportedVersion string `yaml:"min_supported_version,omitempty"`
+	// Phase 6 reliability, queue backpressure, coalescing, and workflow version enforcement.
+	MaxQueueDepth           int    `yaml:"max_queue_depth,omitempty"`
+	CoalesceWindowSeconds   int    `yaml:"coalesce_window_seconds,omitempty"`
+	ExpectedWorkflowVersion string `yaml:"expected_workflow_version,omitempty"`
+	CallbackTimeoutSeconds  int    `yaml:"callback_timeout_seconds,omitempty"`
 }
 
 // UpdateConfig controls the GitHub-release self-updater.
@@ -384,8 +400,11 @@ func Default() *Config {
 	return &Config{
 		Mode: "panel",
 		Panel: PanelConfig{
-			Listen: DefaultListen,
-			NodeID: "master",
+			Listen:                     DefaultListen,
+			NodeID:                     "master",
+			InboundSyncIntervalSeconds: 60,
+			SyncTimeoutSeconds:         30,
+			SyncMaxRetries:             2,
 		},
 		Node: NodeConfig{PushSecs: 60},
 		GeoIP: GeoIPConfig{
@@ -488,25 +507,27 @@ func Default() *Config {
 			RetentionDays:         14,
 		},
 		Automation: AutomationConfig{
-			Enabled:                    false,
-			Mode:                       "shadow",
-			ConfirmWindows:             2,
-			MinIndependentObservations: 2,
-			MaxEvidenceAgeSeconds:      900,
-			RecoveryCheckWindows:       2,
-			PlanTTLSeconds:             900,
-			CooldownSeconds:            1800,
-			OscillationWindowSeconds:   3600,
-			MaxActionsPerWindow:        2,
-			MaxRetriesPerIncident:      2,
-			MaxConcurrentOperations:    1,
-			ProbeIntervalSeconds:       60,
-			RetentionDays:              30,
-			AllowlistedActions:         []string{"failover_dns_endpoint", "restore_dns_endpoint"},
-			AllowSubdomainProvisioning: false,
-			MaxApprovedAlternates:      2,
-			AllowSubscriptionRewrite:   false,
-			SnapshotKeyPath:            filepath.Join(filepath.Dir(DefaultDBPath), "snapshot.key"),
+			Enabled:                      false,
+			Mode:                         "shadow",
+			ConfirmWindows:               2,
+			MinIndependentObservations:   2,
+			MaxEvidenceAgeSeconds:        900,
+			RecoveryCheckWindows:         2,
+			PlanTTLSeconds:               900,
+			CooldownSeconds:              1800,
+			OscillationWindowSeconds:     3600,
+			MaxActionsPerWindow:          2,
+			MaxRetriesPerIncident:        2,
+			MaxConcurrentOperations:      1,
+			ProbeIntervalSeconds:         60,
+			ServiceHealthIntervalSeconds: 30,
+			SyncConcurrency:              2,
+			RetentionDays:                30,
+			AllowlistedActions:           []string{"failover_dns_endpoint", "restore_dns_endpoint"},
+			AllowSubdomainProvisioning:   false,
+			MaxApprovedAlternates:        2,
+			AllowSubscriptionRewrite:     false,
+			SnapshotKeyPath:              filepath.Join(filepath.Dir(DefaultDBPath), "snapshot.key"),
 		},
 		DNSManager: DNSManagerConfig{
 			Enabled:                   false,
@@ -516,22 +537,28 @@ func Default() *Config {
 			LockLeaseSeconds:          300,
 			LockAcquireTimeoutSeconds: 10,
 			VerifyTimeoutSeconds:      15,
+			DiscoveryIntervalSeconds:  300,
+			PreferChangeEvents:        true,
 			AllowWildcardPerms:        false,
 		},
 		N8N: N8NConfig{
-			Enabled:                false,
-			AllowedWorkflows:       []string{"incident_notification", "authorized_dns_recovery", "recovery_verification", "recovery_failure_report"},
-			CallbackListen:         "127.0.0.1:9455",
-			CallbackMaxBytes:       262144,
-			MaxClockSkewSeconds:    120,
-			RequestTimeoutSeconds:  15,
-			MaxResponseBytes:       262144,
-			MaxRetries:             3,
-			OutboxPollSeconds:      10,
-			RequireSignedCallbacks: true,
-			Management:             "none",
-			ContainerName:          DefaultN8NContainerName,
-			MinSupportedVersion:    DefaultN8NMinSupportedVersion,
+			Enabled:                 false,
+			AllowedWorkflows:        []string{"incident_notification", "authorized_dns_recovery", "recovery_verification", "recovery_failure_report"},
+			CallbackListen:          "127.0.0.1:9455",
+			CallbackMaxBytes:        262144,
+			MaxClockSkewSeconds:     120,
+			RequestTimeoutSeconds:   15,
+			MaxResponseBytes:        262144,
+			MaxRetries:              3,
+			OutboxPollSeconds:       10,
+			RequireSignedCallbacks:  true,
+			Management:              "none",
+			ContainerName:           DefaultN8NContainerName,
+			MinSupportedVersion:     DefaultN8NMinSupportedVersion,
+			MaxQueueDepth:           500,
+			CoalesceWindowSeconds:   60,
+			ExpectedWorkflowVersion: "2.0.0",
+			CallbackTimeoutSeconds:  10,
 		},
 		Update: UpdateConfig{Repo: "sad0asc0sh/clivpn", AutoCheck: true},
 		// The operator surface stays empty on purpose: an existing configuration file keeps
@@ -650,6 +677,25 @@ func normalizeAndValidate(cfg *Config) error {
 	}
 	if cfg.Node.PushSecs <= 0 {
 		cfg.Node.PushSecs = 60
+	}
+	if cfg.Panel.InboundSyncIntervalSeconds <= 0 {
+		cfg.Panel.InboundSyncIntervalSeconds = 60
+	} else if cfg.Panel.InboundSyncIntervalSeconds < 15 {
+		cfg.Panel.InboundSyncIntervalSeconds = 15
+	} else if cfg.Panel.InboundSyncIntervalSeconds > 3600 {
+		cfg.Panel.InboundSyncIntervalSeconds = 3600
+	}
+	if cfg.Panel.SyncTimeoutSeconds <= 0 {
+		cfg.Panel.SyncTimeoutSeconds = 30
+	} else if cfg.Panel.SyncTimeoutSeconds < 5 {
+		cfg.Panel.SyncTimeoutSeconds = 5
+	} else if cfg.Panel.SyncTimeoutSeconds > 120 {
+		cfg.Panel.SyncTimeoutSeconds = 120
+	}
+	if cfg.Panel.SyncMaxRetries < 0 {
+		cfg.Panel.SyncMaxRetries = 0
+	} else if cfg.Panel.SyncMaxRetries > 5 {
+		cfg.Panel.SyncMaxRetries = 5
 	}
 	if cfg.Storage.RetentionDays <= 0 {
 		cfg.Storage.RetentionDays = 30
@@ -907,6 +953,15 @@ func normalizeAndValidate(cfg *Config) error {
 	default:
 		return fmt.Errorf("invalid automation.mode %q (want monitor|shadow|approval|controlled_auto)", cfg.Automation.Mode)
 	}
+	// AI-originated recovery always needs an explicit operator opt-in tied to a valid
+	// controlled_auto authorization; anything less is forced off (fail closed).
+	if cfg.Automation.AIAutoRecoveryOptIn {
+		if cfg.Automation.Mode != "controlled_auto" {
+			cfg.Automation.AIAutoRecoveryOptIn = false
+		} else if _, err := ValidateControlledAutoAuthorizer(cfg.Automation.ControlledAutoAuthorizedBy); err != nil {
+			cfg.Automation.AIAutoRecoveryOptIn = false
+		}
+	}
 	if cfg.Automation.ConfirmWindows <= 0 {
 		cfg.Automation.ConfirmWindows = 2
 	}
@@ -943,6 +998,18 @@ func normalizeAndValidate(cfg *Config) error {
 	if cfg.Automation.ProbeIntervalSeconds <= 0 {
 		cfg.Automation.ProbeIntervalSeconds = 60
 	}
+	if cfg.Automation.ServiceHealthIntervalSeconds <= 0 {
+		cfg.Automation.ServiceHealthIntervalSeconds = 30
+	} else if cfg.Automation.ServiceHealthIntervalSeconds < 10 {
+		cfg.Automation.ServiceHealthIntervalSeconds = 10
+	} else if cfg.Automation.ServiceHealthIntervalSeconds > 3600 {
+		cfg.Automation.ServiceHealthIntervalSeconds = 3600
+	}
+	if cfg.Automation.SyncConcurrency <= 0 {
+		cfg.Automation.SyncConcurrency = 2
+	} else if cfg.Automation.SyncConcurrency > 4 {
+		cfg.Automation.SyncConcurrency = 4
+	}
 	if cfg.Automation.RetentionDays <= 0 {
 		cfg.Automation.RetentionDays = 30
 	}
@@ -975,6 +1042,13 @@ func normalizeAndValidate(cfg *Config) error {
 	}
 	if cfg.DNSManager.VerifyTimeoutSeconds <= 0 {
 		cfg.DNSManager.VerifyTimeoutSeconds = 15
+	}
+	if cfg.DNSManager.DiscoveryIntervalSeconds <= 0 {
+		cfg.DNSManager.DiscoveryIntervalSeconds = 300
+	} else if cfg.DNSManager.DiscoveryIntervalSeconds < 60 {
+		cfg.DNSManager.DiscoveryIntervalSeconds = 60
+	} else if cfg.DNSManager.DiscoveryIntervalSeconds > 86400 {
+		cfg.DNSManager.DiscoveryIntervalSeconds = 86400
 	}
 	for i, z := range cfg.DNSManager.AllowedZones {
 		cleanZ := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(z), "."))
@@ -1015,6 +1089,18 @@ func normalizeAndValidate(cfg *Config) error {
 	}
 	if cfg.N8N.OutboxPollSeconds <= 0 {
 		cfg.N8N.OutboxPollSeconds = 10
+	}
+	if cfg.N8N.MaxQueueDepth <= 0 {
+		cfg.N8N.MaxQueueDepth = 500
+	}
+	if cfg.N8N.CoalesceWindowSeconds < 0 {
+		cfg.N8N.CoalesceWindowSeconds = 0
+	}
+	if strings.TrimSpace(cfg.N8N.ExpectedWorkflowVersion) == "" {
+		cfg.N8N.ExpectedWorkflowVersion = "2.0.0"
+	}
+	if cfg.N8N.CallbackTimeoutSeconds <= 0 {
+		cfg.N8N.CallbackTimeoutSeconds = 10
 	}
 	// Zero-touch n8n management. Management never widens access: "docker" drives one dedicated
 	// local container through its own CLI and "api" is read-only against an external instance.

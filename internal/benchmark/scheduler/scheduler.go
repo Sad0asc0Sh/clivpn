@@ -28,6 +28,7 @@ var (
 	ErrBudgetExhausted   = errors.New("benchmark traffic budget exhausted")
 	ErrConcurrencyLimit  = errors.New("benchmark concurrency limit reached")
 	ErrEndpointBackoff   = errors.New("benchmark endpoint in overload backpressure cooldown")
+	ErrResourcePressure  = errors.New("production node under resource pressure")
 )
 
 // OverheadMetrics tracks self-resource and rejection telemetry of the scheduler.
@@ -43,6 +44,8 @@ type OverheadMetrics struct {
 	JobsRejectedConcurrency int64     `json:"jobs_rejected_concurrency"`
 	JobsRejectedPaused      int64     `json:"jobs_rejected_paused"`
 	JobsRejectedDedupe      int64     `json:"jobs_rejected_dedupe"`
+	JobsRejectedPressure    int64     `json:"jobs_rejected_resource_pressure"`
+	JobsStoppedPressure     int64     `json:"jobs_stopped_resource_pressure"`
 	TotalBytesAccounted     int64     `json:"total_bytes_accounted"`
 	RecoverRuns             int64     `json:"recover_runs"`
 	RecoverExpiredCount     int64     `json:"recover_expired_count"`
@@ -58,9 +61,10 @@ type endpointBackoff struct {
 // Scheduler orchestrates bounded benchmark job enqueue, lease dispatch,
 // recovery, pause/stop controls, and budget protection.
 type Scheduler struct {
-	store *storage.Store
-	cfg   benchmark.SchedulerConfig
-	nowFn func() time.Time
+	store      *storage.Store
+	cfg        benchmark.SchedulerConfig
+	pressureTh benchmark.ResourcePressureThresholds
+	nowFn      func() time.Time
 
 	mu              sync.Mutex
 	epBackoff       map[string]endpointBackoff
@@ -101,11 +105,19 @@ func New(store *storage.Store, cfg benchmark.SchedulerConfig, now func() time.Ti
 		now = time.Now
 	}
 	return &Scheduler{
-		store:     store,
-		cfg:       cfg,
-		nowFn:     now,
-		epBackoff: make(map[string]endpointBackoff),
+		store:      store,
+		cfg:        cfg,
+		pressureTh: benchmark.DefaultResourcePressureThresholds(),
+		nowFn:      now,
+		epBackoff:  make(map[string]endpointBackoff),
 	}
+}
+
+// SetPressureThresholds customizes node resource pressure safety bounds.
+func (s *Scheduler) SetPressureThresholds(th benchmark.ResourcePressureThresholds) {
+	s.mu.Lock()
+	s.pressureTh = th
+	s.mu.Unlock()
 }
 
 // Enabled reports whether scheduler dispatch is enabled by config.
@@ -280,6 +292,10 @@ func (s *Scheduler) Enqueue(ctx context.Context, job storage.BenchmarkJob) (*sto
 	}
 
 	now := s.nowFn().UTC()
+	if overloaded, reasons, err := s.checkNodePressureLocked(job.NodeID, now); err == nil && overloaded {
+		s.metrics.JobsRejectedPressure++
+		return nil, fmt.Errorf("%w: %s", ErrResourcePressure, strings.Join(reasons, "; "))
+	}
 	if err := s.checkBudgets(job.AgentID, job.NodeID, job.ByteBudget, now); err != nil {
 		s.metrics.JobsRejectedBudget++
 		return nil, err
@@ -387,6 +403,12 @@ func (s *Scheduler) DispatchNext(ctx context.Context, agentID string) (*storage.
 		} else {
 			return nil, ErrEndpointBackoff
 		}
+	}
+
+	if overloaded, reasons, err := s.checkNodePressureLocked(oldestPending.NodeID, now); err == nil && overloaded {
+		_, _, _ = s.suspendOverloadedLocked(ctx, now)
+		s.metrics.JobsRejectedPressure++
+		return nil, fmt.Errorf("%w: %s", ErrResourcePressure, strings.Join(reasons, "; "))
 	}
 
 	// Verify daily byte budgets safely. BenchmarkBytesUsedSince already includes
@@ -540,7 +562,86 @@ func (s *Scheduler) recoverLocked(ctx context.Context, now time.Time) (int, erro
 	s.metrics.RecoverRuns++
 	s.metrics.RecoverExpiredCount += int64(expiredCount)
 	s.metrics.LastRecoverAt = now
+	_, _, _ = s.suspendOverloadedLocked(ctx, now)
 	return expiredCount, nil
+}
+
+func (s *Scheduler) checkNodePressureLocked(nodeID string, now time.Time) (bool, []string, error) {
+	nodes, err := s.store.Nodes()
+	if err != nil {
+		return false, nil, err
+	}
+	if len(nodes) == 0 {
+		return false, nil, nil
+	}
+	_, overloaded, reasons := benchmark.AssessClusterPressure(nodes, nodeID, now, s.pressureTh)
+	return overloaded, reasons, nil
+}
+
+func (s *Scheduler) suspendOverloadedLocked(ctx context.Context, now time.Time) (int, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	nodes, err := s.store.Nodes()
+	if err != nil || len(nodes) == 0 {
+		return 0, nil, err
+	}
+	statuses, anyOverloaded, allReasons := benchmark.AssessClusterPressure(nodes, "", now, s.pressureTh)
+	if !anyOverloaded {
+		return 0, nil, nil
+	}
+	overloadedByID := map[string][]string{}
+	for _, st := range statuses {
+		if st.Overloaded {
+			overloadedByID[st.NodeID] = st.Reasons
+		}
+	}
+	active, err := s.store.ActiveBenchmarkJobs()
+	if err != nil {
+		return 0, allReasons, err
+	}
+	stopped := 0
+	for _, j := range active {
+		reasons, hit := overloadedByID[j.NodeID]
+		if !hit && j.NodeID == "" {
+			reasons = allReasons
+			hit = true
+		}
+		if !hit {
+			continue
+		}
+		msg := "auto_stopped_production_resource_pressure:" + strings.Join(reasons, ",")
+		if len(msg) > 240 {
+			msg = msg[:240]
+		}
+		if err := s.store.UpdateBenchmarkJobState(j.JobID, j.State, "cancelled", j.BytesUsed, j.RetryCount, now, msg); err == nil {
+			stopped++
+			s.metrics.JobsStoppedPressure++
+			s.metrics.JobsCancelled++
+		}
+	}
+	if stopped > 0 {
+		_ = s.store.RecordMaintenanceEvent(storage.MaintenanceEventRecord{
+			Timestamp: now,
+			Kind:      "benchmark_pressure_stop",
+			Target:    "benchmark_scheduler",
+			Status:    "stopped",
+			Summary:   fmt.Sprintf("suspended %d active synthetic benchmark job(s) due to production resource pressure", stopped),
+			Detail:    strings.Join(allReasons, "; "),
+		})
+	}
+	return stopped, allReasons, nil
+}
+
+// SuspendOverloadedJobs inspects node host pressure and immediately cancels active
+// or queued synthetic benchmark jobs targeting overloaded production servers.
+func (s *Scheduler) SuspendOverloadedJobs(ctx context.Context) (int, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.suspendOverloadedLocked(ctx, s.nowFn().UTC())
 }
 
 // Recover reconciles expired leased/running jobs after a timeout or panel restart,

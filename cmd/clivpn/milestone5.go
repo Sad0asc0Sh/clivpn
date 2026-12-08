@@ -401,7 +401,7 @@ func runAutomationCLI(out io.Writer, args []string) error {
 }
 
 func runIncidentsCLI(out io.Writer, args []string) error {
-	const incUsage = "usage: clivpn incidents <list|show|report> [--status S] [--limit N] [--json]\n"
+	const incUsage = "usage: clivpn incidents <list|show|report|supervise> [--status S] [--limit N] [--json]\n"
 	if len(args) == 0 {
 		args = []string{"list"}
 	}
@@ -486,13 +486,27 @@ func runIncidentsCLI(out io.Writer, args []string) error {
 			rep.Severity, rep.Summary, rep.AdvisoryOnly, rep.CanAuthorizeMutation, rep.Source, rep.RootCauseExplanation, rep.SafetyDisclaimer)
 		return nil
 
+	case "supervise":
+		if len(pos) == 0 {
+			return fmt.Errorf("incident ID is required")
+		}
+		rep, err := orch.SuperviseIncident(context.Background(), pos[0])
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			return writeJSONOut(out, rep)
+		}
+		fmt.Fprintln(out, automation.RenderSupervisionFA(rep))
+		return nil
+
 	default:
 		return fmt.Errorf("unknown incidents subcommand %q", sub)
 	}
 }
 
 func runDNSCLI(out io.Writer, args []string) error {
-	const dnsUsage = "usage: clivpn dns <status|endpoints|records|verify|register-endpoint> [flags]\n"
+	const dnsUsage = "usage: clivpn dns <discover|inventory|status|endpoints|records|verify|register-endpoint> [flags]\n"
 	if len(args) == 0 {
 		args = []string{"status"}
 	}
@@ -518,14 +532,21 @@ func runDNSCLI(out io.Writer, args []string) error {
 	nodeID := fs.String("node", "", "node ID")
 	inbID := fs.Int("inbound", 0, "inbound ID")
 	verifyLive := fs.Bool("verify-live", false, "query configured DNS provider to verify live record and ownership tag")
+	classFilter := fs.String("class", "", "inventory class filter (A|AAAA|CNAME|OTHER)")
+	stateFilter := fs.String("state", "", "inventory state filter (matched|unmatched|ambiguous|missing_upstream|stale|ownership_unverified|authorized)")
+	includeMissing := fs.Bool("include-missing", true, "include missing_upstream records in inventory output")
+	timeoutFlag := fs.Duration("timeout", 60*time.Second, "timeout for read-only DNS discovery")
 
 	reordered := reorderFlagsAndPositional(rest, map[string]bool{
 		"config": true, "id": true, "zone": true, "name": true, "type": true,
 		"dest": true, "backups": true, "alternates": true, "sni": true, "node": true, "inbound": true,
+		"class": true, "state": true, "timeout": true,
 	})
 	if shown, err := parseFlagsOrHelp(fs, reordered, out, dnsUsage); err != nil || shown {
 		return err
 	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 
 	cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
 	if err != nil {
@@ -534,24 +555,153 @@ func runDNSCLI(out io.Writer, args []string) error {
 	defer st.Close()
 
 	switch sub {
+	case "discover":
+		to := *timeoutFlag
+		if to <= 0 {
+			to = 60 * time.Second
+		}
+		rt, rerr := automation.NewRuntime(cfg, st)
+		if rerr != nil {
+			return rerr
+		}
+		defer rt.Close()
+		var targetZones []string
+		if z := strings.TrimSpace(*zone); z != "" {
+			targetZones = []string{z}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), to)
+		defer cancel()
+		rep, derr := rt.DiscoverDNS(ctx, dnsmanager.DiscoveryOptions{Zones: targetZones})
+		if rep.ZoneReports == nil {
+			rep.ZoneReports = []dnsmanager.ZoneDiscoveryReport{}
+		}
+		if *jsonOut {
+			if werr := writeJSONOut(out, rep); werr != nil && derr == nil {
+				return werr
+			}
+			return derr
+		}
+		fmt.Fprintf(out, "DNS Discovery Run=%s Provider=%q OverallStatus=%s TotalRecords=%d (A=%d AAAA=%d CNAME=%d OTHER=%d)\n",
+			rep.SyncRunID, rep.Provider, rep.OverallStatus, rep.TotalRecords, rep.ACount, rep.AAAACount, rep.CNAMECount, rep.OtherCount)
+		fmt.Fprintf(out, "Reconciliation: matched=%d unmatched=%d ambiguous=%d ownership_unverified=%d authorized=%d missing_upstream=%d\n",
+			rep.MatchedCount, rep.UnmatchedCount, rep.AmbiguousCount, rep.OwnershipUnverified, rep.AuthorizedCount, rep.MissingUpstream)
+		for _, zr := range rep.ZoneReports {
+			fmt.Fprintf(out, "  zone=%s id=%s status=%s complete=%v available=%v records=%d raw=%d dedup=%d pages=%d preserved_snapshot=%v err=%s\n",
+				zr.Zone, zr.ZoneID, zr.Status, zr.Complete, zr.ProviderAvailable, zr.TotalRecords, zr.RawRecordsFetched, zr.DuplicatesRemoved, zr.PagesFetched, zr.PreservedPreviousSnapshot, zr.Error)
+		}
+		return derr
+
+	case "inventory":
+		rt, rerr := automation.NewRuntime(cfg, st)
+		if rerr != nil {
+			return rerr
+		}
+		defer rt.Close()
+		filter := storage.DiscoveredDNSFilter{
+			Zone:                   strings.TrimSpace(*zone),
+			RecordClass:            strings.TrimSpace(*classFilter),
+			State:                  strings.TrimSpace(*stateFilter),
+			IncludeMissingUpstream: *includeMissing,
+		}
+		if visited["type"] {
+			filter.RecordType = strings.TrimSpace(*recType)
+		}
+		recs, err := st.ListDiscoveredDNSRecords(filter)
+		if err != nil {
+			return err
+		}
+		if recs == nil {
+			recs = []storage.DiscoveredDNSRecord{}
+		}
+		sum, serr := rt.DNSStatus(context.Background(), time.Now().UTC())
+		if serr != nil {
+			return serr
+		}
+		if sum.ZoneStatuses == nil {
+			sum.ZoneStatuses = []storage.DNSZoneDiscoveryStatusRecord{}
+		}
+		if *jsonOut {
+			return writeJSONOut(out, map[string]any{
+				"summary":        sum,
+				"zones":          sum.ZoneStatuses,
+				"filtered_count": len(recs),
+				"records":        recs,
+			})
+		}
+		fmt.Fprintf(out, "DNS Inventory State=%s Provider=%q Discovered=%d Managed=%d MissingUpstream=%d Stale=%d (A=%d AAAA=%d CNAME=%d OTHER=%d)\n",
+			sum.DiscoveryState, sum.Provider, sum.DiscoveredRecords, sum.ManagedRecords, sum.MissingUpstream, sum.StaleRecords,
+			sum.ClassCounts[dnsmanager.RecordClassA], sum.ClassCounts[dnsmanager.RecordClassAAAA], sum.ClassCounts[dnsmanager.RecordClassCNAME], sum.ClassCounts[dnsmanager.RecordClassOther])
+		if sum.DiscoveryReason != "" {
+			fmt.Fprintf(out, "Reason: %s\n", sum.DiscoveryReason)
+		}
+		for _, zs := range sum.ZoneStatuses {
+			fmt.Fprintf(out, "  zone=%s status=%s complete=%v total=%d matched=%d unmatched=%d ambiguous=%d unverified_owner=%d missing=%d last_success=%s err=%s\n",
+				zs.Zone, zs.Status, zs.Complete, zs.TotalRecords, zs.MatchedCount, zs.UnmatchedCount, zs.AmbiguousCount, zs.OwnershipUnverifiedCount, zs.MissingUpstreamCount,
+				formatTimeOrNever(zs.LastSuccessAt), zs.LastError)
+		}
+		if len(recs) == 0 {
+			_, _ = io.WriteString(out, formatEmptyListMessage("Discovered DNS inventory", "run 'clivpn dns discover' or adjust filters"))
+			return nil
+		}
+		for _, r := range recs {
+			fmt.Fprintf(out, "%s | %-6s (class=%-5s) | %-28s -> %-24s | ttl=%d proxied=%v owner=%q ownership_verified=%v state=%s auth=%v stale=%v missing_upstream=%v id=%s rev=%.12s\n",
+				r.Zone, r.RecordType, r.RecordClass, r.Name, r.Content, r.TTL, r.Proxied, r.OwnerTag,
+				r.OwnershipVerified, r.InventoryState, r.Authorized, r.Stale, r.MissingUpstream, r.ProviderRecordID, r.RevisionHash)
+		}
+		return nil
+
 	case "status":
-		eps, _ := st.ListServiceEndpoints()
-		recs, _ := st.ListManagedDNSRecords()
-		locks, _ := st.ListDNSLocks()
+		rt, rerr := automation.NewRuntime(cfg, st)
+		if rerr != nil {
+			return rerr
+		}
+		defer rt.Close()
+		sum, serr := rt.DNSStatus(context.Background(), time.Now().UTC())
+		if serr != nil {
+			return serr
+		}
+		if sum.ZoneStatuses == nil {
+			sum.ZoneStatuses = []storage.DNSZoneDiscoveryStatusRecord{}
+		}
 		outObj := map[string]any{
-			"enabled":              cfg.DNSManager.Enabled,
-			"provider":             cfg.DNSManager.Provider,
-			"allowed_zones":        cfg.DNSManager.AllowedZones,
-			"allow_wildcard_perms": cfg.DNSManager.AllowWildcardPerms,
-			"endpoints_count":      len(eps),
-			"managed_records":      len(recs),
-			"active_locks":         len(locks),
+			"enabled":                  cfg.DNSManager.Enabled,
+			"provider":                 cfg.DNSManager.Provider,
+			"allowed_zones":            cfg.DNSManager.AllowedZones,
+			"allow_wildcard_perms":     cfg.DNSManager.AllowWildcardPerms,
+			"endpoints_count":          sum.EndpointsCount,
+			"managed_records":          sum.ManagedRecords,
+			"discovered_records":       sum.DiscoveredRecords,
+			"missing_upstream_records": sum.MissingUpstream,
+			"stale_records":            sum.StaleRecords,
+			"active_locks":             sum.ActiveLocks,
+			"discovery_state":          sum.DiscoveryState,
+			"discovery_reason":         sum.DiscoveryReason,
+			"discovery_executed":       sum.DiscoveryExecuted,
+			"provider_available":       sum.ProviderAvailable,
+			"verified_zero":            sum.VerifiedZero,
+			"stale":                    sum.Stale,
+			"last_attempt_at":          sum.LastAttemptAt,
+			"last_success_at":          sum.LastSuccessAt,
+			"class_counts":             sum.ClassCounts,
+			"reconciliation_counts":    sum.ReconciliationCount,
+			"zone_statuses":            sum.ZoneStatuses,
 		}
 		if *jsonOut {
 			return writeJSONOut(out, outObj)
 		}
-		fmt.Fprintf(out, "DNS Manager Enabled=%v Provider=%q Zones=%v Endpoints=%d Records=%d ActiveLocks=%d\n",
-			cfg.DNSManager.Enabled, cfg.DNSManager.Provider, cfg.DNSManager.AllowedZones, len(eps), len(recs), len(locks))
+		fmt.Fprintf(out, "DNS Manager Enabled=%v Provider=%q Zones=%v Endpoints=%d ManagedRecords=%d DiscoveredRecords=%d DiscoveryState=%s ActiveLocks=%d\n",
+			cfg.DNSManager.Enabled, cfg.DNSManager.Provider, cfg.DNSManager.AllowedZones,
+			sum.EndpointsCount, sum.ManagedRecords, sum.DiscoveredRecords, sum.DiscoveryState, sum.ActiveLocks)
+		fmt.Fprintf(out, "Discovery: executed=%v provider_available=%v verified_zero=%v stale=%v missing_upstream=%d reason=%s\n",
+			sum.DiscoveryExecuted, sum.ProviderAvailable, sum.VerifiedZero, sum.Stale, sum.MissingUpstream, sum.DiscoveryReason)
+		fmt.Fprintf(out, "Classes: A=%d AAAA=%d CNAME=%d OTHER=%d | Reconcile: matched=%d unmatched=%d ambiguous=%d ownership_unverified=%d authorized=%d\n",
+			sum.ClassCounts[dnsmanager.RecordClassA], sum.ClassCounts[dnsmanager.RecordClassAAAA], sum.ClassCounts[dnsmanager.RecordClassCNAME], sum.ClassCounts[dnsmanager.RecordClassOther],
+			sum.ReconciliationCount[storage.DNSInventoryMatched], sum.ReconciliationCount[storage.DNSInventoryUnmatched], sum.ReconciliationCount[storage.DNSInventoryAmbiguous],
+			sum.ReconciliationCount["ownership_unverified"], sum.ReconciliationCount["authorized"])
+		for _, zs := range sum.ZoneStatuses {
+			fmt.Fprintf(out, "  zone=%s status=%s complete=%v available=%v total=%d pages=%d last_success=%s err=%s\n",
+				zs.Zone, zs.Status, zs.Complete, zs.ProviderAvailable, zs.TotalRecords, zs.PagesFetched, formatTimeOrNever(zs.LastSuccessAt), zs.LastError)
+		}
 		return nil
 
 	case "endpoints":
@@ -732,7 +882,7 @@ func runDNSCLI(out io.Writer, args []string) error {
 }
 
 func runN8NCLI(out io.Writer, args []string) error {
-	const n8nUsage = "usage: clivpn n8n <setup|status|validate|install-templates|workflows|outbox> [flags]\n"
+	const n8nUsage = "usage: clivpn n8n <setup|status|validate|install-templates|workflows|outbox|requeue|flush> [flags]\n"
 	if len(args) == 0 {
 		args = []string{"status"}
 	}
@@ -760,10 +910,16 @@ func runN8NCLI(out io.Writer, args []string) error {
 	ownerEmailFlag := fs.String("owner-email", "", "initial n8n owner email (default admin@clivpn.local)")
 	ownerCredsFlag := fs.String("owner-creds-file", "", "path to store 0600 n8n owner credentials file")
 	skipReloadFlag := fs.Bool("skip-reload", false, "skip restarting clivpn daemon before callback reachability check")
+	idFlag := fs.String("id", "", "target outbox ID to requeue")
+	allFlag := fs.Bool("all", false, "requeue all dead-lettered outbox items up to --limit")
+	workflowFlag := fs.String("workflow", "", "filter by canonical workflow name")
+	limitFlag := fs.Int("limit", 50, "maximum outbox batch size")
+	flushFlag := fs.Bool("flush", false, "attempt bounded outbox dispatch after requeue")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	reordered := reorderFlagsAndPositional(rest, map[string]bool{
 		"config": true, "dir": true, "container": true, "base-url": true,
 		"actor": true, "owner-email": true, "owner-creds-file": true,
+		"id": true, "workflow": true, "limit": true,
 	})
 	if shown, err := parseFlagsOrHelp(fs, reordered, out, n8nUsage); err != nil || shown {
 		return err
@@ -857,8 +1013,9 @@ func runN8NCLI(out io.Writer, args []string) error {
 		if *jsonOut {
 			return writeJSONOut(out, h)
 		}
-		fmt.Fprintf(out, "n8n Enabled=%v Paused=%v Reachable=%v BaseURL=%q OutboxQueued=%d DeadLetter=%d Error=%s\n",
-			h.Enabled, h.Paused, h.Reachable, h.BaseURL, h.OutboxQueued, h.OutboxDeadLetter, h.Error)
+		fmt.Fprintf(out, "n8n Enabled=%v Paused=%v Reachable=%v BaseURL=%q Schema=%s BundledWF=%s OutboxQueued=%d PriorityQueued=%d CoalescedTotal=%d DeadLetter=%d VersionMismatches=%d Error=%s\n",
+			h.Enabled, h.Paused, h.Reachable, h.BaseURL, h.SchemaVersion, h.BundledWorkflowVersion,
+			h.OutboxQueued, h.OutboxPriorityQueued, h.OutboxCoalescedTotal, h.OutboxDeadLetter, h.WorkflowVersionMismatches, h.Error)
 		return nil
 
 	case "workflows":
@@ -877,7 +1034,8 @@ func runN8NCLI(out io.Writer, args []string) error {
 			return nil
 		}
 		for _, w := range execs {
-			fmt.Fprintf(out, "%s | %-28s | %-10s | op=%s\n", w.ExecutionID, w.WorkflowName, w.Status, w.OperationID)
+			fmt.Fprintf(out, "%s | %-28s | %-10s | event=%-26s | wf_ver=%-6s | op=%s\n",
+				w.ExecutionID, w.WorkflowName, w.Status, w.EventType, w.WorkflowVersion, w.OperationID)
 		}
 		return nil
 
@@ -897,9 +1055,74 @@ func runN8NCLI(out io.Writer, args []string) error {
 			return nil
 		}
 		for _, it := range items {
-			fmt.Fprintf(out, "%s | %-28s | %-11s | retries=%d/%d | err=%s\n", it.OutboxID, it.WorkflowName, it.Status, it.RetryCount, it.MaxRetries, it.LastError)
+			fmt.Fprintf(out, "%s | %-28s | %-11s | prio=%d | coalesced=%d | retries=%d/%d | event=%s | wf_ver=%s | err=%s\n",
+				it.OutboxID, it.WorkflowName, it.Status, it.Priority, it.CoalescedCount, it.RetryCount, it.MaxRetries, it.EventType, it.WorkflowVersion, it.LastError)
 		}
 		return nil
+
+	case "requeue":
+		if rt.N8N == nil {
+			return fmt.Errorf("n8n client is unavailable")
+		}
+		var requeued int
+		if strings.TrimSpace(*idFlag) != "" {
+			ok, rerr := rt.N8N.RequeueDeadLetter(strings.TrimSpace(*idFlag), *actorFlag)
+			if rerr != nil {
+				return rerr
+			}
+			if ok {
+				requeued = 1
+			}
+		} else {
+			if !*allFlag && strings.TrimSpace(*workflowFlag) == "" {
+				*allFlag = true
+			}
+			n, rerr := rt.N8N.RequeueAllDeadLetters(*limitFlag, *workflowFlag, *actorFlag)
+			if rerr != nil {
+				return rerr
+			}
+			requeued = n
+		}
+		var sentCount, deferredCount, deadLetter int
+		var flushErr error
+		if *flushFlag && requeued > 0 {
+			sentCount, deferredCount, deadLetter, flushErr = rt.N8N.ProcessOutboxOnce(context.Background(), *limitFlag)
+		}
+		if *jsonOut {
+			_ = writeJSONOut(out, map[string]any{
+				"requeued":    requeued,
+				"flushed":     *flushFlag,
+				"sent":        sentCount,
+				"deferred":    deferredCount,
+				"dead_letter": deadLetter,
+				"flush_error": errString(flushErr),
+			})
+			return flushErr
+		}
+		fmt.Fprintf(out, "Requeued %d dead-letter n8n outbox item(s)\n", requeued)
+		if *flushFlag {
+			fmt.Fprintf(out, "Flush result: sent=%d deferred=%d dead_letter=%d err=%s\n",
+				sentCount, deferredCount, deadLetter, errString(flushErr))
+		}
+		return flushErr
+
+	case "flush":
+		if rt.N8N == nil {
+			return fmt.Errorf("n8n client is unavailable")
+		}
+		sentCount, deferredCount, deadLetter, ferr := rt.N8N.ProcessOutboxOnce(context.Background(), *limitFlag)
+		if *jsonOut {
+			_ = writeJSONOut(out, map[string]any{
+				"sent":        sentCount,
+				"deferred":    deferredCount,
+				"dead_letter": deadLetter,
+				"error":       errString(ferr),
+			})
+			return ferr
+		}
+		fmt.Fprintf(out, "n8n outbox flush: sent=%d deferred=%d dead_letter=%d err=%s\n",
+			sentCount, deferredCount, deadLetter, errString(ferr))
+		return ferr
 
 	default:
 		return fmt.Errorf("unknown n8n subcommand %q", sub)
@@ -1453,4 +1676,11 @@ func isLoopbackRawURL(raw string) bool {
 		return ip.IsLoopback()
 	}
 	return false
+}
+
+func formatTimeOrNever(t time.Time) string {
+	if t.IsZero() {
+		return "never"
+	}
+	return t.UTC().Format(time.RFC3339)
 }

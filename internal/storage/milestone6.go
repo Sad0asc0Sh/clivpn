@@ -34,13 +34,14 @@ type CoordinationLease struct {
 // N8NInstalledWorkflow records what the zero-touch installer deployed so later runs can
 // detect drift and never touch workflows that CLIVPN did not install itself.
 type N8NInstalledWorkflow struct {
-	Name           string    `json:"name"`
-	RemoteID       string    `json:"remote_id"`
-	Checksum       string    `json:"checksum"`
-	Published      bool      `json:"published"`
-	InstalledBy    string    `json:"installed_by"`
-	InstalledAt    time.Time `json:"installed_at"`
-	LastVerifiedAt time.Time `json:"last_verified_at,omitempty"`
+	Name            string    `json:"name"`
+	RemoteID        string    `json:"remote_id"`
+	Checksum        string    `json:"checksum"`
+	WorkflowVersion string    `json:"workflow_version,omitempty"`
+	Published       bool      `json:"published"`
+	InstalledBy     string    `json:"installed_by"`
+	InstalledAt     time.Time `json:"installed_at"`
+	LastVerifiedAt  time.Time `json:"last_verified_at,omitempty"`
 }
 
 // AIRequestRecord is one advisory AI request counted against the operator request budget.
@@ -227,19 +228,19 @@ func (s *Store) UpsertN8NInstalledWorkflow(w N8NInstalledWorkflow) error {
 		return errors.New("workflow name is required")
 	}
 	_, err := s.db.Exec(`INSERT INTO n8n_installed_workflows
-		(name,remote_id,checksum,published,installed_by,installed_at,last_verified_at)
-		VALUES (?,?,?,?,?,?,?)
+		(name,remote_id,checksum,workflow_version,published,installed_by,installed_at,last_verified_at)
+		VALUES (?,?,?,?,?,?,?,?)
 		ON CONFLICT(name) DO UPDATE SET
-			remote_id=excluded.remote_id, checksum=excluded.checksum, published=excluded.published,
-			installed_by=excluded.installed_by, installed_at=excluded.installed_at,
+			remote_id=excluded.remote_id, checksum=excluded.checksum, workflow_version=excluded.workflow_version,
+			published=excluded.published, installed_by=excluded.installed_by, installed_at=excluded.installed_at,
 			last_verified_at=excluded.last_verified_at`,
-		w.Name, w.RemoteID, w.Checksum, boolInt(w.Published), w.InstalledBy,
+		w.Name, w.RemoteID, w.Checksum, w.WorkflowVersion, boolInt(w.Published), w.InstalledBy,
 		unixOrZero(w.InstalledAt), unixOrZero(w.LastVerifiedAt))
 	return err
 }
 
 func (s *Store) ListN8NInstalledWorkflows() ([]N8NInstalledWorkflow, error) {
-	rows, err := s.db.Query(`SELECT name,remote_id,checksum,published,installed_by,installed_at,last_verified_at
+	rows, err := s.db.Query(`SELECT name,remote_id,checksum,workflow_version,published,installed_by,installed_at,last_verified_at
 		FROM n8n_installed_workflows ORDER BY name ASC`)
 	if err != nil {
 		return nil, err
@@ -250,7 +251,7 @@ func (s *Store) ListN8NInstalledWorkflows() ([]N8NInstalledWorkflow, error) {
 		var w N8NInstalledWorkflow
 		var published int
 		var insAt, verAt int64
-		if err := rows.Scan(&w.Name, &w.RemoteID, &w.Checksum, &published, &w.InstalledBy, &insAt, &verAt); err != nil {
+		if err := rows.Scan(&w.Name, &w.RemoteID, &w.Checksum, &w.WorkflowVersion, &published, &w.InstalledBy, &insAt, &verAt); err != nil {
 			return nil, err
 		}
 		w.Published = published == 1

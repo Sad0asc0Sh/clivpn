@@ -10,6 +10,8 @@ import (
 	"clivpn/internal/benchmark"
 	"clivpn/internal/benchmark/aggregate"
 	"clivpn/internal/benchmark/evidence"
+	"clivpn/internal/benchmark/perf"
+	"clivpn/internal/config"
 	"clivpn/internal/geoip"
 	"clivpn/internal/storage"
 )
@@ -19,6 +21,13 @@ import (
 // capability & isolated lab status, service health, open/recurring incidents, recovery outcomes,
 // and missing evidence gaps). Secrets, raw IPs, tokens, and credentials are never added.
 func BuildAIInput(store *storage.Store, since time.Duration, objective string) ai.Input {
+	return BuildAIInputWithPolicy(store, nil, since, objective)
+}
+
+// BuildAIInputWithPolicy extends BuildAIInput with the effective operator policy and
+// protection status. The policy is descriptive context for the AI only: it never grants
+// the AI authority, and the deterministic engine re-reads live policy at authorization.
+func BuildAIInputWithPolicy(store *storage.Store, cfg *config.Config, since time.Duration, objective string) ai.Input {
 	now := time.Now().UTC()
 	in := ai.Input{GeneratedAt: now, Objective: strings.TrimSpace(objective)}
 	if store == nil {
@@ -96,6 +105,8 @@ func BuildAIInput(store *storage.Store, since time.Duration, objective string) a
 	enrichAIWithBenchmarks(store, &in, now)
 	enrichAIWithMilestone3(store, &in, now)
 	enrichAIWithControlPlane(store, &in, now)
+	enrichAIWithPerformanceIntelligence(store, &in, now)
+	enrichAIWithSupervisionContext(store, cfg, &in, now)
 	if len(in.BenchmarkEvidence) == 0 {
 		in.MissingEvidence = append(in.MissingEvidence, "missing_active_benchmark_evidence")
 	}
@@ -436,5 +447,261 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time)
 				Summary:   ev.Summary,
 			})
 		}
+	}
+
+	// Sanitized digital twin inventory & infrastructure dependency graph (no UUIDs, raw IPs, private keys, or sub URLs).
+	invRep, ierr := BuildInfraInventoryReport(store, now)
+	syncStatuses, _ := store.ListInfraSyncStatuses("")
+	drifts, _ := store.ListInfraDriftEvents(storage.InfraDriftFilter{Limit: 12})
+	recentDriftCnt, _ := store.CountInfraDriftEvents(now.Add(-24 * time.Hour))
+	if (ierr == nil && (invRep.InboundCount > 0 || invRep.EdgeCount > 0)) || len(syncStatuses) > 0 || len(drifts) > 0 {
+		summary := &ai.InfrastructureInventorySummary{
+			InboundCount:       invRep.InboundCount,
+			EnabledCount:       invRep.EnabledCount,
+			SpeedInbounds:      invRep.SpeedInbounds,
+			GamingInbounds:     invRep.GamingInbounds,
+			ProtectedInbounds:  invRep.ProtectedInbounds,
+			FrozenInbounds:     invRep.FrozenInbounds,
+			UnmatchedRecords:   invRep.UnmatchedDNSCount,
+			UnmatchedInbounds:  invRep.UnmatchedInboundCnt,
+			AmbiguousRelations: invRep.AmbiguousCount,
+			RecentDriftCount:   recentDriftCnt,
+		}
+		for _, tw := range invRep.Inbounds {
+			summary.Inbounds = append(summary.Inbounds, ai.SanitizedInboundSummary{
+				NodeID:             tw.NodeID,
+				InboundID:          tw.InboundID,
+				DisplayName:        tw.DisplayName,
+				Protocol:           tw.Protocol,
+				Transport:          tw.Transport,
+				Security:           tw.Security,
+				ListenerPort:       int(tw.ListenerPort),
+				AdvertisedPort:     int(tw.AdvertisedPort),
+				Enable:             tw.Enable,
+				PresentUpstream:    tw.PresentUpstream,
+				Stale:              tw.Stale,
+				ObjectiveClass:     tw.ObjectiveClass,
+				RevisionNumber:     int64(tw.RevisionNumber),
+				ConfigRevision:     tw.ConfigRevision,
+				Protected:          tw.Protected,
+				Frozen:             tw.Frozen,
+				ClientCount:        tw.ClientCount,
+				ClientCountKnown:   tw.ClientCountKnown,
+				PublicHostnames:    append([]string(nil), tw.PublicHostnames...),
+				CertSNI:            tw.CertSNI,
+				RelatedRecordCount: len(tw.RelatedRecordKeys),
+			})
+		}
+		for _, e := range invRep.Edges {
+			if e.EdgeKind == "inbound_to_listener" || e.EdgeKind == "listener_to_node" {
+				// Keep structural edges concise in AI context unless ambiguous/stale.
+				if !e.Ambiguous && !e.Stale {
+					continue
+				}
+			}
+			summary.Edges = append(summary.Edges, ai.SanitizedDependencyEdgeSummary{
+				EdgeKind:           e.EdgeKind,
+				Zone:               e.Zone,
+				FQDN:               e.FQDN,
+				NodeID:             e.NodeID,
+				InboundID:          e.InboundID,
+				IPFamily:           e.IPFamily,
+				EvidenceSource:     e.EvidenceSource,
+				MatchReason:        e.MatchReason,
+				Confidence:         e.Confidence,
+				VerificationStatus: e.VerificationStatus,
+				Ambiguous:          e.Ambiguous,
+				Stale:              e.Stale,
+			})
+		}
+		for _, ss := range syncStatuses {
+			summary.SyncStatuses = append(summary.SyncStatuses, ai.SanitizedSyncStatusSummary{
+				TargetType:          ss.TargetType,
+				ProviderName:        ss.ProviderName,
+				SyncMode:            ss.SyncMode,
+				Status:              ss.Status,
+				ConsecutiveFailures: ss.ConsecutiveFailures,
+				RecordsObserved:     ss.RecordsObserved,
+				LastSuccessAt:       ss.LastSuccessAt,
+			})
+		}
+		for _, d := range drifts {
+			summary.RecentDrifts = append(summary.RecentDrifts, ai.SanitizedDriftSummary{
+				EntityType:            d.EntityType,
+				EntityLabel:           d.EntityLabel,
+				Zone:                  d.Zone,
+				NodeID:                d.NodeID,
+				InboundID:             d.InboundID,
+				ChangeKind:            d.ChangeKind,
+				ChangedFields:         append([]string(nil), d.ChangedFields...),
+				ManualChangeSuspected: d.ManualChangeSuspected,
+				ObservedAt:            d.ObservedAt,
+			})
+		}
+		in.Inventory = summary
+	}
+}
+
+func envMeasuredPtr(e perf.MetricEnvelope) *float64 {
+	if e.State != perf.StateMeasured || e.Value == nil {
+		return nil
+	}
+	v := *e.Value
+	return &v
+}
+
+func pctHeadroomPtr(e perf.MetricEnvelope) *float64 {
+	if e.State != perf.StateMeasured || e.Value == nil {
+		return nil
+	}
+	v := *e.Value * 100.0
+	return &v
+}
+
+func enrichAIWithPerformanceIntelligence(store *storage.Store, in *ai.Input, now time.Time) {
+	rep, err := perf.BuildClusterPerformanceReport(store, perf.DefaultOptions(), now)
+	if err != nil {
+		return
+	}
+
+	if len(rep.NodeCapacities) > 0 {
+		rp := &ai.ResourcePressureSummary{
+			ObservedDemandNote: "passive_throughput_is_user_demand_not_maximum_server_capacity",
+		}
+		var overloadedNames []string
+		hasHostTelemetry := false
+		for _, nc := range rep.NodeCapacities {
+			if nc.CPUUtilization.State == perf.StateMeasured || nc.MemoryPressure.State == perf.StateMeasured {
+				hasHostTelemetry = true
+			}
+			var sockPtr *int
+			if nc.SocketsInUse.State == perf.StateMeasured && nc.SocketsInUse.Value != nil {
+				v := int(*nc.SocketsInUse.Value)
+				sockPtr = &v
+			}
+			var fdPtr *float64
+			if nc.SocketFDPressure.State == perf.StateMeasured && nc.SocketFDPressure.Value != nil {
+				v := *nc.SocketFDPressure.Value
+				fdPtr = &v
+			}
+			if nc.Overloaded {
+				rp.OverloadedNodes++
+				overloadedNames = append(overloadedNames, nc.NodeID)
+			}
+			rp.Nodes = append(rp.Nodes, ai.NodeResourcePressureDigest{
+				NodeID:                 nc.NodeID,
+				Online:                 nc.Online,
+				Severity:               nc.Severity,
+				Overloaded:             nc.Overloaded,
+				CPUUtilPct:             envMeasuredPtr(nc.CPUUtilization),
+				CPUStealPct:            envMeasuredPtr(nc.CPUSteal),
+				MemoryPressurePct:      envMeasuredPtr(nc.MemoryPressure),
+				FDUsageRatio:           fdPtr,
+				SocketsInUse:           sockPtr,
+				NetUtilPct:             envMeasuredPtr(nc.NetworkUtilization),
+				NetThroughputMbps:      envMeasuredPtr(nc.NetworkThroughputMbps),
+				AvailableCapacityPct:   pctHeadroomPtr(nc.AvailableCapacity),
+				AvailableCapacityState: string(nc.AvailableCapacity.State),
+				Reasons:                append([]string(nil), nc.OverloadReasons...),
+			})
+		}
+		if rp.OverloadedNodes > 0 {
+			rp.Summary = fmt.Sprintf("%d/%d node(s) experiencing production resource pressure (%s)", rp.OverloadedNodes, len(rp.Nodes), strings.Join(overloadedNames, ", "))
+		} else if hasHostTelemetry {
+			rp.Summary = fmt.Sprintf("%d node(s) within safe resource headroom limits", len(rp.Nodes))
+		} else {
+			rp.Summary = fmt.Sprintf("%d node(s) registered; procfs host pressure metrics missing or unsupported", len(rp.Nodes))
+			in.MissingEvidence = append(in.MissingEvidence, "host_resource_telemetry_missing")
+		}
+		in.ResourcePressure = rp
+	}
+
+	var sawDNSLat bool
+	for _, r := range rep.InboundReports {
+		if r.ServiceProbe.DNSResolutionMs.State == perf.StateMeasured {
+			sawDNSLat = true
+		}
+		dig := ai.InboundQualityDigest{
+			NodeID:                 r.NodeID,
+			InboundID:              r.InboundID,
+			DisplayName:            r.DisplayName,
+			ObjectiveClass:         r.ObjectiveClass,
+			ConfigRevision:         r.ConfigRevision,
+			Enable:                 r.Enable,
+			ServerOverloaded:       r.ServerOverloadDetected,
+			OverloadReasons:        append([]string(nil), r.OverloadReasons...),
+			AvailableCapacityPct:   pctHeadroomPtr(r.NodeCapacity.AvailableCapacity),
+			AvailableCapacityState: string(r.NodeCapacity.AvailableCapacity.State),
+			DNSLatencyMs:           envMeasuredPtr(r.ServiceProbe.DNSResolutionMs),
+			DNSLatencyState:        string(r.ServiceProbe.DNSResolutionMs.State),
+			TLSHealthState:         string(r.ServiceProbe.TLSHealth.State),
+			TLSCertValid:           r.ServiceProbe.TLSCertValid,
+			TLSDaysRemaining:       r.ServiceProbe.TLSDaysRemaining,
+			ActivePrimarySource:    r.Objective.PrimarySource,
+			ObjectiveEligible:      r.Objective.Eligible,
+			ObjectiveScore:         r.Objective.Score,
+			Caveats:                append([]string(nil), r.Caveats...),
+			DeploymentAuthorized:   false,
+		}
+		if r.ActiveOverall != nil {
+			dig.AsymmetricDLUL = r.ActiveOverall.AsymmetricDLUL
+			dig.MisleadingAverageWarning = r.ActiveOverall.MisleadingAverage
+		}
+		if r.PassiveOverall != nil {
+			if r.PassiveOverall.AsymmetricDLUL {
+				dig.AsymmetricDLUL = true
+			}
+			if r.PassiveOverall.MisleadingAverageDetected {
+				dig.MisleadingAverageWarning = true
+			}
+			dig.PassiveConcurrentConns = envMeasuredPtr(r.PassiveOverall.ConcurrentConnections)
+			dig.PassiveHandshakeMs = envMeasuredPtr(r.PassiveOverall.HandshakeLatency)
+			dig.PassiveSessionDurationS = envMeasuredPtr(r.PassiveOverall.SessionDuration)
+		}
+
+		// Merge per-ISP breakdown cleanly (keeping active vs passive in distinct fields).
+		activeByISP := map[string]perf.ActiveISPBenchmarkView{}
+		for _, a := range r.ActiveISPs {
+			if cur, exists := activeByISP[a.ISPFamily]; !exists || (!cur.OperationalEligible && a.OperationalEligible) {
+				activeByISP[a.ISPFamily] = a
+			}
+		}
+		passiveByISP := map[string]perf.PassiveISPTelemetryView{}
+		for _, p := range r.PassiveISPs {
+			passiveByISP[p.ISPFamily] = p
+		}
+		for _, fam := range benchmark.TargetISPFamilies() {
+			row := ai.InboundISPQualityDigest{
+				ISPFamily:   fam,
+				ISPCode:     benchmark.ISPCodeForFamily(fam),
+				ActiveState: string(perf.StateMissing),
+			}
+			if av, ok := activeByISP[fam]; ok {
+				row.ActiveState = av.EvidenceQuality
+				row.ActiveDLMbps = envMeasuredPtr(av.DLGoodput)
+				row.ActiveULMbps = envMeasuredPtr(av.ULGoodput)
+				row.ActiveRTTP95Ms = envMeasuredPtr(av.RTTP95)
+				row.ActiveRTTP99Ms = envMeasuredPtr(av.RTTP99)
+				row.ActiveJitterMs = envMeasuredPtr(av.JitterIPDV)
+				row.ActiveSuccess = envMeasuredPtr(av.SuccessRate)
+			}
+			if pv, ok := passiveByISP[fam]; ok {
+				row.PassiveFresh = pv.Fresh
+				row.PassiveAttempts = pv.Attempts
+				row.PassiveDLMbps = envMeasuredPtr(pv.DLGoodput)
+				row.PassiveULMbps = envMeasuredPtr(pv.ULGoodput)
+				row.PassiveSuccess = envMeasuredPtr(pv.SuccessRate)
+				row.PassiveEarlyDrop = envMeasuredPtr(pv.EarlyDropRate)
+				row.PassiveRTTP50Ms = envMeasuredPtr(pv.RTTP50)
+				row.PassiveRTTP95Ms = envMeasuredPtr(pv.RTTP95)
+				row.PassiveRetransDL = envMeasuredPtr(pv.DLRetransmissionRate)
+				row.PassiveRetransUL = envMeasuredPtr(pv.ULRetransmissionRate)
+			}
+			dig.ISPBreakdown = append(dig.ISPBreakdown, row)
+		}
+		in.InboundQualities = append(in.InboundQualities, dig)
+	}
+	if len(rep.InboundReports) > 0 && !sawDNSLat {
+		in.MissingEvidence = append(in.MissingEvidence, "dns_resolution_latency_missing")
 	}
 }

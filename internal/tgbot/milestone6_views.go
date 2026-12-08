@@ -542,6 +542,17 @@ func (b *Bot) uxInfraViewPage(ctx context.Context, page int) (string, *InlineKey
 		localized(b.cfg.Language, "سرورهای آنلاین", "Online servers"), online, len(nodes),
 		localized(b.cfg.Language, "کل اینباندها", "Inbounds"), len(inbs),
 		localized(b.cfg.Language, "اینباندهای قفل‌شده", "Protected"), len(prots))
+	if invRep, ierr := automation.BuildInfraInventoryReport(b.deps.Store, now); ierr == nil && invRep.InboundCount > 0 {
+		matched := invRep.InboundCount - invRep.UnmatchedInboundCnt
+		if matched < 0 {
+			matched = 0
+		}
+		fmt.Fprintf(&sb, "• %s: <b>%d</b> | %s: <b>%d</b> | %s: <b>%d</b> | %s: <b>%d</b>\n",
+			localized(b.cfg.Language, "همزادهای تطبیق‌یافته", "Matched twins"), matched,
+			localized(b.cfg.Language, "بدون‌نگاشت", "Unmatched"), invRep.UnmatchedInboundCnt,
+			localized(b.cfg.Language, "مبهم", "Ambiguous"), invRep.AmbiguousCount,
+			localized(b.cfg.Language, "کهنه(stale)", "Stale"), invRep.StaleInbounds)
+	}
 	if totalPages > 1 {
 		fmt.Fprintf(&sb, "• %s: %d/%d\n", localized(b.cfg.Language, "صفحه", "Page"), page+1, totalPages)
 	}
@@ -576,6 +587,7 @@ func (b *Bot) uxInfraViewPage(ctx context.Context, page int) (string, *InlineKey
 		}
 	}
 	rows = append(rows,
+		[]InlineKeyboardButton{button(localized(b.cfg.Language, "🧬 داشبورد هوشمند زیرساخت", "🧬 Infra Intelligence Hub"), "auto:inventory"), button(localized(b.cfg.Language, "🔄 همگام‌سازی کامل", "🔄 Synchronize Now"), "infra:sync:now")},
 		[]InlineKeyboardButton{button(localized(b.cfg.Language, "🔧 طرح‌های ضد-DPI", "🔧 Anti-DPI Plans"), "plan"), button(localized(b.cfg.Language, "🔄 سینک 3x-ui", "🔄 Sync 3x-ui"), "sync")},
 		[]InlineKeyboardButton{button(localized(b.cfg.Language, "🖥️ جزئیات سرورها", "🖥️ Nodes"), "nodes"), button(localized(b.cfg.Language, "🧭 ناوگان و نسخه‌ها", "🧭 Fleet & Versions"), "ux:fleet")},
 		[]InlineKeyboardButton{button(localized(b.cfg.Language, "🔗 اشتراک هوشمند", "🔗 Smart Sub"), "ux:subproxy"), button(localized(b.cfg.Language, "🌐 سرویس‌ها و DNS", "🌐 DNS & Services"), "auto:dns")},
@@ -666,6 +678,7 @@ func (b *Bot) uxQualityView(ctx context.Context) (string, *InlineKeyboardMarkup,
 		}
 	}
 	rows := [][]InlineKeyboardButton{
+		{button(localized(b.cfg.Language, "📈 گزارش کیفیت هر اینباند", "📈 Per-Inbound Quality"), "perf:list:0"), button(localized(b.cfg.Language, "🖥️ ظرفیت و فشار منابع", "🖥️ Node Capacity & Pressure"), "perf:nodes")},
 		{button(localized(b.cfg.Language, "📊 ماتریس سلامت", "📊 Health Matrix"), "matrix"), button(localized(b.cfg.Language, "⬇️⬆️ مقایسه دانلود/آپلود", "⬇️⬆️ Speed Comparison"), "updown")},
 		{button(localized(b.cfg.Language, "📍 مقایسه سرورها", "📍 Locations"), "locations"), button(localized(b.cfg.Language, "🎮 جزئیات Gaming", "🎮 Gaming Details"), "bench:gaming")},
 		{button(localized(b.cfg.Language, "🧬 سلامت اجزا", "🧬 Component Health"), "ux:health:components"), button(localized(b.cfg.Language, "🧩 پیش‌نیازها", "🧩 Prerequisites"), "ux:prereqs")},

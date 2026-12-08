@@ -1,21 +1,38 @@
 // Package xui is a read-only client for the MHSanaei/3x-ui REST API
-// (v3.12.0+). It never mutates panel state.
+// (v3.12.0+). It never mutates panel state and never retains client credentials,
+// UUIDs, private keys, or raw unredacted configuration blobs.
 package xui
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// Inbound is the normalized view of one 3x-ui inbound.
+// ExternalProxyEndpoint captures an explicitly advertised public host and port configured in 3x-ui externalProxy.
+type ExternalProxyEndpoint struct {
+	Dest string `json:"dest,omitempty"`
+	Port uint16 `json:"port,omitempty"`
+}
+
+// Inbound is the sanitized, normalized view of one 3x-ui inbound.
+// Public connection hostnames, certificate names, transport metadata, and external decoy
+// destinations (e.g. Reality target/dest) are kept in strictly separate fields.
 type Inbound struct {
 	ID        int    `json:"id"`
 	Port      uint16 `json:"port"`
@@ -26,6 +43,33 @@ type Inbound struct {
 	Remark    string `json:"remark"`
 	Enable    bool   `json:"enable"`
 	Direct    bool   `json:"direct"`
+
+	PanelID              string                  `json:"panel_id,omitempty"`
+	Listen               string                  `json:"listen,omitempty"`
+	AdvertisedPort       uint16                  `json:"advertised_port,omitempty"`
+	ExternalEndpoints    []ExternalProxyEndpoint `json:"external_endpoints,omitempty"`
+	PublicHostnames      []string                `json:"public_hostnames,omitempty"`
+	CertSNI              string                  `json:"cert_sni,omitempty"`
+	CertNames            []string                `json:"cert_names,omitempty"`
+	CertALPN             []string                `json:"cert_alpn,omitempty"`
+	HasCertFile          bool                    `json:"has_cert_file,omitempty"`
+	RealityServerNames   []string                `json:"reality_server_names,omitempty"`
+	RealityTarget        string                  `json:"reality_target,omitempty"`
+	TransportHost        string                  `json:"transport_host,omitempty"`
+	TransportPath        string                  `json:"transport_path,omitempty"`
+	TransportMode        string                  `json:"transport_mode,omitempty"`
+	ServiceName          string                  `json:"service_name,omitempty"`
+	SniffingEnabled      bool                    `json:"sniffing_enabled,omitempty"`
+	ClientCount          int                     `json:"client_count,omitempty"`
+	ActiveClientCount    int                     `json:"active_client_count,omitempty"`
+	ClientCountKnown     bool                    `json:"client_count_known,omitempty"`
+	UpBytes              int64                   `json:"up_bytes,omitempty"`
+	DownBytes            int64                   `json:"down_bytes,omitempty"`
+	TotalBytesLimit      int64                   `json:"total_bytes_limit,omitempty"`
+	ExpiryTimeUnix       int64                   `json:"expiry_time_unix,omitempty"`
+	TrafficCountersKnown bool                    `json:"traffic_counters_known,omitempty"`
+	MetadataIncomplete   bool                    `json:"metadata_incomplete,omitempty"`
+	ParseWarnings        []string                `json:"parse_warnings,omitempty"`
 }
 
 // Node is one connected 3x-ui node (multi-node panels).
@@ -36,12 +80,31 @@ type Node struct {
 	Online bool   `json:"online"`
 }
 
+// PanelChangeEvent describes an optional upstream change notification event from 3x-ui.
+type PanelChangeEvent struct {
+	InboundID  int       `json:"inbound_id"`
+	Action     string    `json:"action"`
+	OccurredAt time.Time `json:"occurred_at,omitempty"`
+}
+
+// PanelChangeFeed describes whether the upstream panel supports a read-only change-event stream.
+type PanelChangeFeed struct {
+	Supported  bool               `json:"supported"`
+	HasChanges bool               `json:"has_changes"`
+	Cursor     string             `json:"cursor,omitempty"`
+	Events     []PanelChangeEvent `json:"events,omitempty"`
+	Reason     string             `json:"reason,omitempty"`
+}
+
 type Client struct {
-	baseURL string
-	token   string
-	user    string
-	pass    string
-	hc      *http.Client
+	baseURL        string
+	token          string
+	user           string
+	pass           string
+	hc             *http.Client
+	maxRetries     int
+	baseRetryDelay time.Duration
+	maxRetryDelay  time.Duration
 }
 
 func NewClient(baseURL, apiToken, username, password string) (*Client, error) {
@@ -50,57 +113,185 @@ func NewClient(baseURL, apiToken, username, password string) (*Client, error) {
 	}
 	jar, _ := cookiejar.New(nil)
 	return &Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		token:   apiToken,
-		user:    username,
-		pass:    password,
-		hc:      &http.Client{Timeout: 15 * time.Second, Jar: jar},
+		baseURL:        strings.TrimRight(baseURL, "/"),
+		token:          apiToken,
+		user:           username,
+		pass:           password,
+		hc:             &http.Client{Timeout: 15 * time.Second, Jar: jar},
+		maxRetries:     2,
+		baseRetryDelay: 200 * time.Millisecond,
+		maxRetryDelay:  3 * time.Second,
 	}, nil
+}
+
+// SetRetryPolicy configures bounded timeout, retry attempts, and exponential backoff limits for read-only calls.
+func (c *Client) SetRetryPolicy(timeout time.Duration, maxRetries int, baseDelay, maxDelay time.Duration) {
+	if c == nil {
+		return
+	}
+	if timeout > 0 && c.hc != nil {
+		c.hc.Timeout = timeout
+	}
+	if maxRetries >= 0 {
+		if maxRetries > 5 {
+			maxRetries = 5
+		}
+		c.maxRetries = maxRetries
+	}
+	if baseDelay > 0 {
+		c.baseRetryDelay = baseDelay
+	}
+	if maxDelay > 0 {
+		c.maxRetryDelay = maxDelay
+	}
+}
+
+// PanelIdentity returns a stable, redacted identifier derived from the normalized panel endpoint
+// (scheme, host, and path, without credentials or raw URL secret path exposure).
+func (c *Client) PanelIdentity() string {
+	if c == nil || strings.TrimSpace(c.baseURL) == "" {
+		return "panel-default"
+	}
+	u, err := url.Parse(strings.TrimSpace(c.baseURL))
+	if err != nil {
+		sum := sha256.Sum256([]byte(strings.TrimSpace(c.baseURL)))
+		return "panel-" + hex.EncodeToString(sum[:6])
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	canon := strings.ToLower(strings.TrimRight(u.String(), "/"))
+	sum := sha256.Sum256([]byte(canon))
+	return "panel-" + hex.EncodeToString(sum[:6])
 }
 
 // Login authenticates via session login when no API token is configured.
 func (c *Client) Login() error {
+	return c.LoginContext(context.Background())
+}
+
+// LoginContext authenticates via session login respecting ctx timeouts and cancellations.
+func (c *Client) LoginContext(ctx context.Context) error {
 	if c.token != "" {
 		return nil
 	}
-	form := url.Values{"username": {c.user}, "password": {c.pass}}
-	resp, err := c.hc.PostForm(c.baseURL+"/login", form)
-	if err != nil {
-		return err
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	var r struct {
-		Success bool   `json:"success"`
-		Msg     string `json:"msg"`
+	form := url.Values{"username": {c.user}, "password": {c.pass}}.Encode()
+	var lastErr error
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return lastErr
+			}
+			return ctx.Err()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/login", strings.NewReader(form))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := c.hc.Do(req)
+		if err != nil {
+			lastErr = unwrapURLErr(err)
+			if attempt >= c.maxRetries || !isRetryableXUIErr(err) {
+				return lastErr
+			}
+			if serr := sleepXUIWithJitter(ctx, attempt, c.baseRetryDelay, c.maxRetryDelay); serr != nil {
+				return lastErr
+			}
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			lastErr = fmt.Errorf("3x-ui login HTTP %d", resp.StatusCode)
+			if attempt >= c.maxRetries {
+				return lastErr
+			}
+			if serr := sleepXUIWithJitter(ctx, attempt, c.baseRetryDelay, c.maxRetryDelay); serr != nil {
+				return lastErr
+			}
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("3x-ui login HTTP %d", resp.StatusCode)
+		}
+		var r struct {
+			Success bool   `json:"success"`
+			Msg     string `json:"msg"`
+		}
+		if err := json.Unmarshal(body, &r); err != nil || !r.Success {
+			return fmt.Errorf("3x-ui login failed: %s", strings.TrimSpace(string(body)))
+		}
+		return nil
 	}
-	if err := json.Unmarshal(body, &r); err != nil || !r.Success {
-		return fmt.Errorf("3x-ui login failed: %s", strings.TrimSpace(string(body)))
-	}
-	return nil
+	return lastErr
 }
 
 func (c *Client) do(method, path string) ([]byte, error) {
-	req, err := http.NewRequest(method, c.baseURL+path, nil)
-	if err != nil {
-		return nil, err
+	return c.doContext(context.Background(), method, path)
+}
+
+func (c *Client) doContext(ctx context.Context, method, path string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	var lastErr error
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		resp, err := c.hc.Do(req)
+		if err != nil {
+			lastErr = unwrapURLErr(err)
+			if attempt >= c.maxRetries || !isRetryableXUIErr(err) {
+				return nil, lastErr
+			}
+			if serr := sleepXUIWithJitter(ctx, attempt, c.baseRetryDelay, c.maxRetryDelay); serr != nil {
+				return nil, lastErr
+			}
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			if attempt >= c.maxRetries {
+				return nil, lastErr
+			}
+			if serr := sleepXUIWithJitter(ctx, attempt, c.baseRetryDelay, c.maxRetryDelay); serr != nil {
+				return nil, lastErr
+			}
+			continue
+		}
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			lastErr = fmt.Errorf("%s %s: HTTP %d", method, path, resp.StatusCode)
+			if attempt >= c.maxRetries {
+				return nil, lastErr
+			}
+			if serr := sleepXUIWithJitter(ctx, attempt, c.baseRetryDelay, c.maxRetryDelay); serr != nil {
+				return nil, lastErr
+			}
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("%s %s: HTTP %d", method, path, resp.StatusCode)
+		}
+		return body, nil
 	}
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s %s: HTTP %d", method, path, resp.StatusCode)
-	}
-	return body, nil
+	return nil, lastErr
 }
 
 type apiEnvelope struct {
@@ -109,13 +300,18 @@ type apiEnvelope struct {
 	Obj     json.RawMessage `json:"obj"`
 }
 
-// ListInbounds fetches all inbounds and normalizes transport/security.
-// v3.12.0+: GET /panel/api/inbounds/list/slim first (no huge client lists),
-// falling back to GET /panel/api/inbounds/list when /slim is unavailable.
+// ListInbounds fetches all inbounds and normalizes listener, transport, TLS/Reality,
+// explicit public endpoint metadata, and aggregate counters without retaining secrets.
+// v3.12.0+: GET /panel/api/inbounds/list/slim first, falling back to GET /panel/api/inbounds/list.
 func (c *Client) ListInbounds() ([]Inbound, error) {
-	body, err := c.do("GET", "/panel/api/inbounds/list/slim")
-	if err != nil && strings.Contains(err.Error(), "HTTP 404") {
-		body, err = c.do("GET", "/panel/api/inbounds/list")
+	return c.ListInboundsContext(context.Background())
+}
+
+// ListInboundsContext runs ListInbounds respecting ctx timeouts and cancellations.
+func (c *Client) ListInboundsContext(ctx context.Context) ([]Inbound, error) {
+	body, err := c.doContext(ctx, "GET", "/panel/api/inbounds/list/slim")
+	if err != nil && (strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405")) {
+		body, err = c.doContext(ctx, "GET", "/panel/api/inbounds/list")
 	}
 	if err != nil {
 		return nil, err
@@ -130,66 +326,462 @@ func (c *Client) ListInbounds() ([]Inbound, error) {
 	var raw []struct {
 		ID             int             `json:"id"`
 		Port           uint16          `json:"port"`
+		Listen         string          `json:"listen"`
 		Protocol       string          `json:"protocol"`
+		Settings       json.RawMessage `json:"settings"`
 		StreamSettings json.RawMessage `json:"streamSettings"`
+		Sniffing       json.RawMessage `json:"sniffing"`
+		ExternalProxy  json.RawMessage `json:"externalProxy"`
 		Tag            string          `json:"tag"`
 		Remark         string          `json:"remark"`
 		Enable         bool            `json:"enable"`
+		Up             *int64          `json:"up"`
+		Down           *int64          `json:"down"`
+		Total          *int64          `json:"total"`
+		ExpiryTime     *int64          `json:"expiryTime"`
 	}
 	if err := json.Unmarshal(env.Obj, &raw); err != nil {
 		return nil, fmt.Errorf("inbounds obj: %w", err)
 	}
+	panelID := c.PanelIdentity()
 	out := make([]Inbound, 0, len(raw))
 	for _, r := range raw {
 		i := Inbound{
-			ID: r.ID, Port: r.Port, Protocol: strings.ToLower(r.Protocol),
-			Tag: r.Tag, Remark: r.Remark, Enable: r.Enable,
-			Transport: "tcp", Security: "none",
+			ID:        r.ID,
+			Port:      r.Port,
+			Listen:    strings.TrimSpace(r.Listen),
+			Protocol:  strings.ToLower(strings.TrimSpace(r.Protocol)),
+			Tag:       strings.TrimSpace(r.Tag),
+			Remark:    strings.TrimSpace(r.Remark),
+			Enable:    r.Enable,
+			Transport: "tcp",
+			Security:  "none",
+			PanelID:   panelID,
 		}
-		network, security := parseStreamSettings(r.StreamSettings)
-		if network != "" {
-			i.Transport = strings.ToLower(network)
+		if r.Up != nil || r.Down != nil || r.Total != nil || r.ExpiryTime != nil {
+			i.TrafficCountersKnown = true
+			if r.Up != nil {
+				i.UpBytes = *r.Up
+			}
+			if r.Down != nil {
+				i.DownBytes = *r.Down
+			}
+			if r.Total != nil {
+				i.TotalBytesLimit = *r.Total
+			}
+			if r.ExpiryTime != nil {
+				i.ExpiryTimeUnix = *r.ExpiryTime
+			}
 		}
-		if security != "" {
-			i.Security = strings.ToLower(security)
+
+		parseStreamMetadata(r.StreamSettings, &i)
+		parseSettingsMetadata(r.Settings, &i)
+		parseSniffingMetadata(r.Sniffing, &i)
+		if len(bytes.TrimSpace(r.ExternalProxy)) > 0 {
+			mergeExternalProxies(r.ExternalProxy, &i)
 		}
+
+		i.PublicHostnames = dedupeSortedLowerHosts(i.PublicHostnames)
+		i.CertNames = dedupeSortedLowerHosts(i.CertNames)
+		i.RealityServerNames = dedupeSortedLowerHosts(i.RealityServerNames)
+		i.CertALPN = dedupeSortedStrings(i.CertALPN)
 		i.Direct = isDirect(i)
 		out = append(out, i)
 	}
 	return out, nil
 }
 
-// parseStreamSettings handles both forms returned by 3x-ui:
-//   - v3.12.0 /slim: a JSON object {"network":"...","security":"..."}
-//   - older /list:   a stringified JSON string "{\"network\":...}"
-//
-// It returns empty strings when absent or unparseable.
+// parseStreamSettings handles both object-form and stringified JSON returned by 3x-ui.
 func parseStreamSettings(raw json.RawMessage) (network, security string) {
-	raw = json.RawMessage(strings.TrimSpace(string(raw)))
-	if len(raw) == 0 || string(raw) == "null" {
+	obj, err := parseFlexJSONObject(raw)
+	if err != nil || len(obj) == 0 {
 		return "", ""
 	}
-	var ss struct {
-		Network  string `json:"network"`
-		Security string `json:"security"`
+	return stringField(obj, "network"), stringField(obj, "security")
+}
+
+func parseFlexJSONObject(raw json.RawMessage) (map[string]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
 	}
-	switch raw[0] {
-	case '"':
+	if trimmed[0] == '"' {
 		var s string
-		if json.Unmarshal(raw, &s) != nil {
-			return "", ""
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, fmt.Errorf("invalid stringified json: %w", err)
 		}
-		if json.Unmarshal([]byte(s), &ss) != nil {
-			return "", ""
+		s = strings.TrimSpace(s)
+		if s == "" || s == "null" {
+			return nil, nil
 		}
-	case '{':
-		if json.Unmarshal(raw, &ss) != nil {
-			return "", ""
-		}
-	default:
-		return "", ""
+		trimmed = []byte(s)
 	}
-	return ss.Network, ss.Security
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("expected json object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+func parseFlexJSONArray(raw json.RawMessage) ([]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" || s == "null" {
+			return nil, nil
+		}
+		trimmed = []byte(s)
+	}
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, fmt.Errorf("expected json array")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var arr []any
+	if err := dec.Decode(&arr); err != nil {
+		return nil, err
+	}
+	return arr, nil
+}
+
+func parseStreamMetadata(raw json.RawMessage, dst *Inbound) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`)) {
+		dst.MetadataIncomplete = true
+		dst.ParseWarnings = append(dst.ParseWarnings, "streamSettings empty or missing")
+		return
+	}
+	obj, err := parseFlexJSONObject(raw)
+	if err != nil {
+		dst.MetadataIncomplete = true
+		dst.ParseWarnings = append(dst.ParseWarnings, fmt.Sprintf("malformed streamSettings: %v", err))
+		return
+	}
+	if len(obj) == 0 {
+		dst.MetadataIncomplete = true
+		dst.ParseWarnings = append(dst.ParseWarnings, "streamSettings object empty")
+		return
+	}
+	if netw := strings.ToLower(stringField(obj, "network")); netw != "" {
+		dst.Transport = netw
+	}
+	if sec := strings.ToLower(stringField(obj, "security")); sec != "" {
+		dst.Security = sec
+	}
+
+	// Explicit externalProxy endpoints define public connection hostnames and optional advertised ports.
+	if epRaw, ok := obj["externalProxy"]; ok && epRaw != nil {
+		if epArr, ok := epRaw.([]any); ok {
+			applyExternalProxySlice(epArr, dst)
+		}
+	}
+
+	// Certificate metadata (distinct from public connection hostnames).
+	if tlsObj := mapField(obj, "tlsSettings"); len(tlsObj) > 0 {
+		if sni := normalizeHostname(stringField(tlsObj, "serverName")); sni != "" {
+			dst.CertSNI = sni
+			dst.CertNames = append(dst.CertNames, sni)
+		}
+		if subTLS := mapField(tlsObj, "settings"); len(subTLS) > 0 {
+			if sni := normalizeHostname(stringField(subTLS, "serverName")); sni != "" && dst.CertSNI == "" {
+				dst.CertSNI = sni
+			}
+			if sni := normalizeHostname(stringField(subTLS, "serverName")); sni != "" {
+				dst.CertNames = append(dst.CertNames, sni)
+			}
+		}
+		for _, a := range stringSliceField(tlsObj, "alpn") {
+			dst.CertALPN = append(dst.CertALPN, a)
+		}
+		if certs, ok := tlsObj["certificates"].([]any); ok {
+			for _, item := range certs {
+				if cm, ok := item.(map[string]any); ok {
+					if stringField(cm, "certificateFile") != "" || stringField(cm, "certificate") != "" {
+						dst.HasCertFile = true
+					}
+					if oneSNI := normalizeHostname(stringField(cm, "serverName")); oneSNI != "" {
+						dst.CertNames = append(dst.CertNames, oneSNI)
+					}
+				}
+			}
+		}
+	}
+
+	// Reality decoy/target destination & serverNames MUST stay isolated from public hostnames.
+	if realObj := mapField(obj, "realitySettings"); len(realObj) > 0 {
+		if targ := stringField(realObj, "target"); targ != "" {
+			dst.RealityTarget = targ
+		} else if dest := stringField(realObj, "dest"); dest != "" {
+			dst.RealityTarget = dest
+		}
+		for _, sn := range stringSliceField(realObj, "serverNames") {
+			if clean := normalizeHostname(sn); clean != "" {
+				dst.RealityServerNames = append(dst.RealityServerNames, clean)
+				dst.CertNames = append(dst.CertNames, clean)
+			}
+		}
+	}
+
+	// Transport metadata (Host headers, paths, gRPC service names) distinct from certificates/public endpoints.
+	for _, key := range []string{"wsSettings", "httpupgradeSettings"} {
+		if ws := mapField(obj, key); len(ws) > 0 {
+			if p := stringField(ws, "path"); p != "" {
+				dst.TransportPath = p
+			}
+			if h := normalizeHostname(stringField(ws, "host")); h != "" {
+				dst.TransportHost = h
+			}
+			if hdrs := mapField(ws, "headers"); len(hdrs) > 0 {
+				if h := normalizeHostname(caseInsensitiveField(hdrs, "host")); h != "" && dst.TransportHost == "" {
+					dst.TransportHost = h
+				}
+			}
+		}
+	}
+	for _, key := range []string{"xhttpSettings", "splithttpSettings"} {
+		if xh := mapField(obj, key); len(xh) > 0 {
+			if p := stringField(xh, "path"); p != "" {
+				dst.TransportPath = p
+			}
+			if h := normalizeHostname(stringField(xh, "host")); h != "" {
+				dst.TransportHost = h
+			}
+			if m := strings.ToLower(stringField(xh, "mode")); m != "" {
+				dst.TransportMode = m
+			}
+		}
+	}
+	if grpc := mapField(obj, "grpcSettings"); len(grpc) > 0 {
+		if sn := stringField(grpc, "serviceName"); sn != "" {
+			dst.ServiceName = sn
+		}
+		if auth := normalizeHostname(stringField(grpc, "authority")); auth != "" && dst.TransportHost == "" {
+			dst.TransportHost = auth
+		}
+	}
+	if httpObj := mapField(obj, "httpSettings"); len(httpObj) > 0 {
+		if p := stringField(httpObj, "path"); p != "" && dst.TransportPath == "" {
+			dst.TransportPath = p
+		}
+		if hosts := stringSliceField(httpObj, "host"); len(hosts) > 0 && dst.TransportHost == "" {
+			if h := normalizeHostname(hosts[0]); h != "" {
+				dst.TransportHost = h
+			}
+		}
+	}
+}
+
+func mergeExternalProxies(raw json.RawMessage, dst *Inbound) {
+	arr, err := parseFlexJSONArray(raw)
+	if err != nil {
+		dst.ParseWarnings = append(dst.ParseWarnings, fmt.Sprintf("malformed externalProxy: %v", err))
+		return
+	}
+	applyExternalProxySlice(arr, dst)
+}
+
+func applyExternalProxySlice(arr []any, dst *Inbound) {
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		dest := normalizeHostname(stringField(m, "dest"))
+		port := uint16Field(m, "port")
+		if dest == "" && port == 0 {
+			continue
+		}
+		dst.ExternalEndpoints = append(dst.ExternalEndpoints, ExternalProxyEndpoint{
+			Dest: dest,
+			Port: port,
+		})
+		if dest != "" && isDNSNameOrHost(dest) {
+			dst.PublicHostnames = append(dst.PublicHostnames, dest)
+		}
+		if dst.AdvertisedPort == 0 && port > 0 {
+			dst.AdvertisedPort = port
+		}
+	}
+}
+
+func parseSettingsMetadata(raw json.RawMessage, dst *Inbound) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`)) {
+		return
+	}
+	obj, err := parseFlexJSONObject(raw)
+	if err != nil {
+		dst.MetadataIncomplete = true
+		dst.ParseWarnings = append(dst.ParseWarnings, fmt.Sprintf("malformed settings: %v", err))
+		return
+	}
+	if obj == nil {
+		return
+	}
+	// Never extract client UUIDs, passwords, emails, or private secrets — count aggregate records only.
+	if clients, ok := obj["clients"].([]any); ok {
+		dst.ClientCountKnown = true
+		dst.ClientCount = len(clients)
+		active := 0
+		for _, c := range clients {
+			cm, ok := c.(map[string]any)
+			if !ok {
+				continue
+			}
+			if en, exists := cm["enable"]; !exists {
+				active++
+			} else if b, ok := en.(bool); ok && b {
+				active++
+			}
+		}
+		dst.ActiveClientCount = active
+	}
+}
+
+func parseSniffingMetadata(raw json.RawMessage, dst *Inbound) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`)) {
+		return
+	}
+	obj, err := parseFlexJSONObject(raw)
+	if err != nil {
+		dst.ParseWarnings = append(dst.ParseWarnings, fmt.Sprintf("malformed sniffing: %v", err))
+		return
+	}
+	if obj == nil {
+		return
+	}
+	if b, ok := obj["enabled"].(bool); ok {
+		dst.SniffingEnabled = b
+	}
+}
+
+func mapField(obj map[string]any, key string) map[string]any {
+	v, ok := obj[key]
+	if !ok || v == nil {
+		return nil
+	}
+	m, _ := v.(map[string]any)
+	return m
+}
+
+func stringField(obj map[string]any, key string) string {
+	v, ok := obj[key]
+	if !ok || v == nil {
+		return ""
+	}
+	s, _ := v.(string)
+	return strings.TrimSpace(s)
+}
+
+func caseInsensitiveField(obj map[string]any, want string) string {
+	for k, v := range obj {
+		if strings.EqualFold(k, want) {
+			s, _ := v.(string)
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func stringSliceField(obj map[string]any, key string) []string {
+	v, ok := obj[key]
+	if !ok || v == nil {
+		return nil
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	for _, it := range arr {
+		if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, strings.TrimSpace(s))
+		}
+	}
+	return out
+}
+
+func uint16Field(obj map[string]any, key string) uint16 {
+	v, ok := obj[key]
+	if !ok || v == nil {
+		return 0
+	}
+	switch n := v.(type) {
+	case json.Number:
+		i, err := n.Int64()
+		if err == nil && i > 0 && i <= 65535 {
+			return uint16(i)
+		}
+	case float64:
+		if n > 0 && n <= 65535 {
+			return uint16(n)
+		}
+	case string:
+		if i, err := strconv.Atoi(strings.TrimSpace(n)); err == nil && i > 0 && i <= 65535 {
+			return uint16(i)
+		}
+	}
+	return 0
+}
+
+func normalizeHostname(s string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+}
+
+func isDNSNameOrHost(s string) bool {
+	if s == "" || s == "0.0.0.0" || s == "::" || s == "localhost" {
+		return false
+	}
+	return true
+}
+
+func dedupeSortedLowerHosts(xs []string) []string {
+	if len(xs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(xs))
+	out := make([]string, 0, len(xs))
+	for _, s := range xs {
+		clean := normalizeHostname(s)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func dedupeSortedStrings(xs []string) []string {
+	if len(xs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(xs))
+	out := make([]string, 0, len(xs))
+	for _, s := range xs {
+		clean := strings.TrimSpace(s)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // isDirect tags an inbound as a Direct connection endpoint. Phase 1
@@ -209,9 +801,14 @@ func isDirect(i Inbound) bool {
 // falling back to GET /panel/api/nodes. Panels without a nodes API
 // (single-node installs) return an empty list, not an error.
 func (c *Client) ListNodes() ([]Node, error) {
-	body, err := c.do("GET", "/panel/api/nodes/list")
+	return c.ListNodesContext(context.Background())
+}
+
+// ListNodesContext runs ListNodes respecting ctx timeouts and cancellations.
+func (c *Client) ListNodesContext(ctx context.Context) ([]Node, error) {
+	body, err := c.doContext(ctx, "GET", "/panel/api/nodes/list")
 	if err != nil && (strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405")) {
-		body, err = c.do("GET", "/panel/api/nodes")
+		body, err = c.doContext(ctx, "GET", "/panel/api/nodes")
 	}
 	if err != nil {
 		if strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405") {
@@ -224,17 +821,24 @@ func (c *Client) ListNodes() ([]Node, error) {
 		return nil, nil
 	}
 	var raw []struct {
-		ID      json.Number `json:"id"`
-		Name    string      `json:"name"`
-		Address string      `json:"address"`
-		Online  bool        `json:"online"`
+		ID      json.RawMessage `json:"id"`
+		Name    string          `json:"name"`
+		Address string          `json:"address"`
+		Online  bool            `json:"online"`
 	}
 	if err := json.Unmarshal(env.Obj, &raw); err != nil {
 		return nil, nil
 	}
 	out := make([]Node, 0, len(raw))
 	for _, r := range raw {
-		out = append(out, Node{ID: r.ID.String(), Name: r.Name, Addr: r.Address, Online: r.Online})
+		nid := strings.TrimSpace(string(r.ID))
+		if len(nid) >= 2 && nid[0] == '"' {
+			var s string
+			if json.Unmarshal(r.ID, &s) == nil {
+				nid = strings.TrimSpace(s)
+			}
+		}
+		out = append(out, Node{ID: nid, Name: r.Name, Addr: r.Address, Online: r.Online})
 	}
 	return out, nil
 }
@@ -373,6 +977,102 @@ func (c *Client) CheckConnectivity(ctx context.Context) error {
 		return fmt.Errorf("3x-ui API response invalid or unauthorized")
 	}
 	return nil
+}
+
+// CheckChangeEventsContext probes an optional read-only panel change feed endpoint.
+// Standard 3x-ui versions return HTTP 404/405, causing Supported=false so the sync engine
+// uses polling fallback cleanly.
+func (c *Client) CheckChangeEventsContext(ctx context.Context, since time.Time, cursor string) (PanelChangeFeed, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	q := url.Values{}
+	if !since.IsZero() {
+		q.Set("since", strconv.FormatInt(since.UTC().Unix(), 10))
+	}
+	if strings.TrimSpace(cursor) != "" {
+		q.Set("cursor", strings.TrimSpace(cursor))
+	}
+	path := "/panel/api/inbounds/events"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	body, err := c.doContext(ctx, http.MethodGet, path)
+	if err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "HTTP 404") || strings.Contains(msg, "HTTP 405") || strings.Contains(msg, "HTTP 501") {
+			return PanelChangeFeed{Supported: false, Reason: "panel change feed unavailable; polling fallback active"}, nil
+		}
+		return PanelChangeFeed{}, err
+	}
+	var env struct {
+		Success bool `json:"success"`
+		Obj     struct {
+			Cursor     string             `json:"cursor"`
+			HasChanges bool               `json:"has_changes"`
+			Events     []PanelChangeEvent `json:"events"`
+		} `json:"obj"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil || !env.Success {
+		return PanelChangeFeed{Supported: false, Reason: "panel change feed unrecognized; polling fallback active"}, nil
+	}
+	return PanelChangeFeed{
+		Supported:  true,
+		HasChanges: env.Obj.HasChanges || len(env.Obj.Events) > 0,
+		Cursor:     env.Obj.Cursor,
+		Events:     env.Obj.Events,
+	}, nil
+}
+
+func isRetryableXUIErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func sleepXUIWithJitter(ctx context.Context, attempt int, baseDelay, maxDelay time.Duration) error {
+	if baseDelay <= 0 {
+		baseDelay = 200 * time.Millisecond
+	}
+	if maxDelay <= 0 {
+		maxDelay = 3 * time.Second
+	}
+	wait := baseDelay << attempt
+	if wait > maxDelay {
+		wait = maxDelay
+	}
+	if capJ := wait / 4; capJ > 0 {
+		var buf [8]byte
+		if _, err := rand.Read(buf[:]); err == nil {
+			n := binary.LittleEndian.Uint64(buf[:])
+			wait += time.Duration(n % uint64(capJ+1))
+		}
+	}
+	if wait > maxDelay {
+		wait = maxDelay
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			return context.DeadlineExceeded
+		}
+		if wait > rem {
+			wait = rem
+		}
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func unwrapURLErr(err error) error {

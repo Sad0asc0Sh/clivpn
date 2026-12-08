@@ -15,6 +15,8 @@ import (
 type Stats struct {
 	PPS                    float64 `json:"pps"`
 	PortsObserved          int     `json:"ports_observed"`
+	ConcurrentConns        int     `json:"concurrent_conns,omitempty"`
+	ConcurrentKnown        bool    `json:"concurrent_known,omitempty"`
 	Status                 string  `json:"collector_status"`
 	ScannerPacketsFiltered uint64  `json:"scanner_packets_filtered,omitempty"`
 }
@@ -155,6 +157,8 @@ func (c *Collector) flush(now, start time.Time) {
 	c.OnFlush(buckets, events, Stats{
 		PPS:                    pps,
 		PortsObserved:          nports,
+		ConcurrentConns:        c.tracker.ConcurrentConns(),
+		ConcurrentKnown:        true,
 		Status:                 "running",
 		ScannerPacketsFiltered: c.tracker.ScannerPacketsFiltered(),
 	})

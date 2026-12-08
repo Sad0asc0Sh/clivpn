@@ -83,12 +83,18 @@ type MCP interface {
 
 // Plan is one recommended anti-DPI action (dry-run preview).
 type Plan struct {
-	Index     int            `json:"index"`
-	NodeID    string         `json:"node_id"`
-	InboundID int            `json:"inbound_id"`
-	Action    string         `json:"action"`
-	Reason    string         `json:"reason"`
-	After     map[string]any `json:"after"` // changed fields preview
+	Index                   int            `json:"index"`
+	NodeID                  string         `json:"node_id"`
+	InboundID               int            `json:"inbound_id"`
+	Action                  string         `json:"action"`
+	Reason                  string         `json:"reason"`
+	After                   map[string]any `json:"after"` // changed fields preview
+	ExpectedRevision        string         `json:"expected_revision,omitempty"`
+	LabRunID                string         `json:"lab_run_id,omitempty"`
+	AuthorizationRef        string         `json:"authorization_ref,omitempty"`
+	ExplicitApproval        bool           `json:"explicit_approval,omitempty"`
+	RequireExplicitApproval bool           `json:"require_explicit_approval,omitempty"`
+	Autonomous              bool           `json:"autonomous,omitempty"`
 }
 
 // Options configures engine internals. The zero value is production-safe.
@@ -100,6 +106,35 @@ type Options struct {
 	SnapshotKeyPath string
 	// OwnerID overrides the lock owner identity.
 	OwnerID string
+	// HealthVerifier performs independent post-change runtime health verification
+	// (never equating panel write 200 to healthy user traffic).
+	HealthVerifier ServiceHealthVerifier
+	// RequireHealthCheck fails closed if true and post-change health verification
+	// cannot establish healthy service runtime behavior.
+	RequireHealthCheck bool
+	// PortConflictChecker checks host/firewall listener availability before mutation.
+	PortConflictChecker PortConflictChecker
+	// RequireCapabilityProof fails closed when capability compatibility cannot be proven.
+	RequireCapabilityProof bool
+	// OnChangeEvent receives sanitized non-blocking notifications on key remediation
+	// lifecycle milestones (execution authorization, verification, rollback).
+	OnChangeEvent func(ChangeLifecycleEvent)
+}
+
+// ChangeLifecycleEvent summarizes a remediation state milestone for downstream observability.
+type ChangeLifecycleEvent struct {
+	OperationID      string    `json:"operation_id"`
+	NodeID           string    `json:"node_id"`
+	InboundID        int       `json:"inbound_id"`
+	Action           string    `json:"action"`
+	State            State     `json:"state"`
+	LifecycleStage   string    `json:"lifecycle_stage"`
+	Actor            string    `json:"actor"`
+	ErrorCode        string    `json:"error_code,omitempty"`
+	Detail           string    `json:"detail,omitempty"`
+	RollbackVerified bool      `json:"rollback_verified,omitempty"`
+	HealthStatus     string    `json:"health_status,omitempty"`
+	Timestamp        time.Time `json:"timestamp"`
 }
 
 // Engine generates and executes remediation plans.
@@ -113,7 +148,14 @@ type Engine struct {
 	keys  *KeyRing
 	now   func() time.Time
 
-	keyPath string
+	keyPath            string
+	healthVerifier     ServiceHealthVerifier
+	requireHealthCheck bool
+	portChecker        PortConflictChecker
+	requireCapProof    bool
+
+	changeMu      sync.RWMutex
+	onChangeEvent func(ChangeLifecycleEvent)
 }
 
 // New builds an engine. mcp may be nil for dry-run-only usage.
@@ -142,13 +184,68 @@ func NewWithOptions(store *storage.Store, client MCP, cfg config.RemediationConf
 		locks.ownerID = opts.OwnerID
 	}
 	return &Engine{
-		store:   store,
-		mcp:     client,
-		cfg:     cfg,
-		locks:   locks,
-		now:     now,
-		keyPath: keyPath,
+		store:              store,
+		mcp:                client,
+		cfg:                cfg,
+		locks:              locks,
+		now:                now,
+		keyPath:            keyPath,
+		healthVerifier:     opts.HealthVerifier,
+		requireHealthCheck: opts.RequireHealthCheck,
+		portChecker:        opts.PortConflictChecker,
+		requireCapProof:    opts.RequireCapabilityProof,
+		onChangeEvent:      opts.OnChangeEvent,
 	}
+}
+
+// SetOnChangeEvent attaches an optional non-blocking lifecycle callback invoked after
+// major state transitions are durably persisted.
+func (e *Engine) SetOnChangeEvent(fn func(ChangeLifecycleEvent)) {
+	if e == nil {
+		return
+	}
+	e.changeMu.Lock()
+	e.onChangeEvent = fn
+	e.changeMu.Unlock()
+}
+
+func (e *Engine) notifyLifecycleChange(op storage.Operation, detail string) {
+	if e == nil {
+		return
+	}
+	e.changeMu.RLock()
+	fn := e.onChangeEvent
+	e.changeMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	switch op.State {
+	case StateApplying, StateApplied, StateRolledBack, StateRollbackFailed, StateVerificationFailed, StateManualInterventionNeeded:
+	default:
+		return
+	}
+	ts := op.UpdatedAt.UTC()
+	if ts.IsZero() {
+		ts = e.clock().UTC()
+	}
+	msg := detail
+	if msg == "" {
+		msg = op.ErrorDetail
+	}
+	fn(ChangeLifecycleEvent{
+		OperationID:      op.OperationID,
+		NodeID:           op.NodeID,
+		InboundID:        op.InboundID,
+		Action:           op.Action,
+		State:            op.State,
+		LifecycleStage:   LifecycleStageOf(op),
+		Actor:            op.Actor,
+		ErrorCode:        op.ErrorCode,
+		Detail:           msg,
+		RollbackVerified: !op.RollbackVerifiedAt.IsZero(),
+		HealthStatus:     op.ServiceHealthStatus,
+		Timestamp:        ts,
+	})
 }
 
 // clock returns the engine's current time.
@@ -220,6 +317,16 @@ func (e *Engine) Plan(ctx context.Context) ([]Plan, error) {
 			reservedByNode[i.NodeID] = map[uint16]bool{}
 		}
 		reservedByNode[i.NodeID][i.Port] = true
+	}
+	if twins, terr := e.store.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: false}); terr == nil {
+		for _, tw := range twins {
+			if tw.ListenerPort > 0 {
+				if reservedByNode[tw.NodeID] == nil {
+					reservedByNode[tw.NodeID] = map[uint16]bool{}
+				}
+				reservedByNode[tw.NodeID][tw.ListenerPort] = true
+			}
+		}
 	}
 
 	var plans []Plan
@@ -387,6 +494,18 @@ func (e *Engine) Prepare(ctx context.Context, p Plan, actor string) (*storage.Op
 	if err := e.assertInboundAvailable(p.NodeID, p.InboundID); err != nil {
 		return nil, err
 	}
+	preflightRep, preErr := e.Preflight(ctx, p, PreflightOptions{
+		Actor:                   actor,
+		AuthorizationRef:        p.AuthorizationRef,
+		LabRunID:                p.LabRunID,
+		ExpectedRevision:        p.ExpectedRevision,
+		ExplicitApproval:        p.ExplicitApproval,
+		RequireExplicitApproval: p.RequireExplicitApproval,
+		Autonomous:              p.Autonomous,
+	})
+	if preErr != nil {
+		return nil, preErr
+	}
 	ring, err := e.keyRing()
 	if err != nil {
 		return nil, err
@@ -434,6 +553,10 @@ func (e *Engine) Prepare(ctx context.Context, p Plan, actor string) (*storage.Op
 	if err != nil {
 		return nil, err
 	}
+	authRef := strings.TrimSpace(p.AuthorizationRef)
+	if authRef == "" && (p.ExplicitApproval || (!isAutonomousActor(actor) && preflightRep.LifecycleStage == StageAuthorized)) {
+		authRef = "auth:" + operationID + ":" + strings.TrimSpace(actor)
+	}
 	now := e.clock()
 	op := storage.Operation{
 		OperationID:           operationID,
@@ -452,6 +575,11 @@ func (e *Engine) Prepare(ctx context.Context, p Plan, actor string) (*storage.Op
 		SnapshotSchemaVersion: storage.SnapshotSchemaVersion,
 		SnapshotKeyID:         ring.KeyID(),
 		ExpiresAt:             now.Add(e.prepareTTL()),
+		LifecycleStage:        preflightRep.LifecycleStage,
+		ImpactJSON:            mustMarshalPreflightJSON(preflightRep.Impact),
+		PortPlanJSON:          mustMarshalPreflightJSON(preflightRep.PortPlan),
+		AuthorizationRef:      authRef,
+		LabRunID:              firstNonEmpty(p.LabRunID, preflightRep.Impact.LabRunID),
 	}
 	id, err := e.store.InsertOperation(op)
 	if err != nil {
@@ -629,6 +757,7 @@ func (e *Engine) assertNotPaused(ctx context.Context) error {
 type Status struct {
 	Pause             PauseState
 	AutoApply         bool
+	HealthCheckArmed  bool
 	ActiveLocks       []storage.Lock
 	Unfinished        []storage.Operation
 	Blocking          []storage.Operation
@@ -648,6 +777,7 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	}
 	st.Pause = pause
 	st.AutoApply = e.cfg.AutoApply
+	st.HealthCheckArmed = e.healthVerifier != nil || e.requireHealthCheck
 	if locks, err := e.store.Locks(); err == nil {
 		st.ActiveLocks = locks
 	}

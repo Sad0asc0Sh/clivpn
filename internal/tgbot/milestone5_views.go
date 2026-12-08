@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"strings"
+	"time"
 
 	"clivpn/internal/automation"
 	"clivpn/internal/config"
@@ -64,8 +65,55 @@ func (b *Bot) handleMilestone5Callback(ctx context.Context, chatID int64, messag
 		text, keyboard, err = b.autoPlansView(ctx)
 	case data == "auto:dns":
 		text, keyboard, err = b.autoDNSView(ctx)
+	case data == "auto:inventory":
+		text, keyboard, err = b.autoInventoryView(ctx)
 	case data == "auto:n8n":
 		text, keyboard, err = b.autoN8NView(ctx)
+	case data == "auto:n8n:requeue":
+		var n int
+		var rerr error
+		if b.deps.N8NRequeue != nil {
+			n, rerr = b.deps.N8NRequeue(ctx, actor)
+		} else if b.deps.Store != nil {
+			n, rerr = b.deps.Store.RequeueAllDeadLetters(100, "", time.Now().UTC())
+			if rerr == nil && n > 0 {
+				_ = b.deps.Store.InsertAutomationAuditEvent(storage.AutomationAuditEvent{
+					EventID:   fmt.Sprintf("aud-%d", time.Now().UTC().UnixNano()),
+					Actor:     actor,
+					EventType: "n8n_dead_letter_requeued",
+					Summary:   fmt.Sprintf("requeued %d dead-lettered n8n outbox item(s)", n),
+					CreatedAt: time.Now().UTC(),
+				})
+			}
+		} else {
+			rerr = fmt.Errorf("n8n store is unavailable")
+		}
+		notice := ""
+		if rerr != nil {
+			notice = "⚠️ " + html.EscapeString(sanitizeTGText(rerr.Error()))
+		} else {
+			notice = localized(b.cfg.Language,
+				fmt.Sprintf("♻️ تعداد <b>%d</b> مورد ناموفق دائمی دوباره به صف ارسال بازگردانده شد.", n),
+				fmt.Sprintf("♻️ Requeued <b>%d</b> dead-lettered outbox item(s).", n))
+		}
+		text, keyboard, err = b.autoN8NViewWithNotice(ctx, notice)
+	case data == "auto:n8n:flush":
+		if b.deps.N8NFlush == nil {
+			text, keyboard, err = b.autoN8NViewWithNotice(ctx, localized(b.cfg.Language,
+				"⚠️ سرویس ارسال صف n8n در این نشست متصل نیست.",
+				"⚠️ Outbox flush dispatcher is unavailable in this session."))
+		} else {
+			sentCount, deferredCount, dead, ferr := b.deps.N8NFlush(ctx)
+			notice := ""
+			if ferr != nil {
+				notice = "⚠️ " + html.EscapeString(sanitizeTGText(ferr.Error()))
+			} else {
+				notice = localized(b.cfg.Language,
+					fmt.Sprintf("📤 پردازش صف انجام شد: ارسال‌شده=<b>%d</b> | معوق=<b>%d</b> | ناموفق دائمی=<b>%d</b>", sentCount, deferredCount, dead),
+					fmt.Sprintf("📤 Outbox flushed: sent=<b>%d</b> | deferred=<b>%d</b> | dead_letter=<b>%d</b>", sentCount, deferredCount, dead))
+			}
+			text, keyboard, err = b.autoN8NViewWithNotice(ctx, notice)
+		}
 	case data == "auto:mode":
 		text, keyboard, err = b.autoModeView(ctx)
 	case data == "auto:syncmode":
@@ -228,24 +276,14 @@ func (b *Bot) handleMilestone5Callback(ctx context.Context, chatID int64, messag
 			err = fmt.Errorf("automation controller unavailable")
 		} else {
 			incID := strings.TrimPrefix(data, "auto:ai:")
-			rep, rerr := b.deps.Automation.SummarizeIncidentReport(ctx, incID)
+			rep, rerr := b.deps.Automation.SuperviseIncident(ctx, incID)
 			if rerr != nil {
 				err = rerr
 			} else {
-				var sb strings.Builder
-				sb.WriteString("<b>🤖 گزارش تشخیصی هوش مصنوعی (فقط مشورتی)</b>\n")
-				fmt.Fprintf(&sb, "• حادثه: <code>%s</code> | منبع: <code>%s</code>\n", html.EscapeString(rep.IncidentID), html.EscapeString(rep.Source))
-				fmt.Fprintf(&sb, "• مجوز تغییر خودکار: <code>%v</code> (<code>advisory_only=%v</code>)\n\n", rep.CanAuthorizeMutation, rep.AdvisoryOnly)
-				fmt.Fprintf(&sb, "<b>خلاصه:</b> %s\n", html.EscapeString(rep.Summary))
-				fmt.Fprintf(&sb, "<b>تحلیل علت:</b> %s\n", html.EscapeString(rep.RootCauseExplanation))
-				if len(rep.RecommendedOperatorActions) > 0 {
-					sb.WriteString("\n<b>پیشنهادهای اپراتور:</b>\n")
-					for _, a := range rep.RecommendedOperatorActions {
-						fmt.Fprintf(&sb, "• %s\n", html.EscapeString(a))
-					}
-				}
-				fmt.Fprintf(&sb, "\n⚠️ %s", html.EscapeString(rep.SafetyDisclaimer))
-				text = sb.String()
+				const header = "🤖 گزارش تشخیصی هوش مصنوعی (فقط مشورتی)"
+				rendered := automation.RenderSupervisionFA(rep)
+				rendered = strings.TrimPrefix(rendered, header)
+				text = "<b>" + header + "</b>\n" + html.EscapeString(strings.TrimSpace(rendered))
 				keyboard = milestone5BackKeyboard(b.cfg.Language, "auto:incidents")
 			}
 		}
@@ -386,11 +424,32 @@ func (b *Bot) autoDNSView(_ context.Context) (string, *InlineKeyboardMarkup, err
 		return "", nil, err
 	}
 	recs, _ := b.deps.Store.ListManagedDNSRecords()
+	discRecs, _ := b.deps.Store.ListDiscoveredDNSRecords(storage.DiscoveredDNSFilter{IncludeMissingUpstream: true})
+	zones, _ := b.deps.Store.ListZoneDiscoveryStatuses("")
 	locks, _ := b.deps.Store.ListDNSLocks()
+	staleRecs := 0
+	for _, r := range discRecs {
+		if r.Stale {
+			staleRecs++
+		}
+	}
 	var sb strings.Builder
 	sb.WriteString("<b>🌐 وضعیت سرویس‌ها و رکوردهای مدیریت‌شده DNS</b>\n")
-	fmt.Fprintf(&sb, "زون‌های مجاز: <code>%s</code> | قفل‌های فعال: <b>%d</b> | رکوردها: <b>%d</b>\n\n",
-		html.EscapeString(strings.Join(b.deps.DNSConfig.AllowedZones, ", ")), len(locks), len(recs))
+	fmt.Fprintf(&sb, "زون‌های مجاز: <code>%s</code> | قفل‌های فعال: <b>%d</b> | رکوردهای مدیریت‌شده: <b>%d</b> | رکوردهای کشف‌شده: <b>%d</b> (کهنه=%d)\n",
+		html.EscapeString(strings.Join(b.deps.DNSConfig.AllowedZones, ", ")), len(locks), len(recs), len(discRecs), staleRecs)
+	if len(zones) == 0 {
+		sb.WriteString(localized(b.cfg.Language,
+			"کشف خودکار زون‌ها هنوز اجرا نشده است.\n\n",
+			"Zone discovery has not been executed yet.\n\n"))
+	} else {
+		for _, z := range zones {
+			fmt.Fprintf(&sb, "• زون <code>%s</code>: کشف‌شده=<b>%d</b> | وضعیت=<b>%s</b> | آخرین‌موفق=%s\n",
+				html.EscapeString(z.Zone), z.TotalRecords,
+				html.EscapeString(localizeSyncStatus(b.cfg.Language, z.Status)),
+				html.EscapeString(formatSyncTimeLabel(b.cfg.Language, z.LastSuccessAt)))
+		}
+		sb.WriteString("\n")
+	}
 	var rows [][]InlineKeyboardButton
 	if len(eps) == 0 {
 		sb.WriteString("سرویس مدیریت‌شده‌ای در رجیستری ثبت نشده است.\n")
@@ -408,14 +467,26 @@ func (b *Bot) autoDNSView(_ context.Context) (string, *InlineKeyboardMarkup, err
 			}
 		}
 	}
-	rows = append(rows, []InlineKeyboardButton{
-		button(localized(b.cfg.Language, "🤖 مرکز اتوماسیون", "🤖 Automation Center"), "auto:menu"),
-		button(localized(b.cfg.Language, "♻️ بروزرسانی", "♻️ Refresh"), "auto:dns"),
-	})
+	rows = append(rows,
+		[]InlineKeyboardButton{
+			button(localized(b.cfg.Language, "🔄 همگام‌سازی اکنون", "🔄 Synchronize Now"), "infra:sync:now"),
+			button(localized(b.cfg.Language, "🌍 زون‌های DNS", "🌍 Browse Zones"), "infra:zones:0"),
+			button(localized(b.cfg.Language, "🧾 رکوردها", "🧾 Records"), "infra:records:0"),
+		},
+		[]InlineKeyboardButton{
+			button(localized(b.cfg.Language, "🧬 موجودی زیرساخت", "🧬 Infra Inventory"), "auto:inventory"),
+			button(localized(b.cfg.Language, "🤖 مرکز اتوماسیون", "🤖 Automation Center"), "auto:menu"),
+			button(localized(b.cfg.Language, "♻️ بروزرسانی", "♻️ Refresh"), "auto:dns"),
+		},
+	)
 	return sb.String(), &InlineKeyboardMarkup{InlineKeyboard: rows}, nil
 }
 
 func (b *Bot) autoN8NView(ctx context.Context) (string, *InlineKeyboardMarkup, error) {
+	return b.autoN8NViewWithNotice(ctx, "")
+}
+
+func (b *Bot) autoN8NViewWithNotice(ctx context.Context, notice string) (string, *InlineKeyboardMarkup, error) {
 	if b.deps.Store == nil {
 		return "", nil, fmt.Errorf("panel store is unavailable")
 	}
@@ -427,22 +498,114 @@ func (b *Bot) autoN8NView(ctx context.Context) (string, *InlineKeyboardMarkup, e
 		h.BaseURL = b.deps.N8NConfig.BaseURL
 		p, _ := b.deps.Store.Setting(automation.SettingN8NPaused)
 		h.Paused = p == "true"
+		h.SchemaVersion = orchestration.EventSchemaVersion
+		h.BundledWorkflowVersion = orchestration.BundledWorkflowVersion
+	}
+	if stats, serr := b.deps.Store.OutboxStats(); serr == nil {
+		if h.OutboxQueued == 0 && stats.Queued > 0 {
+			h.OutboxQueued = stats.Queued
+		}
+		if h.OutboxPriorityQueued == 0 && stats.PriorityQueued > 0 {
+			h.OutboxPriorityQueued = stats.PriorityQueued
+		}
+		if h.OutboxCoalescedTotal == 0 && stats.CoalescedTotal > 0 {
+			h.OutboxCoalescedTotal = stats.CoalescedTotal
+		}
+		if h.OutboxDeadLetter == 0 && stats.DeadLetter > 0 {
+			h.OutboxDeadLetter = stats.DeadLetter
+		}
 	}
 	execs, _ := b.deps.Store.ListWorkflowExecutions(8)
-	obx, _ := b.deps.Store.ListOutbox(8)
 	var sb strings.Builder
-	sb.WriteString("<b>🔗 وضعیت یکپارچه‌سازی n8n خودمیزبان</b>\n")
-	fmt.Fprintf(&sb, "• فعال: <b>%s</b> | متوقف: <b>%s</b> | دسترس‌پذیر: <b>%s</b>\n",
-		localizeYesNo(b.cfg.Language, h.Enabled), localizeYesNo(b.cfg.Language, h.Paused), localizeYesNo(b.cfg.Language, h.Reachable))
-	fmt.Fprintf(&sb, "• صف Outbox: <b>%d</b> | ناموفق دائمی: <b>%d</b>\n\n", len(obx), h.OutboxDeadLetter)
-	for _, w := range execs {
-		fmt.Fprintf(&sb, "• <code>%s</code> | %s | <b>%s</b>\n",
-			html.EscapeString(w.ExecutionID), html.EscapeString(w.WorkflowName), html.EscapeString(w.Status))
+	if b.cfg.Language == "en" {
+		sb.WriteString("<b>🔗 Self-Hosted n8n Orchestration</b>\n")
+		if strings.TrimSpace(notice) != "" {
+			sb.WriteString("\n" + notice + "\n")
+		}
+		fmt.Fprintf(&sb, "• Enabled: <b>%s</b> | Paused: <b>%s</b> | Reachable: <b>%s</b>\n",
+			localizeYesNo(b.cfg.Language, h.Enabled), localizeYesNo(b.cfg.Language, h.Paused), localizeYesNo(b.cfg.Language, h.Reachable))
+		fmt.Fprintf(&sb, "• Contract: schema <code>%s</code> | bundled workflow <code>%s</code>\n",
+			html.EscapeString(firstNonEmptyString(h.SchemaVersion, orchestration.EventSchemaVersion)),
+			html.EscapeString(firstNonEmptyString(h.BundledWorkflowVersion, orchestration.BundledWorkflowVersion)))
+		fmt.Fprintf(&sb, "• Outbox: queued <b>%d</b> (urgent: <b>%d</b>) | coalesced: <b>%d</b> | dead-letter: <b>%d</b>\n",
+			h.OutboxQueued, h.OutboxPriorityQueued, h.OutboxCoalescedTotal, h.OutboxDeadLetter)
+		if h.WorkflowVersionMismatches > 0 {
+			fmt.Fprintf(&sb, "• ⚠️ Version mismatch detected on <b>%d</b> installed workflow(s); run <code>clivpn n8n setup --install</code>\n", h.WorkflowVersionMismatches)
+		}
+		sb.WriteString("\n<b>Recent Dispatches</b>\n")
+		for _, w := range execs {
+			evtInfo := w.EventType
+			if evtInfo == "" {
+				evtInfo = w.WorkflowName
+			}
+			fmt.Fprintf(&sb, "• <code>%s</code> | %s (<code>%s</code> v%s) | <b>%s</b>\n",
+				html.EscapeString(w.ExecutionID), html.EscapeString(w.WorkflowName), html.EscapeString(evtInfo),
+				html.EscapeString(firstNonEmptyString(w.WorkflowVersion, orchestration.BundledWorkflowVersion)), html.EscapeString(w.Status))
+		}
+		if len(execs) == 0 {
+			sb.WriteString("No workflow executions recorded yet.\n")
+		}
+	} else {
+		sb.WriteString("<b>🔗 وضعیت یکپارچه‌سازی n8n خودمیزبان</b>\n")
+		if strings.TrimSpace(notice) != "" {
+			sb.WriteString("\n" + notice + "\n")
+		}
+		fmt.Fprintf(&sb, "• فعال: <b>%s</b> | متوقف: <b>%s</b> | دسترس‌پذیر: <b>%s</b>\n",
+			localizeYesNo(b.cfg.Language, h.Enabled), localizeYesNo(b.cfg.Language, h.Paused), localizeYesNo(b.cfg.Language, h.Reachable))
+		fmt.Fprintf(&sb, "• قرارداد: اسکیما <code>%s</code> | نسخه گردش‌کار <code>%s</code>\n",
+			html.EscapeString(firstNonEmptyString(h.SchemaVersion, orchestration.EventSchemaVersion)),
+			html.EscapeString(firstNonEmptyString(h.BundledWorkflowVersion, orchestration.BundledWorkflowVersion)))
+		fmt.Fprintf(&sb, "• صف Outbox: در انتظار <b>%d</b> (فوری: <b>%d</b>) | تجمیع‌شده: <b>%d</b> | ناموفق دائمی: <b>%d</b>\n",
+			h.OutboxQueued, h.OutboxPriorityQueued, h.OutboxCoalescedTotal, h.OutboxDeadLetter)
+		if h.WorkflowVersionMismatches > 0 {
+			fmt.Fprintf(&sb, "• ⚠️ ناهماهنگی نسخه در <b>%d</b> گردش‌کار نصب‌شده؛ دستور <code>clivpn n8n setup --install</code> را اجرا کنید.\n", h.WorkflowVersionMismatches)
+		}
+		sb.WriteString("\n<b>اجراهای اخیر</b>\n")
+		for _, w := range execs {
+			evtInfo := w.EventType
+			if evtInfo == "" {
+				evtInfo = w.WorkflowName
+			}
+			fmt.Fprintf(&sb, "• <code>%s</code> | %s (<code>%s</code> v%s) | <b>%s</b>\n",
+				html.EscapeString(w.ExecutionID), html.EscapeString(w.WorkflowName), html.EscapeString(evtInfo),
+				html.EscapeString(firstNonEmptyString(w.WorkflowVersion, orchestration.BundledWorkflowVersion)), html.EscapeString(w.Status))
+		}
+		if len(execs) == 0 {
+			sb.WriteString("هنوز گردش‌کاری اجرا نشده است.\n")
+		}
 	}
-	if len(execs) == 0 {
-		sb.WriteString("هنوز گردش‌کاری اجرا نشده است.\n")
+
+	var rows [][]InlineKeyboardButton
+	var actionRow []InlineKeyboardButton
+	if h.OutboxDeadLetter > 0 {
+		actionRow = append(actionRow, InlineKeyboardButton{
+			Text:         localized(b.cfg.Language, "♻️ ارسال مجدد ناموفق‌ها", "♻️ Requeue Dead-Letters"),
+			CallbackData: "auto:n8n:requeue",
+		})
 	}
-	return sb.String(), milestone5BackKeyboard(b.cfg.Language, "auto:n8n"), nil
+	if h.OutboxQueued > 0 || b.deps.N8NFlush != nil {
+		actionRow = append(actionRow, InlineKeyboardButton{
+			Text:         localized(b.cfg.Language, "📤 پردازش صف", "📤 Flush Outbox"),
+			CallbackData: "auto:n8n:flush",
+		})
+	}
+	if len(actionRow) > 0 {
+		rows = append(rows, actionRow)
+	}
+	rows = append(rows, []InlineKeyboardButton{
+		{Text: localized(b.cfg.Language, "🔄 بازنگری", "🔄 Refresh"), CallbackData: "auto:n8n"},
+		{Text: localized(b.cfg.Language, "⬅️ منوی خودکارسازی", "⬅️ Automation Menu"), CallbackData: "auto:menu"},
+	})
+	return sb.String(), &InlineKeyboardMarkup{InlineKeyboard: rows}, nil
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func (b *Bot) autoModeView(ctx context.Context) (string, *InlineKeyboardMarkup, error) {

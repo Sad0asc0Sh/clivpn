@@ -1,6 +1,7 @@
 package remediate
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -14,15 +15,16 @@ import (
 // private key: the intended change is rendered only as a redacted diff of the
 // fields this release is allowed to change.
 type Report struct {
-	OperationID string    `json:"operation_id"`
-	LogID       int64     `json:"log_id"`
-	Action      string    `json:"action"`
-	NodeID      string    `json:"node_id"`
-	InboundID   int       `json:"inbound_id"`
-	Actor       string    `json:"actor"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
-	State       string    `json:"state"`
+	OperationID    string    `json:"operation_id"`
+	LogID          int64     `json:"log_id"`
+	Action         string    `json:"action"`
+	NodeID         string    `json:"node_id"`
+	InboundID      int       `json:"inbound_id"`
+	Actor          string    `json:"actor"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	State          string    `json:"state"`
+	LifecycleStage string    `json:"lifecycle_stage"`
 
 	BeforeRevision   string `json:"before_revision,omitempty"`
 	ObservedRevision string `json:"observed_revision,omitempty"`
@@ -35,10 +37,17 @@ type Report struct {
 
 	RedactedDiff string `json:"redacted_diff,omitempty"`
 
-	LockStatus         string `json:"lock_status"`
-	MCPOutcome         string `json:"mcp_outcome"`
-	VerificationStatus string `json:"verification_status"`
-	RollbackStatus     string `json:"rollback_status"`
+	LockStatus              string    `json:"lock_status"`
+	MCPOutcome              string    `json:"mcp_outcome"`
+	VerificationStatus      string    `json:"verification_status"`
+	ServiceHealthStatus     string    `json:"service_health_status,omitempty"`
+	ServiceHealthVerifiedAt time.Time `json:"service_health_verified_at,omitempty"`
+	RollbackStatus          string    `json:"rollback_status"`
+	AuthorizationRef        string    `json:"authorization_ref,omitempty"`
+	LabRunID                string    `json:"lab_run_id,omitempty"`
+
+	PortPlan     *PortResourcePlan       `json:"port_plan,omitempty"`
+	ImpactReport *DependencyImpactReport `json:"impact_report,omitempty"`
 
 	ErrorCode    string `json:"error_code,omitempty"`
 	ErrorDetail  string `json:"error_detail,omitempty"`
@@ -64,15 +73,32 @@ func (e *Engine) Report(ref string) (Report, error) {
 		CreatedAt:                op.CreatedAt,
 		UpdatedAt:                op.UpdatedAt,
 		State:                    op.State,
+		LifecycleStage:           LifecycleStageOf(op),
 		BeforeRevision:           op.BeforeRevision,
 		ObservedRevision:         op.ObservedRevision,
 		RestoredRevision:         op.RestoredRevision,
 		SnapshotSchemaVersion:    op.SnapshotSchemaVersion,
 		SnapshotKeyID:            op.SnapshotKeyID,
 		SnapshotRollbackEligible: op.RollbackEligible(),
+		ServiceHealthStatus:      op.ServiceHealthStatus,
+		ServiceHealthVerifiedAt:  op.ServiceHealthVerifiedAt,
+		AuthorizationRef:         op.AuthorizationRef,
+		LabRunID:                 op.LabRunID,
 		ErrorCode:                op.ErrorCode,
 		ErrorDetail:              op.ErrorDetail,
 		AttemptCount:             op.AttemptCount,
+	}
+	if strings.TrimSpace(op.PortPlanJSON) != "" {
+		var pp PortResourcePlan
+		if json.Unmarshal([]byte(op.PortPlanJSON), &pp) == nil {
+			rep.PortPlan = &pp
+		}
+	}
+	if strings.TrimSpace(op.ImpactJSON) != "" {
+		var imp DependencyImpactReport
+		if json.Unmarshal([]byte(op.ImpactJSON), &imp) == nil {
+			rep.ImpactReport = &imp
+		}
 	}
 	rep.SnapshotValidated = op.SnapshotSchemaVersion == storage.SnapshotSchemaVersion &&
 		op.BeforeSHA256 != "" && op.BeforeRevision != ""
@@ -202,6 +228,13 @@ func (r Report) Render() string {
 	fmt.Fprintf(&b, "created:     %s\n", r.CreatedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(&b, "updated:     %s\n", r.UpdatedAt.UTC().Format(time.RFC3339))
 	fmt.Fprintf(&b, "state:       %s\n", r.State)
+	fmt.Fprintf(&b, "stage:       %s\n", r.LifecycleStage)
+	if r.AuthorizationRef != "" {
+		fmt.Fprintf(&b, "auth_ref:    %s\n", r.AuthorizationRef)
+	}
+	if r.LabRunID != "" {
+		fmt.Fprintf(&b, "lab_run_id:  %s\n", r.LabRunID)
+	}
 	fmt.Fprintf(&b, "attempts:    %d\n", r.AttemptCount)
 	fmt.Fprintf(&b, "snapshot:    validated=%v schema=%d key=%s rollback_eligible=%v\n",
 		r.SnapshotValidated, r.SnapshotSchemaVersion, r.SnapshotKeyID, r.SnapshotRollbackEligible)
@@ -210,7 +243,29 @@ func (r Report) Render() string {
 	fmt.Fprintf(&b, "lock:        %s\n", r.LockStatus)
 	fmt.Fprintf(&b, "mcp:         %s\n", r.MCPOutcome)
 	fmt.Fprintf(&b, "verify:      %s\n", r.VerificationStatus)
+	if r.ServiceHealthStatus != "" {
+		fmt.Fprintf(&b, "health:      %s", r.ServiceHealthStatus)
+		if !r.ServiceHealthVerifiedAt.IsZero() {
+			fmt.Fprintf(&b, " (verified at %s)", r.ServiceHealthVerifiedAt.UTC().Format(time.RFC3339))
+		}
+		b.WriteString("\n")
+	}
 	fmt.Fprintf(&b, "rollback:    %s\n", r.RollbackStatus)
+	if r.PortPlan != nil {
+		fmt.Fprintf(&b, "port_plan:   listener=%d->%d advertised=%d->%d client_affected=%v sub_sync=%v\n",
+			r.PortPlan.CurrentListenerPort, r.PortPlan.TargetListenerPort,
+			r.PortPlan.CurrentAdvertisedPort, r.PortPlan.TargetAdvertisedPort,
+			r.PortPlan.ClientConfigAffected, r.PortPlan.SubscriptionSyncNeeded)
+		for _, d := range r.PortPlan.DNSRecords {
+			fmt.Fprintf(&b, "dns_ref:     %s [%s] proxied=%v contains_port=%v dns_change=%v\n",
+				d.FQDN, d.RecordType, d.Proxied, d.ContainsConnectionPort, d.RequiresDNSChange)
+		}
+	}
+	if r.ImpactReport != nil {
+		fmt.Fprintf(&b, "disruption:  clients=%d active=%d disruptive=%v explicit_approval_req=%v\n",
+			r.ImpactReport.Disruption.TotalClients, r.ImpactReport.Disruption.ActiveClients,
+			r.ImpactReport.Disruption.WillDisruptActiveUsers, r.ImpactReport.Disruption.RequiresExplicitApproval)
+	}
 	fmt.Fprintf(&b, "diff (redacted):\n%s", r.RedactedDiff)
 	if r.ErrorCode != "" {
 		fmt.Fprintf(&b, "error:       %s: %s\n", r.ErrorCode, r.ErrorDetail)

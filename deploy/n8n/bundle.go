@@ -15,6 +15,9 @@ var bundle embed.FS
 // Version is the security-reviewed n8n release this milestone was validated against.
 const Version = "3.4.4"
 
+// WorkflowVersion is the reviewed Phase 6 modular event-routing contract version carried by bundled templates.
+const WorkflowVersion = "2.0.0"
+
 // Image is the immutable, digest-pinned image of the reviewed release.
 const Image = "docker.n8n.io/n8nio/n8n:" + Version + "@sha256:239af82b5092901ccf086942e1312a535faf6e329053ba653dad310eba119d19"
 

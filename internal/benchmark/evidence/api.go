@@ -206,7 +206,8 @@ func (h *PanelHandler) handlePollJob(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := h.Scheduler.DispatchNext(r.Context(), ag.AgentID)
 	if err != nil {
-		if errors.Is(err, scheduler.ErrSchedulerDisabled) || errors.Is(err, scheduler.ErrSchedulerPaused) || errors.Is(err, scheduler.ErrEndpointBackoff) {
+		if errors.Is(err, scheduler.ErrSchedulerDisabled) || errors.Is(err, scheduler.ErrSchedulerPaused) ||
+			errors.Is(err, scheduler.ErrEndpointBackoff) || errors.Is(err, scheduler.ErrResourcePressure) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

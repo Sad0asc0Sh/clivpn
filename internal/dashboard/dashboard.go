@@ -247,14 +247,18 @@ type AIFacts struct {
 	OfflineFallback bool
 }
 
-// DNSFacts is the managed DNS state in plain data.
+// DNSFacts is the managed and discovered DNS state in plain data.
 type DNSFacts struct {
-	Enabled     bool
-	Provider    string
-	Endpoints   int
-	Frozen      int
-	HealthKnown int
-	Healthy     int
+	Enabled           bool
+	Provider          string
+	Endpoints         int
+	Frozen            int
+	HealthKnown       int
+	Healthy           int
+	ManagedRecords    int
+	DiscoveredRecords int
+	DiscoveryState    string
+	ProviderAvailable bool
 }
 
 // Sources supplies everything Build reads. Every field is optional; a missing source is
@@ -541,6 +545,9 @@ func buildDNS(f DNSFacts) Component {
 	case f.HealthKnown > 0 && f.Healthy < f.HealthKnown:
 		return Component{Name: "dns", State: StateDegraded, Detail: fmt.Sprintf("%s: %d of %d endpoints healthy", f.Provider, f.Healthy, f.HealthKnown)}
 	default:
+		if f.DiscoveryState != "" {
+			return Component{Name: "dns", State: StateOK, Detail: fmt.Sprintf("%s: %d managed endpoint(s), %d discovered record(s) (%s)", f.Provider, f.Endpoints, f.DiscoveredRecords, f.DiscoveryState)}
+		}
 		return Component{Name: "dns", State: StateOK, Detail: fmt.Sprintf("%s: %d managed endpoint(s)", f.Provider, f.Endpoints)}
 	}
 }

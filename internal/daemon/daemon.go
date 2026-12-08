@@ -22,6 +22,7 @@ import (
 	"clivpn/internal/ai"
 	"clivpn/internal/analyzer"
 	"clivpn/internal/automation"
+	"clivpn/internal/benchmark"
 	"clivpn/internal/benchmark/evidence"
 	"clivpn/internal/benchmark/scheduler"
 	"clivpn/internal/capability"
@@ -43,42 +44,22 @@ import (
 	"clivpn/internal/xui"
 )
 
-// SyncOnce pulls inbounds and nodes from 3x-ui into the local store.
+// SyncOnce pulls inbounds and nodes from 3x-ui into the local store,
+// reconciles versioned inbound digital twins, detects configuration drift, and updates the dependency graph.
 func SyncOnce(cfg *config.Config, store *storage.Store) (string, error) {
-	c, err := xui.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, cfg.Panel.Username, cfg.Panel.Password)
+	coord := automation.NewSyncCoordinator(cfg, store, nil, nil, nil, nil)
+	out, err := coord.SyncPanel(context.Background(), automation.SyncOptions{Trigger: "on_demand"})
 	if err != nil {
 		return "", err
 	}
-	if err := c.Login(); err != nil {
-		return "", err
+	nodes, _ := store.Nodes()
+	c, cerr := xui.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, cfg.Panel.Username, cfg.Panel.Password)
+	mcp := "unknown"
+	if cerr == nil {
+		mcp = c.MCPStatus()
 	}
-	inbs, err := c.ListInbounds()
-	if err != nil {
-		return "", err
-	}
-	nodeID := cfg.Panel.NodeID
-	if nodeID == "" {
-		nodeID = "master"
-	}
-	sinbs := make([]storage.Inbound, 0, len(inbs))
-	for _, i := range inbs {
-		sinbs = append(sinbs, storage.Inbound{
-			ID: i.ID, NodeID: nodeID, Port: i.Port, Protocol: i.Protocol,
-			Transport: i.Transport, Security: i.Security, Tag: i.Tag, Direct: i.Direct,
-		})
-	}
-	if err := store.UpsertInbounds(sinbs); err != nil {
-		return "", err
-	}
-	nodes, err := c.ListNodes()
-	if err != nil {
-		return "", err
-	}
-	for _, n := range nodes {
-		_ = store.UpsertPanelDiscoveredNode(n.ID, n.Name, n.Addr, n.Online, time.Now().UTC())
-	}
-	mcp := c.MCPStatus()
-	return fmt.Sprintf("synced %d inbounds, %d nodes from 3x-ui; MCP endpoint: %s", len(inbs), len(nodes), mcp), nil
+	return fmt.Sprintf("synced %d inbounds, %d nodes from 3x-ui (drift=%d, mode=%s); MCP endpoint: %s",
+		out.RecordsObserved, len(nodes), out.DriftDetected, out.SyncMode, mcp), nil
 }
 
 func metasFor(inbs []storage.Inbound, nodeID string) []collector.InboundMeta {
@@ -208,11 +189,23 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	resolver, _ := geoip.NewResolver(cfg.GeoIP.ASNPath, cfg.GeoIP.CityPath)
 	defer resolver.Close()
 
-	var syncMu sync.Mutex
-	syncNow := func(context.Context) (string, error) {
-		syncMu.Lock()
-		defer syncMu.Unlock()
+	var rtRef sync.Mutex
+	var sharedRuntime *automation.Runtime
+	syncNow := func(sctx context.Context) (string, error) {
+		rtRef.Lock()
+		r := sharedRuntime
+		rtRef.Unlock()
+		if r != nil && r.Sync != nil {
+			out, serr := r.Sync.SyncPanel(sctx, automation.SyncOptions{Trigger: "on_demand"})
+			if serr != nil {
+				return "", serr
+			}
+			return fmt.Sprintf("synced %d inbounds (%s, drift=%d)", out.RecordsObserved, out.SyncMode, out.DriftDetected), nil
+		}
 		return SyncOnce(cfg, store)
+	}
+	if n, rerr := store.MarkInFlightInfraSyncsInterrupted(time.Now().UTC()); rerr == nil && n > 0 {
+		fmt.Fprintf(os.Stderr, "reconciled %d interrupted infrastructure sync state(s)\n", n)
 	}
 	msg, err := syncNow(ctx)
 	if err != nil {
@@ -370,12 +363,24 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		return rtErr
 	}
 	rt.SetConfigPath(cfgPath)
+	AttachRemediationEvents(rt, recoveryEngine)
+	rtRef.Lock()
+	sharedRuntime = rt
+	rtRef.Unlock()
 	defer func() { _ = rt.Close() }()
 	for _, w := range rt.Warnings {
 		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}
 	advisor := rt.Advisor
 	orch := rt.Orchestrator
+
+	if cfg.DNSManager.Enabled {
+		go func() {
+			if _, derr := rt.Sync.SyncDNS(ctx, automation.SyncOptions{Trigger: "startup"}); derr != nil {
+				fmt.Fprintf(os.Stderr, "warning: startup dns discovery failed (prior snapshots preserved): %s\n", orchestration.RedactString(derr.Error()))
+			}
+		}()
+	}
 
 	// NewRuntime attaches the shared remediation and benchmark pause hooks to orch.
 
@@ -455,13 +460,35 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			DNSConfig:        cfg.DNSManager,
 			N8NConfig:        cfg.N8N,
 			N8NHealth:        rt.N8NHealth,
-			Readiness:        rt.Readiness,
-			ConfigPath:       cfgPath,
-			AIConfig:         cfg.AI,
-			SubProxyConfig:   cfg.SubProxy,
-			Notifications:    cfg.OperatorSettings().Notifications,
-			Doctor:           func(ctx context.Context) []doctor.Check { return doctor.RunWithStore(ctx, cfg, store, cfgPath) },
-			Sync:             syncNow,
+			N8NRequeue: func(_ context.Context, actor string) (int, error) {
+				if rt.N8N == nil {
+					return 0, errors.New("n8n client is unavailable")
+				}
+				return rt.N8N.RequeueAllDeadLetters(100, "", actor)
+			},
+			N8NFlush: func(ctx context.Context) (int, int, int, error) {
+				if rt.N8N == nil {
+					return 0, 0, 0, errors.New("n8n client is unavailable")
+				}
+				return rt.N8N.ProcessOutboxOnce(ctx, 20)
+			},
+			Readiness:      rt.Readiness,
+			ConfigPath:     cfgPath,
+			AIConfig:       cfg.AI,
+			SubProxyConfig: cfg.SubProxy,
+			Notifications:  cfg.OperatorSettings().Notifications,
+			Doctor:         func(ctx context.Context) []doctor.Check { return doctor.RunWithStore(ctx, cfg, store, cfgPath) },
+			Sync:           syncNow,
+			InfraSync: func(sctx context.Context) (automation.SyncAllResult, error) {
+				res, serr := rt.SyncAll(sctx, automation.SyncOptions{Trigger: "telegram"})
+				if col != nil {
+					inbs, _ := store.Inbounds()
+					col.UpdateInbounds(metasFor(inbs, nodeID))
+				}
+				_, _ = MigrateLegacyNodeTokens(store)
+				api.SetTokens(loadTokens(store))
+				return res, serr
+			},
 			Repair: func(rctx context.Context, action string) (string, error) {
 				switch action {
 				case "reconcile_n8n", "verify_setup":
@@ -522,8 +549,24 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		}
 	}
 
-	syncTick := time.NewTicker(5 * time.Minute)
+	inboundInterval := time.Duration(cfg.Panel.InboundSyncIntervalSeconds) * time.Second
+	if inboundInterval <= 0 {
+		inboundInterval = 60 * time.Second
+	}
+	syncTick := time.NewTicker(inboundInterval)
 	defer syncTick.Stop()
+	dnsInterval := time.Duration(cfg.DNSManager.DiscoveryIntervalSeconds) * time.Second
+	if dnsInterval <= 0 {
+		dnsInterval = 300 * time.Second
+	}
+	dnsTick := time.NewTicker(dnsInterval)
+	defer dnsTick.Stop()
+	healthInterval := time.Duration(cfg.Automation.ServiceHealthIntervalSeconds) * time.Second
+	if healthInterval <= 0 {
+		healthInterval = 30 * time.Second
+	}
+	healthTick := time.NewTicker(healthInterval)
+	defer healthTick.Stop()
 	staleTick := time.NewTicker(60 * time.Second)
 	defer staleTick.Stop()
 	capTick := time.NewTicker(time.Hour)
@@ -569,7 +612,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	outboxTick := time.NewTicker(outboxInterval)
 	defer outboxTick.Stop()
 
-	var autoBusy, outboxBusy, analyzeBusy, digestBusy, syncBusy, capBusy atomic.Bool
+	var autoBusy, outboxBusy, analyzeBusy, digestBusy, syncBusy, dnsSyncBusy, healthBusy, capBusy atomic.Bool
 
 	for {
 		select {
@@ -603,14 +646,14 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			if analyzeBusy.CompareAndSwap(false, true) {
 				go func() {
 					defer analyzeBusy.Store(false)
-					RunAnalysis(store, az, notifier)
+					RunAnalysisWithEvents(store, az, notifier, rt)
 				}()
 			}
 		case <-digestCheckTick.C:
 			if cfg.AI.DailyDigest && isDailyDigestDue(store, time.Now().UTC()) && digestBusy.CompareAndSwap(false, true) {
 				go func() {
 					defer digestBusy.Store(false)
-					RunAIDigest(ctx, advisor, store, notifier)
+					RunAIDigestWithEvents(ctx, advisor, store, notifier, rt)
 				}()
 			}
 		case <-capTick.C:
@@ -628,10 +671,10 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			if syncBusy.CompareAndSwap(false, true) {
 				go func() {
 					defer syncBusy.Store(false)
-					if msg, err := syncNow(ctx); err != nil {
-						fmt.Fprintf(os.Stderr, "sync: %v\n", err)
-					} else {
-						fmt.Println(msg)
+					if res, err := rt.Sync.SyncPanel(ctx, automation.SyncOptions{Trigger: "periodic"}); err != nil {
+						fmt.Fprintf(os.Stderr, "inbound sync: %s\n", orchestration.RedactString(err.Error()))
+					} else if res.DriftDetected > 0 {
+						fmt.Printf("inbound sync: %d inbound(s), drift=%d\n", res.RecordsObserved, res.DriftDetected)
 					}
 					if col != nil {
 						inbs, _ := store.Inbounds()
@@ -639,6 +682,24 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 					}
 					_, _ = MigrateLegacyNodeTokens(store)
 					api.SetTokens(loadTokens(store))
+				}()
+			}
+		case <-dnsTick.C:
+			if cfg.DNSManager.Enabled && dnsSyncBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer dnsSyncBusy.Store(false)
+					if _, err := rt.Sync.SyncDNS(ctx, automation.SyncOptions{Trigger: "periodic"}); err != nil {
+						fmt.Fprintf(os.Stderr, "dns sync: %s\n", orchestration.RedactString(err.Error()))
+					}
+				}()
+			}
+		case <-healthTick.C:
+			if healthBusy.CompareAndSwap(false, true) {
+				go func() {
+					defer healthBusy.Store(false)
+					if _, err := rt.Sync.SyncServiceHealth(ctx, "periodic"); err != nil {
+						fmt.Fprintf(os.Stderr, "health sync: %s\n", orchestration.RedactString(err.Error()))
+					}
 				}()
 			}
 		case <-pruneTick.C:
@@ -810,6 +871,9 @@ func RunNode(ctx context.Context, cfg *config.Config, versions ...string) error 
 	var pendingB []storage.Bucket
 	var pendingP []storage.ProbeEvent
 	var lastStats collector.Stats
+	hostSampler := xuisync.NewHostSampler(cfg.Collector.Interface)
+	// Warm initial sample so first subsequent health/ingest push can compute CPU/net deltas cleanly.
+	_ = hostSampler.Sample(time.Now().UTC())
 	trimBuffers := func() {
 		if len(pendingB) > 20000 {
 			pendingB = pendingB[len(pendingB)-20000:]
@@ -852,6 +916,11 @@ func RunNode(ctx context.Context, cfg *config.Config, versions ...string) error 
 		st := lastStats
 		qLen := len(pendingB)
 		mu.Unlock()
+		hm := hostSampler.Sample(time.Now().UTC())
+		if st.ConcurrentKnown {
+			hm.ConcurrentFlows = st.ConcurrentConns
+			hm.ConcurrentKnown = true
+		}
 		hctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		_ = client.ReportHealthCtx(hctx, xuisync.NodeHealthReport{
@@ -867,7 +936,8 @@ func RunNode(ctx context.Context, cfg *config.Config, versions ...string) error 
 			UpgradeID:       upID,
 			UpgradeState:    upState,
 			UpgradeDetail:   upDetail,
-			Capabilities:    []string{"af_packet", "hmac_health", "staged_upgrade"},
+			Capabilities:    []string{"af_packet", "hmac_health", "staged_upgrade", "host_procfs"},
+			HostMetrics:     &hm,
 			Timestamp:       time.Now().UTC().Unix(),
 		})
 	}
@@ -883,6 +953,11 @@ func RunNode(ctx context.Context, cfg *config.Config, versions ...string) error 
 		if len(b) == 0 && len(p) == 0 && st.Status == "" {
 			return nil
 		}
+		hm := hostSampler.Sample(time.Now().UTC())
+		if st.ConcurrentKnown {
+			hm.ConcurrentFlows = st.ConcurrentConns
+			hm.ConcurrentKnown = true
+		}
 		err := client.PushCtx(fctx, xuisync.IngestPayload{
 			NodeID: cfg.Node.NodeID, Buckets: b, Probes: p,
 			PPS: st.PPS, PortsObserved: st.PortsObserved, CollectorStatus: st.Status,
@@ -890,7 +965,8 @@ func RunNode(ctx context.Context, cfg *config.Config, versions ...string) error 
 			AgentVersion:           nodeVer,
 			Arch:                   runtime.GOARCH,
 			OSInfo:                 runtime.GOOS + "/" + runtime.GOARCH,
-			Capabilities:           []string{"af_packet", "hmac_health", "staged_upgrade"},
+			Capabilities:           []string{"af_packet", "hmac_health", "staged_upgrade", "host_procfs"},
+			HostMetrics:            &hm,
 		})
 		if err != nil {
 			mu.Lock()
@@ -967,7 +1043,9 @@ func toStorageBuckets(bs []collector.BucketSnapshot) []storage.Bucket {
 			ASN: b.Route.ASN, ISP: b.Route.ISP, Province: b.Route.Province,
 			WindowStart: b.WindowStart, Attempts: b.Attempts, OK: b.HandshakeOK,
 			Fail: b.HandshakeFail, EarlyDrops: b.EarlyDrops, Samples: b.Samples,
-			DataPkts: b.DataPkts, RetransPkts: b.RetransPkts,
+			HandshakeSamples: b.HandshakeSamples, SessionDurations: b.SessionDurations,
+			PeakConcurrentConns: b.PeakConcurrentConns,
+			DataPkts:            b.DataPkts, RetransPkts: b.RetransPkts,
 			ActiveFlows: b.ActiveFlows, ThrottledFlows: b.ThrottledFlows,
 			GoodputKBps:      b.GoodputKBps,
 			UpDataPkts:       b.UpDataPkts,
@@ -1027,6 +1105,12 @@ func isDailyDigestDue(store *storage.Store, now time.Time) bool {
 // provider when enabled and reachable, or deterministic offline analysis otherwise),
 // persists the report to ai_reports, records the 24h digest timestamp, and delivers it.
 func RunAIDigest(ctx context.Context, advisor *ai.Advisor, store *storage.Store, notifier *notify.Notifier) {
+	RunAIDigestWithEvents(ctx, advisor, store, notifier, nil)
+}
+
+// RunAIDigestWithEvents executes RunAIDigest and asynchronously enqueues an advisory
+// daily intelligence summary event into n8n when configured and unpaused.
+func RunAIDigestWithEvents(ctx context.Context, advisor *ai.Advisor, store *storage.Store, notifier *notify.Notifier, rt *automation.Runtime) {
 	now := time.Now().UTC()
 	in := BuildAIInput(store, 24*time.Hour)
 	var res ai.StructuredAnalysisResult
@@ -1067,6 +1151,24 @@ func RunAIDigest(ctx context.Context, advisor *ai.Advisor, store *storage.Store,
 			}
 		}
 	}
+	enqueueRuntimeEvent(rt, orchestration.EventEnvelope{
+		EventType:      orchestration.EventDailyIntelligenceSummary,
+		CorrelationID:  fmt.Sprintf("digest-%s", now.Format("2006-01-02")),
+		Source:         "ai_digest",
+		Timestamp:      now,
+		Scope:          orchestration.ResourceScope{Kind: "cluster"},
+		Severity:       "info",
+		Priority:       orchestration.PriorityRoutine,
+		IdempotencyKey: fmt.Sprintf("daily-digest-%s", now.Format("2006-01-02")),
+		Payload: map[string]any{
+			"source":              res.Source,
+			"fallback_reason":     res.FallbackReason,
+			"evidence_confidence": res.Analysis.Confidence,
+			"summary":             res.Analysis.SummaryFA,
+			"issue_count":         len(res.Analysis.PrioritizedIssues),
+			"advisory_only":       true,
+		},
+	})
 }
 
 type daemonPanelReader struct {
@@ -1263,6 +1365,44 @@ func StatusLine(cfg *config.Config) string {
 // RunAnalysis executes one analyzer pass over the latest 5-minute window,
 // persists alerts/rankings and delivers notifications.
 func RunAnalysis(store *storage.Store, az *analyzer.Analyzer, notifier *notify.Notifier) {
+	RunAnalysisWithEvents(store, az, notifier, nil)
+}
+
+// RunAnalysisWithEvents executes one analyzer pass and asynchronously publishes
+// performance intelligence and node capacity alerts into n8n outbox when attached.
+func RunAnalysisWithEvents(store *storage.Store, az *analyzer.Analyzer, notifier *notify.Notifier, rt *automation.Runtime) {
+	if rt != nil && store != nil {
+		now := time.Now().UTC()
+		if nodes, nerr := store.Nodes(); nerr == nil {
+			th := benchmark.DefaultResourcePressureThresholds()
+			for _, n := range nodes {
+				ps := benchmark.AssessNodeResourcePressure(n, now, th)
+				if ps.Fresh && (ps.Overloaded || ps.Severity == "elevated") {
+					sev := "warning"
+					if ps.Overloaded {
+						sev = "critical"
+					}
+					enqueueRuntimeEvent(rt, orchestration.EventEnvelope{
+						EventType:      orchestration.EventServerCapacityAlert,
+						CorrelationID:  fmt.Sprintf("cap-%s-%d", n.ID, now.Unix()/300),
+						Source:         "capacity_monitor",
+						Timestamp:      now,
+						Scope:          orchestration.ResourceScope{Kind: "node", NodeID: n.ID},
+						Severity:       sev,
+						Priority:       orchestration.PriorityUrgent,
+						IdempotencyKey: fmt.Sprintf("cap-%s-%d", n.ID, now.Unix()/300),
+						Payload: map[string]any{
+							"node_id":        n.ID,
+							"severity":       ps.Severity,
+							"overloaded":     ps.Overloaded,
+							"headroom_state": ps.HeadroomState,
+							"reasons":        ps.Reasons,
+						},
+					})
+				}
+			}
+		}
+	}
 	ws, err := store.LatestWindowStart()
 	if err != nil || ws.IsZero() {
 		return
@@ -1305,4 +1445,98 @@ func RunAnalysis(store *storage.Store, az *analyzer.Analyzer, notifier *notify.N
 			}
 		}
 	}
+	if len(windows) > 0 {
+		now := time.Now().UTC()
+		sev := "info"
+		if len(alerts) > 0 {
+			sev = "warning"
+		}
+		enqueueRuntimeEvent(rt, orchestration.EventEnvelope{
+			EventType:      orchestration.EventPerformanceAnalysisReport,
+			CorrelationID:  fmt.Sprintf("perf-%d", ws.Unix()),
+			Source:         "analyzer",
+			Timestamp:      now,
+			Scope:          orchestration.ResourceScope{Kind: "cluster"},
+			Severity:       sev,
+			Priority:       orchestration.PriorityRoutine,
+			IdempotencyKey: fmt.Sprintf("perf-%d", ws.Unix()),
+			Payload: map[string]any{
+				"window_start":   ws.UTC().Format(time.RFC3339),
+				"windows_count":  len(windows),
+				"rankings_count": len(rankings),
+				"alerts_count":   len(alerts),
+			},
+		})
+	}
+}
+
+// AttachRemediationEvents wires Phase 5 safe remediation lifecycle milestones into the
+// non-blocking Phase 6 n8n outbox without coupling user traffic or mutation locks to webhooks.
+func AttachRemediationEvents(rt *automation.Runtime, eng *remediate.Engine) {
+	if rt == nil || eng == nil {
+		return
+	}
+	eng.SetOnChangeEvent(func(ev remediate.ChangeLifecycleEvent) {
+		var eventType string
+		sev := "info"
+		prio := orchestration.PriorityNormal
+		switch ev.State {
+		case remediate.StateApplying:
+			eventType = orchestration.EventChangeAuthorized
+			sev = "warning"
+			prio = orchestration.PriorityUrgent
+		case remediate.StateApplied:
+			eventType = orchestration.EventPostChangeVerified
+		case remediate.StateRolledBack, remediate.StateRollbackFailed, remediate.StateVerificationFailed, remediate.StateManualInterventionNeeded:
+			eventType = orchestration.EventRollbackReported
+			sev = "warning"
+			if ev.State != remediate.StateRolledBack {
+				sev = "critical"
+			}
+			prio = orchestration.PriorityUrgent
+		default:
+			return
+		}
+		ts := ev.Timestamp.UTC()
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		enqueueRuntimeEvent(rt, orchestration.EventEnvelope{
+			EventType:      eventType,
+			CorrelationID:  ev.OperationID,
+			OperationID:    ev.OperationID,
+			Source:         "remediation_engine",
+			Timestamp:      ts,
+			Scope:          orchestration.ResourceScope{Kind: "inbound", NodeID: ev.NodeID, InboundID: ev.InboundID},
+			Severity:       sev,
+			Priority:       prio,
+			IdempotencyKey: fmt.Sprintf("remed-%s-%s", ev.OperationID, ev.State),
+			Payload: map[string]any{
+				"operation_id":      ev.OperationID,
+				"action":            ev.Action,
+				"state":             string(ev.State),
+				"lifecycle_stage":   ev.LifecycleStage,
+				"actor":             ev.Actor,
+				"error_code":        ev.ErrorCode,
+				"detail":            ev.Detail,
+				"rollback_verified": ev.RollbackVerified,
+				"health_status":     ev.HealthStatus,
+			},
+		})
+	})
+}
+
+func enqueueRuntimeEvent(rt *automation.Runtime, env orchestration.EventEnvelope) {
+	if rt == nil || rt.N8N == nil || !rt.N8N.IsEnabled() || rt.Store == nil {
+		return
+	}
+	if paused, err := rt.Store.Setting(automation.SettingN8NPaused); err == nil && strings.EqualFold(strings.TrimSpace(paused), "true") {
+		return
+	}
+	if strings.TrimSpace(env.EventID) == "" {
+		env.EventID = fmt.Sprintf("evt-%d", time.Now().UTC().UnixNano())
+	}
+	env.SchemaVersion = orchestration.EventSchemaVersion
+	env.WorkflowVersion = orchestration.BundledWorkflowVersion
+	_, _ = rt.N8N.EnqueueEvent(env)
 }

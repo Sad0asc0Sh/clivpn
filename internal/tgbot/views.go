@@ -1258,11 +1258,47 @@ func remediationPlansView(language string, plans []remediate.Plan, tokens []stri
 }
 
 func remediationDiffView(language string, plan remediate.Plan, token string, before, after map[string]any) (string, *InlineKeyboardMarkup) {
+	return remediationDiffWithPreflightView(language, plan, token, before, after, nil)
+}
+
+func remediationDiffWithPreflightView(language string, plan remediate.Plan, token string, before, after map[string]any, pf *remediate.PreflightReport) (string, *InlineKeyboardMarkup) {
 	var out strings.Builder
-	fmt.Fprintf(&out, "%s\n\n<b>#%d %s</b> — %s/%d\n%s\n\n<b>Diff</b>\n%s\n%s",
+	fmt.Fprintf(&out, "%s\n\n<b>#%d %s</b> — %s/%d\n%s\n\n<b>Diff</b>\n%s",
 		localized(language, "<b>👁️ پیش‌نمایش تغییر</b>", "<b>👁️ Change preview</b>"),
 		plan.Index, html.EscapeString(plan.Action), html.EscapeString(plan.NodeID), plan.InboundID,
-		html.EscapeString(plan.Reason), html.EscapeString(remediate.Diff(before, after)),
+		html.EscapeString(plan.Reason), html.EscapeString(remediate.Diff(before, after)))
+	if pf != nil {
+		pp := pf.PortPlan
+		fmt.Fprintf(&out, "\n\n<b>%s</b>\nstage=<code>%s</code> | allowed=<b>%v</b>",
+			localized(language, "🛡️ گزارش پیش‌پردازش و وابستگی‌ها", "🛡️ Preflight &amp; dependency impact"),
+			html.EscapeString(pf.LifecycleStage), pf.Allowed)
+		if pp.CurrentListenerPort > 0 || pp.TargetListenerPort > 0 {
+			fmt.Fprintf(&out, "\nlistener_port=%d→%d | advertised_port=%d→%d",
+				pp.CurrentListenerPort, pp.TargetListenerPort,
+				pp.CurrentAdvertisedPort, pp.TargetAdvertisedPort)
+		}
+		fmt.Fprintf(&out, "\nclients=%d (active=%d) | sub_sync=%v",
+			pf.Impact.Disruption.TotalClients, pf.Impact.Disruption.ActiveClients, pp.SubscriptionSyncNeeded)
+		if len(pp.DNSRecords) > 0 {
+			var dnsNames []string
+			for _, d := range pp.DNSRecords {
+				dnsNames = append(dnsNames, fmt.Sprintf("%s[%s]", d.FQDN, d.RecordType))
+			}
+			fmt.Fprintf(&out, "\ndns=%s (%s)",
+				html.EscapeString(strings.Join(dnsNames, ", ")),
+				localized(language, "رکورد DNS پورت ندارد", "DNS A/AAAA/CNAME carries no port"))
+		}
+		if pf.Impact.Disruption.WillDisruptActiveUsers {
+			fmt.Fprintf(&out, "\n⚠️ %s",
+				localized(language, "تغییر باعث اختلال کاربران فعال می‌شود و نیازمند تایید صریح اپراتور است.",
+					"Change disrupts active users and requires explicit operator approval."))
+		}
+		if !pf.Allowed && pf.RejectionReason != "" {
+			fmt.Fprintf(&out, "\n⛔ <b>%s:</b> %s",
+				html.EscapeString(pf.RejectionCode), html.EscapeString(pf.RejectionReason))
+		}
+	}
+	fmt.Fprintf(&out, "\n\n%s",
 		localized(language, "Snapshot کامل بلافاصله پیش از اعمال ذخیره می‌شود.", "A full snapshot is saved immediately before apply."))
 	keyboard := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
 		{button(localized(language, fmt.Sprintf("✅ تایید و اعمال #%d", plan.Index), fmt.Sprintf("✅ Confirm & Apply #%d", plan.Index)), "apply:"+token)},
@@ -1272,15 +1308,31 @@ func remediationDiffView(language string, plan remediate.Plan, token string, bef
 }
 
 func remediationAppliedView(language string, plan remediate.Plan, logID int64, operationID string) (string, *InlineKeyboardMarkup) {
-	text := fmt.Sprintf("%s\n%s/%d — %s\nremediation_log id=%d\noperation=%s\nstatus=<b>applied</b>\n\n%s",
+	return remediationAppliedOperationView(language, plan, &storage.Operation{
+		ID:          logID,
+		OperationID: operationID,
+		State:       remediate.StateApplied,
+	})
+}
+
+func remediationAppliedOperationView(language string, plan remediate.Plan, op *storage.Operation) (string, *InlineKeyboardMarkup) {
+	stage := remediate.LifecycleStageOf(*op)
+	disclaimer := localized(language,
+		"تایید فقط خواندن مجدد پیکربندی را نشان می‌دهد؛ سلامت سرویس یا کیفیت واقعی VPN را اثبات نمی‌کند.",
+		"Verification covers configuration read-back only; it does not prove service health or real VPN quality.")
+	healthLine := ""
+	if op.ServiceHealthStatus == "healthy" && !op.ServiceHealthVerifiedAt.IsZero() {
+		disclaimer = localized(language,
+			"تایید شامل خواندن مجدد پیکربندی و بررسی مستقل سلامت اتصال سرویس پس از تغییر است.",
+			"Verified via configuration read-back and independent post-change service health check.")
+		healthLine = fmt.Sprintf("\nhealth=<b>healthy</b> (%s)", op.ServiceHealthVerifiedAt.UTC().Format("15:04:05Z"))
+	}
+	text := fmt.Sprintf("%s\n%s/%d — %s\nremediation_log id=%d\noperation=%s\nstatus=<b>applied</b> | stage=<code>%s</code>%s\n\n%s",
 		localized(language, "<b>✅ اقدام با موفقیت اعمال شد</b>", "<b>✅ Remediation applied successfully</b>"),
-		html.EscapeString(plan.NodeID), plan.InboundID, html.EscapeString(plan.Action), logID,
-		html.EscapeString(operationID),
-		localized(language,
-			"تایید فقط خواندن مجدد پیکربندی را نشان می‌دهد؛ سلامت سرویس یا کیفیت واقعی VPN را اثبات نمی‌کند.",
-			"Verification covers configuration read-back only; it does not prove service health or real VPN quality."))
+		html.EscapeString(plan.NodeID), plan.InboundID, html.EscapeString(plan.Action), op.ID,
+		html.EscapeString(op.OperationID), html.EscapeString(stage), healthLine, disclaimer)
 	keyboard := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
-		{button(localized(language, fmt.Sprintf("↩️ بازگشت فوری (Rollback #%d)", logID), fmt.Sprintf("↩️ Immediate Rollback #%d", logID)), fmt.Sprintf("rollback:%d", logID))},
+		{button(localized(language, fmt.Sprintf("↩️ بازگشت فوری (Rollback #%d)", op.ID), fmt.Sprintf("↩️ Immediate Rollback #%d", op.ID)), fmt.Sprintf("rollback:%d", op.ID))},
 		{button(localized(language, "📜 تاریخچه", "📜 History"), "history"), button(localized(language, "🏠 منو", "🏠 Menu"), "menu")},
 	}}
 	return text, keyboard
@@ -1312,9 +1364,10 @@ func remediationHistoryView(language string, ops []storage.Operation) (string, *
 	}
 	keyboard := &InlineKeyboardMarkup{}
 	for _, op := range ops {
-		fmt.Fprintf(&out, "\n\n<b>#%d %s</b> — %s/%d\n%s\noperation=<code>%s</code>\nstate=<b>%s</b>",
+		fmt.Fprintf(&out, "\n\n<b>#%d %s</b> — %s/%d\n%s\noperation=<code>%s</code>\nstate=<b>%s</b> | stage=<code>%s</code>",
 			op.ID, html.EscapeString(op.Action), html.EscapeString(op.NodeID), op.InboundID,
-			op.CreatedAt.Format("2006-01-02 15:04:05"), html.EscapeString(op.OperationID), html.EscapeString(op.State))
+			op.CreatedAt.Format("2006-01-02 15:04:05"), html.EscapeString(op.OperationID),
+			html.EscapeString(op.State), html.EscapeString(remediate.LifecycleStageOf(op)))
 		if op.ErrorCode != "" {
 			fmt.Fprintf(&out, "\nerror=<code>%s</code>", html.EscapeString(op.ErrorCode))
 		}
@@ -1354,6 +1407,7 @@ func remediationSafetyView(language string, st remediate.Status) (string, *Inlin
 		fmt.Fprintf(&out, "\n%s: %s", localized(language, "توسط", "by"), html.EscapeString(st.Pause.By))
 	}
 	fmt.Fprintf(&out, "\nauto_apply: <b>%v</b>", st.AutoApply)
+	fmt.Fprintf(&out, "\n%s: <b>%v</b>", localized(language, "بررسی سلامت پس از تغییر", "Health check armed"), st.HealthCheckArmed)
 	fmt.Fprintf(&out, "\n%s: %d", localized(language, "قفل‌های فعال", "Active locks"), len(st.ActiveLocks))
 	fmt.Fprintf(&out, "\n%s: %d", localized(language, "عملیات ناتمام", "Unfinished operations"), len(st.Unfinished))
 	fmt.Fprintf(&out, "\n%s: %d", localized(language, "عملیات مسدودکننده", "Blocking operations"), len(st.Blocking))

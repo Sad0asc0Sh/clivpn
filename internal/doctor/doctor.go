@@ -327,9 +327,19 @@ func controlPlaneChecksWithPath(ctx context.Context, cfg *config.Config, store *
 		out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: "disabled"})
 	} else {
 		eps := 0
+		discoveredCount := 0
+		discState := "not_yet_executed"
 		if store != nil {
 			if list, err := store.ListServiceEndpoints(); err == nil {
 				eps = len(list)
+			}
+			if rt != nil {
+				if ds, derr := rt.DNSStatus(ctx, time.Now().UTC()); derr == nil {
+					discoveredCount = ds.DiscoveredRecords
+					if ds.DiscoveryState != "" {
+						discState = ds.DiscoveryState
+					}
+				}
 			}
 		}
 		dnsPaused := false
@@ -342,7 +352,7 @@ func controlPlaneChecksWithPath(ctx context.Context, cfg *config.Config, store *
 			dnsPaused = true
 		}
 		provider := strings.TrimSpace(cfg.DNSManager.Provider)
-		detail := fmt.Sprintf("provider=%s endpoints=%d zones=%v", provider, eps, cfg.DNSManager.AllowedZones)
+		detail := fmt.Sprintf("provider=%s endpoints=%d discovered=%d discovery_state=%s zones=%v", provider, eps, discoveredCount, discState, cfg.DNSManager.AllowedZones)
 		switch {
 		case provider == "":
 			out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: "provider unconfigured; " + detail})
@@ -353,7 +363,7 @@ func controlPlaneChecksWithPath(ctx context.Context, cfg *config.Config, store *
 		case rt != nil && rt.DNS == nil:
 			out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: "provider credentials missing/invalid; " + detail})
 		case eps == 0 && !strings.EqualFold(provider, "mock"):
-			out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: detail + " (no registered endpoints yet; run: clivpn dns register-endpoint)"})
+			out = append(out, Check{Name: "Managed DNS", Status: Warn, Detail: detail + " (no registered endpoints yet; run: clivpn dns discover / register-endpoint)"})
 		default:
 			out = append(out, Check{Name: "Managed DNS", Status: Pass, Detail: detail})
 		}

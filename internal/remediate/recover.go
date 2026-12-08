@@ -169,7 +169,12 @@ func (e *Engine) reconcileWithLease(ctx context.Context, lease *lease, operation
 			return e.quarantine(op, CodeVerificationFailed,
 				fmt.Sprintf("reconciled: intended state present but verification failed: %v", v.Failures))
 		}
+		op.ObservedRevision = v.ObservedRevision
 		op.VerifiedAt = e.clock()
+		if e.healthVerifier != nil || e.requireHealthCheck {
+			return e.verifyAndCompensateHealth(ctx, lease, op, before, observed, expectedAfter, nil)
+		}
+		op.ServiceHealthStatus = "readback_only_health_not_probed"
 		if err := e.transition(op, StateApplied, CodeReconciled,
 			"reconciled: intended state verified live"); err != nil {
 			return op, err

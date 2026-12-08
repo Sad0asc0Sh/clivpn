@@ -39,6 +39,9 @@ func NewCallbackHandler(cfg config.N8NConfig, store *storage.Store, client *Clie
 	if cfg.MaxClockSkewSeconds <= 0 {
 		cfg.MaxClockSkewSeconds = 300
 	}
+	if cfg.CallbackTimeoutSeconds <= 0 {
+		cfg.CallbackTimeoutSeconds = 10
+	}
 	return &CallbackHandler{
 		cfg:    cfg,
 		store:  store,
@@ -107,6 +110,46 @@ func (h *CallbackHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Strict callback schema & version validation before consuming replay nonces.
+	normStatus, statusOK := parseCallbackStatus(payload.Status)
+	if !statusOK {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("%s: %q", ErrUnsupportedCallbackStatus.Error(), payload.Status))
+		return
+	}
+	if !isSupportedCallbackVersion(payload.Version) {
+		writeJSONError(w, http.StatusUnprocessableEntity, fmt.Sprintf("%s: %q", ErrUnsupportedSchemaVersion.Error(), payload.Version))
+		return
+	}
+	if callbackClaimsMutationAuthority(payload) {
+		if h.store != nil {
+			_ = h.store.InsertAutomationAuditEvent(storage.AutomationAuditEvent{
+				EventID:     newID("aud"),
+				OperationID: RedactString(payload.OperationID),
+				Actor:       "n8n-callback",
+				EventType:   "n8n_unauthorized_mutation_claim_rejected",
+				Summary:     fmt.Sprintf("rejected unauthorized mutation claim from callback workflow %s", payload.WorkflowName),
+				CreatedAt:   now,
+			})
+		}
+		writeJSONError(w, http.StatusForbidden, ErrUnauthorizedMutationClaim.Error())
+		return
+	}
+	expectedWFVer := strings.TrimSpace(h.cfg.ExpectedWorkflowVersion)
+	if wfVer := strings.TrimSpace(payload.WorkflowVersion); wfVer != "" && expectedWFVer != "" && wfVer != expectedWFVer {
+		if h.store != nil {
+			_ = h.store.InsertAutomationAuditEvent(storage.AutomationAuditEvent{
+				EventID:     newID("aud"),
+				OperationID: RedactString(payload.OperationID),
+				Actor:       "n8n-callback",
+				EventType:   "n8n_workflow_version_mismatch",
+				Summary:     fmt.Sprintf("callback %s workflow_version=%q mismatched expected=%q", payload.WorkflowName, wfVer, expectedWFVer),
+				CreatedAt:   now,
+			})
+		}
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s: got %q, want %q", ErrWorkflowVersionMismatch.Error(), wfVer, expectedWFVer))
+		return
+	}
+
 	if h.store != nil {
 		fresh, nerr := h.store.RecordOrchestrationNonce("n8n-callback", nonceHeader, now, now.Add(maxSkew*2+time.Minute))
 		if nerr != nil {
@@ -116,6 +159,13 @@ func (h *CallbackHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !fresh {
 			writeJSONError(w, http.StatusConflict, ErrReplayDetected.Error())
 			return
+		}
+	}
+
+	var payloadTS time.Time
+	if strings.TrimSpace(payload.Timestamp) != "" {
+		if parsedTS, perr := ParseTimestamp(payload.Timestamp); perr == nil {
+			payloadTS = parsedTS
 		}
 	}
 
@@ -131,10 +181,33 @@ func (h *CallbackHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ferr = errors.New("missing correlation id")
 		}
 		if ferr == nil {
+			if wfRec.WorkflowVersion != "" && payload.WorkflowVersion != "" && payload.WorkflowVersion != wfRec.WorkflowVersion {
+				writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s: callback=%q execution=%q", ErrWorkflowVersionMismatch.Error(), payload.WorkflowVersion, wfRec.WorkflowVersion))
+				return
+			}
+			// Guard against stale or out-of-order callbacks overwriting newer/terminal execution states.
+			if isOutOfOrderCallback(wfRec, normStatus, payload.Sequence, payloadTS) {
+				_ = h.store.InsertAutomationAuditEvent(storage.AutomationAuditEvent{
+					EventID:     newID("aud"),
+					OperationID: RedactString(payload.OperationID),
+					Actor:       "n8n-callback",
+					EventType:   "n8n_callback_out_of_order",
+					Summary:     fmt.Sprintf("ignored out-of-order callback status=%s seq=%d for %s (current=%s seq=%d)", normStatus, payload.Sequence, wfRec.ExecutionID, wfRec.Status, wfRec.LastSequence),
+					CreatedAt:   now,
+				})
+				writeJSONError(w, http.StatusConflict, ErrOutOfOrderCallback.Error())
+				return
+			}
 			if payload.N8NExecutionID != "" {
 				wfRec.N8NExecutionID = payload.N8NExecutionID
 			}
-			wfRec.Status = normalizeCallbackStatus(payload.Status)
+			if payload.Sequence > wfRec.LastSequence {
+				wfRec.LastSequence = payload.Sequence
+			}
+			if !payloadTS.IsZero() && payloadTS.After(wfRec.LastEventAt) {
+				wfRec.LastEventAt = payloadTS
+			}
+			wfRec.Status = normStatus
 			wfRec.ResponseRedactedJSON = redacted
 			wfRec.CallbackReceivedAt = now
 			if wfRec.Status == "failed" && payload.Detail != "" {
@@ -155,7 +228,18 @@ func (h *CallbackHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.sink != nil {
-		if serr := h.sink(r.Context(), payload); serr != nil {
+		timeout := time.Duration(h.cfg.CallbackTimeoutSeconds) * time.Second
+		if timeout <= 0 {
+			timeout = 10 * time.Second
+		}
+		sinkCtx, cancel := context.WithTimeout(r.Context(), timeout)
+		serr := h.sink(sinkCtx, payload)
+		cancel()
+		if serr != nil {
+			if errors.Is(serr, context.DeadlineExceeded) {
+				writeJSONError(w, http.StatusGatewayTimeout, "callback sink timed out")
+				return
+			}
 			writeJSONError(w, http.StatusUnprocessableEntity, RedactString(serr.Error()))
 			return
 		}
@@ -168,21 +252,66 @@ func (h *CallbackHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"execution_id": payload.ExecutionID,
 		"operation_id": payload.OperationID,
 		"workflow":     payload.WorkflowName,
-		"status":       normalizeCallbackStatus(payload.Status),
+		"status":       normStatus,
 	})
 }
 
-func normalizeCallbackStatus(s string) string {
+func parseCallbackStatus(s string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "ok", "success", "succeeded", "completed", "verified", "done":
-		return "succeeded"
+		return "succeeded", true
 	case "fail", "failed", "error", "aborted", "rejected":
-		return "failed"
+		return "failed", true
 	case "timed_out", "timeout":
-		return "timed_out"
+		return "timed_out", true
+	case "running", "in_progress", "callback_received", "pending":
+		return "running", true
 	default:
-		return "running"
+		return "", false
 	}
+}
+
+func isSupportedCallbackVersion(v string) bool {
+	switch strings.TrimSpace(v) {
+	case "", "1", "2", BundledWorkflowVersion, EventSchemaVersion:
+		return true
+	default:
+		return false
+	}
+}
+
+func callbackClaimsMutationAuthority(p WorkflowCallbackPayload) bool {
+	et := strings.ToLower(strings.TrimSpace(p.EventType))
+	if et == "authorize_mutation" || et == "grant_authorization" || et == "execute_mutation" {
+		return true
+	}
+	if p.Details != nil {
+		for _, k := range []string{"authorize_mutation", "apply_mutation", "grant_authorization", "grant_mutation", "bypass_approval"} {
+			if b, ok := p.Details[k].(bool); ok && b {
+				return true
+			}
+		}
+		if _, hasCmd := p.Details["shell_command"]; hasCmd {
+			return true
+		}
+	}
+	return false
+}
+
+func isOutOfOrderCallback(wfRec storage.WorkflowExecutionRecord, nextStatus string, seq int64, cbTS time.Time) bool {
+	if wfRec.LastSequence > 0 && seq > 0 && seq < wfRec.LastSequence {
+		return true
+	}
+	if !wfRec.LastEventAt.IsZero() && !cbTS.IsZero() && cbTS.Before(wfRec.LastEventAt) {
+		return true
+	}
+	switch wfRec.Status {
+	case "succeeded", "failed", "rejected", "timed_out":
+		if nextStatus == "running" {
+			return true
+		}
+	}
+	return false
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {

@@ -75,6 +75,15 @@ type Operation struct {
 	ErrorCode    string
 	ErrorDetail  string
 	AttemptCount int
+
+	// Phase 5 transactional change-management & safe port-management metadata.
+	LifecycleStage          string    `json:"lifecycle_stage,omitempty"`
+	ImpactJSON              string    `json:"impact_json,omitempty"`
+	PortPlanJSON            string    `json:"port_plan_json,omitempty"`
+	AuthorizationRef        string    `json:"authorization_ref,omitempty"`
+	LabRunID                string    `json:"lab_run_id,omitempty"`
+	ServiceHealthVerifiedAt time.Time `json:"service_health_verified_at,omitempty"`
+	ServiceHealthStatus     string    `json:"service_health_status,omitempty"`
 }
 
 // RollbackEligible reports whether the stored snapshot may be used for an
@@ -114,18 +123,21 @@ func (o Operation) InFlight() bool {
 
 const operationColumns = `id,operation_id,created_at,updated_at,node_id,inbound_id,action,actor,status AS state,
 	before_json,after_json,before_sha256,after_sha256,before_revision,observed_revision,restored_revision,
-	snapshot_schema_version,snapshot_key_id,verified_at,rollback_verified_at,expires_at,error_code,error_detail,attempt_count,applied_by`
+	snapshot_schema_version,snapshot_key_id,verified_at,rollback_verified_at,expires_at,error_code,error_detail,attempt_count,applied_by,
+	lifecycle_stage,impact_json,port_plan_json,authorization_ref,lab_run_id,service_health_verified_at,service_health_status`
 
 func scanOperation(scan func(dest ...any) error) (Operation, error) {
 	var o Operation
-	var created, updated, verified, rollbackVerified, expires sql.NullInt64
+	var created, updated, verified, rollbackVerified, expires, svcHealthVerified sql.NullInt64
 	var opID, actor, beforeSHA, afterSHA, beforeRev, observedRev, restoredRev sql.NullString
 	var keyID, errCode, errDetail, appliedBy sql.NullString
+	var lifecycleStage, impactJSON, portPlanJSON, authRef, labRunID, svcHealthStatus sql.NullString
 	var schemaVersion sql.NullInt64
 	var attempts sql.NullInt64
 	err := scan(&o.ID, &opID, &created, &updated, &o.NodeID, &o.InboundID, &o.Action, &actor, &o.State,
 		&o.BeforeJSON, &o.AfterJSON, &beforeSHA, &afterSHA, &beforeRev, &observedRev, &restoredRev,
-		&schemaVersion, &keyID, &verified, &rollbackVerified, &expires, &errCode, &errDetail, &attempts, &appliedBy)
+		&schemaVersion, &keyID, &verified, &rollbackVerified, &expires, &errCode, &errDetail, &attempts, &appliedBy,
+		&lifecycleStage, &impactJSON, &portPlanJSON, &authRef, &labRunID, &svcHealthVerified, &svcHealthStatus)
 	if err != nil {
 		return Operation{}, err
 	}
@@ -142,6 +154,12 @@ func scanOperation(scan func(dest ...any) error) (Operation, error) {
 	o.ErrorCode = errCode.String
 	o.ErrorDetail = errDetail.String
 	o.AttemptCount = int(attempts.Int64)
+	o.LifecycleStage = lifecycleStage.String
+	o.ImpactJSON = impactJSON.String
+	o.PortPlanJSON = portPlanJSON.String
+	o.AuthorizationRef = authRef.String
+	o.LabRunID = labRunID.String
+	o.ServiceHealthStatus = svcHealthStatus.String
 	if created.Valid {
 		o.CreatedAt = time.Unix(created.Int64, 0)
 	}
@@ -156,6 +174,9 @@ func scanOperation(scan func(dest ...any) error) (Operation, error) {
 	}
 	if expires.Valid {
 		o.ExpiresAt = time.Unix(expires.Int64, 0)
+	}
+	if svcHealthVerified.Valid && svcHealthVerified.Int64 > 0 {
+		o.ServiceHealthVerifiedAt = time.Unix(svcHealthVerified.Int64, 0)
 	}
 	return o, nil
 }
@@ -177,13 +198,16 @@ func (s *Store) InsertOperation(o Operation) (int64, error) {
 		(created_at,updated_at,node_id,inbound_id,action,actor,status,before_json,after_json,
 		 before_sha256,after_sha256,before_revision,observed_revision,restored_revision,
 		 snapshot_schema_version,snapshot_key_id,verified_at,rollback_verified_at,expires_at,
-		 error_code,error_detail,attempt_count,operation_id)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 error_code,error_detail,attempt_count,operation_id,
+		 lifecycle_stage,impact_json,port_plan_json,authorization_ref,lab_run_id,service_health_verified_at,service_health_status)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		unixOrZero(o.CreatedAt), unixOrZero(o.UpdatedAt), o.NodeID, o.InboundID, o.Action, o.Actor, o.State,
 		o.BeforeJSON, o.AfterJSON, o.BeforeSHA256, o.AfterSHA256, o.BeforeRevision, o.ObservedRevision,
 		o.RestoredRevision, o.SnapshotSchemaVersion, o.SnapshotKeyID, unixOrZero(o.VerifiedAt),
 		unixOrZero(o.RollbackVerifiedAt), unixOrZero(o.ExpiresAt), o.ErrorCode, o.ErrorDetail,
-		o.AttemptCount, o.OperationID)
+		o.AttemptCount, o.OperationID,
+		o.LifecycleStage, o.ImpactJSON, o.PortPlanJSON, o.AuthorizationRef, o.LabRunID,
+		unixOrZero(o.ServiceHealthVerifiedAt), o.ServiceHealthStatus)
 	if err != nil {
 		return 0, err
 	}
@@ -195,12 +219,16 @@ func (s *Store) UpdateOperation(o Operation) error {
 	_, err := s.db.Exec(`UPDATE remediation_log SET
 		updated_at=?, status=?, actor=?, before_json=?, after_json=?, before_sha256=?, after_sha256=?,
 		before_revision=?, observed_revision=?, restored_revision=?, snapshot_schema_version=?, snapshot_key_id=?,
-		verified_at=?, rollback_verified_at=?, expires_at=?, error_code=?, error_detail=?, attempt_count=?
+		verified_at=?, rollback_verified_at=?, expires_at=?, error_code=?, error_detail=?, attempt_count=?,
+		lifecycle_stage=?, impact_json=?, port_plan_json=?, authorization_ref=?, lab_run_id=?,
+		service_health_verified_at=?, service_health_status=?
 		WHERE operation_id=?`,
 		unixOrZero(o.UpdatedAt), o.State, o.Actor, o.BeforeJSON, o.AfterJSON, o.BeforeSHA256, o.AfterSHA256,
 		o.BeforeRevision, o.ObservedRevision, o.RestoredRevision, o.SnapshotSchemaVersion, o.SnapshotKeyID,
 		unixOrZero(o.VerifiedAt), unixOrZero(o.RollbackVerifiedAt), unixOrZero(o.ExpiresAt),
-		o.ErrorCode, o.ErrorDetail, o.AttemptCount, o.OperationID)
+		o.ErrorCode, o.ErrorDetail, o.AttemptCount,
+		o.LifecycleStage, o.ImpactJSON, o.PortPlanJSON, o.AuthorizationRef, o.LabRunID,
+		unixOrZero(o.ServiceHealthVerifiedAt), o.ServiceHealthStatus, o.OperationID)
 	return err
 }
 
@@ -303,6 +331,8 @@ type Transition struct {
 	OperationID string    `json:"operation_id"`
 	From        string    `json:"from"`
 	To          string    `json:"to"`
+	FromStage   string    `json:"from_stage,omitempty"`
+	ToStage     string    `json:"to_stage,omitempty"`
 	At          time.Time `json:"at"`
 	Reason      string    `json:"reason,omitempty"`
 	Detail      string    `json:"detail,omitempty"`
@@ -311,8 +341,8 @@ type Transition struct {
 // AppendTransition records one state transition. The ledger is append-only:
 // rows are never updated or deleted.
 func (s *Store) AppendTransition(t Transition) error {
-	_, err := s.db.Exec(`INSERT INTO remediation_transitions (operation_id,from_state,to_state,at,reason,detail)
-		VALUES (?,?,?,?,?,?)`, t.OperationID, t.From, t.To, unixOrZero(t.At), t.Reason, t.Detail)
+	_, err := s.db.Exec(`INSERT INTO remediation_transitions (operation_id,from_state,to_state,from_stage,to_stage,at,reason,detail)
+		VALUES (?,?,?,?,?,?,?,?)`, t.OperationID, t.From, t.To, t.FromStage, t.ToStage, unixOrZero(t.At), t.Reason, t.Detail)
 	return err
 }
 
@@ -328,12 +358,17 @@ func (s *Store) TransitionOperation(o Operation, expectedFromState string, tr Tr
 	res, err := tx.Exec(`UPDATE remediation_log SET
 		updated_at=?, status=?, actor=?, before_json=?, after_json=?, before_sha256=?, after_sha256=?,
 		before_revision=?, observed_revision=?, restored_revision=?, snapshot_schema_version=?, snapshot_key_id=?,
-		verified_at=?, rollback_verified_at=?, expires_at=?, error_code=?, error_detail=?, attempt_count=?
+		verified_at=?, rollback_verified_at=?, expires_at=?, error_code=?, error_detail=?, attempt_count=?,
+		lifecycle_stage=?, impact_json=?, port_plan_json=?, authorization_ref=?, lab_run_id=?,
+		service_health_verified_at=?, service_health_status=?
 		WHERE operation_id=? AND status=?`,
 		unixOrZero(o.UpdatedAt), o.State, o.Actor, o.BeforeJSON, o.AfterJSON, o.BeforeSHA256, o.AfterSHA256,
 		o.BeforeRevision, o.ObservedRevision, o.RestoredRevision, o.SnapshotSchemaVersion, o.SnapshotKeyID,
 		unixOrZero(o.VerifiedAt), unixOrZero(o.RollbackVerifiedAt), unixOrZero(o.ExpiresAt),
-		o.ErrorCode, o.ErrorDetail, o.AttemptCount, o.OperationID, expectedFromState)
+		o.ErrorCode, o.ErrorDetail, o.AttemptCount,
+		o.LifecycleStage, o.ImpactJSON, o.PortPlanJSON, o.AuthorizationRef, o.LabRunID,
+		unixOrZero(o.ServiceHealthVerifiedAt), o.ServiceHealthStatus,
+		o.OperationID, expectedFromState)
 	if err != nil {
 		return err
 	}
@@ -344,8 +379,8 @@ func (s *Store) TransitionOperation(o Operation, expectedFromState string, tr Tr
 	if n != 1 {
 		return fmt.Errorf("%w: operation %s is no longer in state %q", ErrStateConflict, o.OperationID, expectedFromState)
 	}
-	if _, err := tx.Exec(`INSERT INTO remediation_transitions (operation_id,from_state,to_state,at,reason,detail)
-		VALUES (?,?,?,?,?,?)`, tr.OperationID, tr.From, tr.To, unixOrZero(tr.At), tr.Reason, tr.Detail); err != nil {
+	if _, err := tx.Exec(`INSERT INTO remediation_transitions (operation_id,from_state,to_state,from_stage,to_stage,at,reason,detail)
+		VALUES (?,?,?,?,?,?,?,?)`, tr.OperationID, tr.From, tr.To, tr.FromStage, tr.ToStage, unixOrZero(tr.At), tr.Reason, tr.Detail); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -353,7 +388,7 @@ func (s *Store) TransitionOperation(o Operation, expectedFromState string, tr Tr
 
 // Transitions returns the ordered transition history of one operation.
 func (s *Store) Transitions(operationID string) ([]Transition, error) {
-	rows, err := s.db.Query(`SELECT id,operation_id,from_state,to_state,at,reason,detail
+	rows, err := s.db.Query(`SELECT id,operation_id,from_state,to_state,from_stage,to_stage,at,reason,detail
 		FROM remediation_transitions WHERE operation_id=? ORDER BY id`, operationID)
 	if err != nil {
 		return nil, err
@@ -363,11 +398,13 @@ func (s *Store) Transitions(operationID string) ([]Transition, error) {
 	for rows.Next() {
 		var t Transition
 		var at int64
-		var from, reason, detail sql.NullString
-		if err := rows.Scan(&t.ID, &t.OperationID, &from, &t.To, &at, &reason, &detail); err != nil {
+		var from, fromStage, toStage, reason, detail sql.NullString
+		if err := rows.Scan(&t.ID, &t.OperationID, &from, &t.To, &fromStage, &toStage, &at, &reason, &detail); err != nil {
 			return nil, err
 		}
 		t.From = from.String
+		t.FromStage = fromStage.String
+		t.ToStage = toStage.String
 		t.Reason = reason.String
 		t.Detail = detail.String
 		t.At = time.Unix(at, 0)

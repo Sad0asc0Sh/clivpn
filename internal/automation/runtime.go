@@ -27,6 +27,9 @@ type Runtime struct {
 	N8N          *orchestration.Client
 	Advisor      *ai.Advisor
 	Orchestrator *Orchestrator
+	Sync         *SyncCoordinator
+
+	dnsInitErr string
 
 	// Warnings lists non-fatal assembly problems; healthy services are never affected by them.
 	Warnings []string
@@ -75,6 +78,8 @@ func NewRuntime(cfg *config.Config, store *storage.Store) (*Runtime, error) {
 		}
 		return out
 	})
+	rt.Sync = NewSyncCoordinator(cfg, store, rt.DNS, nil, nil, nil)
+	rt.Sync.SetN8NClient(rt.N8N)
 	return rt, nil
 }
 
@@ -140,11 +145,15 @@ func (rt *Runtime) buildDNSEngine(cfg *config.Config, store *storage.Store) *dns
 			Timeout:               time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
 		})
 		if err != nil {
+			rt.dnsInitErr = err.Error()
 			rt.warn("dnsmanager cloudflare init failed (healthy services unaffected): %v", err)
 			return nil
 		}
 		provider = cf
 	default:
+		if cfg.DNSManager.Enabled {
+			rt.dnsInitErr = fmt.Sprintf("unsupported or empty dns_manager.provider %q", cfg.DNSManager.Provider)
+		}
 		return nil
 	}
 
@@ -164,6 +173,7 @@ func (rt *Runtime) buildDNSEngine(cfg *config.Config, store *storage.Store) *dns
 		DNSEnginePauseCheck(store),
 		dnsmanager.EngineConfig{
 			Enabled:                    cfg.DNSManager.Enabled,
+			ProviderName:               cfg.DNSManager.Provider,
 			AllowedZones:               cfg.DNSManager.AllowedZones,
 			ManagedRecordOwner:         cfg.DNSManager.ManagedRecordOwner,
 			SnapshotKeyPath:            snapKey,
@@ -172,6 +182,57 @@ func (rt *Runtime) buildDNSEngine(cfg *config.Config, store *storage.Store) *dns
 			VerifyTimeout:              time.Duration(cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
 			AllowSubdomainProvisioning: cfg.Automation.AllowSubdomainProvisioning,
 		}, nil)
+}
+
+func (rt *Runtime) dnsEngineConfig() dnsmanager.EngineConfig {
+	if rt == nil || rt.cfg == nil {
+		return dnsmanager.EngineConfig{}
+	}
+	return dnsmanager.EngineConfig{
+		Enabled:                    rt.cfg.DNSManager.Enabled,
+		ProviderName:               rt.cfg.DNSManager.Provider,
+		AllowedZones:               rt.cfg.DNSManager.AllowedZones,
+		ManagedRecordOwner:         rt.cfg.DNSManager.ManagedRecordOwner,
+		LockLeaseDuration:          time.Duration(rt.cfg.DNSManager.LockLeaseSeconds) * time.Second,
+		LockAcquireTimeout:         time.Duration(rt.cfg.DNSManager.LockAcquireTimeoutSeconds) * time.Second,
+		VerifyTimeout:              time.Duration(rt.cfg.DNSManager.VerifyTimeoutSeconds) * time.Second,
+		AllowSubdomainProvisioning: rt.cfg.Automation.AllowSubdomainProvisioning,
+	}
+}
+
+// DiscoverDNS executes read-only DNS inventory discovery for configured allowed zones.
+// If provider initialization failed, it records provider_unavailable while preserving prior snapshots.
+func (rt *Runtime) DiscoverDNS(ctx context.Context, opts dnsmanager.DiscoveryOptions) (dnsmanager.DiscoveryReport, error) {
+	if rt == nil {
+		return dnsmanager.DiscoveryReport{}, errors.New("automation runtime is nil")
+	}
+	if rt.DNS != nil {
+		return rt.DNS.DiscoverInventory(ctx, opts)
+	}
+	if opts.ProviderName == "" && rt.cfg != nil {
+		opts.ProviderName = rt.cfg.DNSManager.Provider
+	}
+	if opts.ProviderReason == "" {
+		opts.ProviderReason = rt.dnsInitErr
+	}
+	return dnsmanager.DiscoverInventory(ctx, rt.Store, nil, rt.dnsEngineConfig(), opts)
+}
+
+// DNSStatus inspects managed endpoints, managed records, and discovered provider inventory
+// without mutating DNS or issuing unnecessary writes.
+func (rt *Runtime) DNSStatus(_ context.Context, now time.Time) (dnsmanager.DNSStatusSummary, error) {
+	if rt == nil {
+		return dnsmanager.DNSStatusSummary{}, errors.New("automation runtime is nil")
+	}
+	var prov dnsmanager.Provider
+	if rt.DNS != nil {
+		prov = rt.DNS.Provider()
+	}
+	sum, err := dnsmanager.InspectInventoryStatus(rt.Store, rt.dnsEngineConfig(), prov, now, 0)
+	if err == nil && rt.dnsInitErr != "" && !sum.ProviderAvailable {
+		sum.DiscoveryReason = rt.dnsInitErr
+	}
+	return sum, err
 }
 
 // N8NHealth reports orchestration health without failing when n8n is not configured.
@@ -220,6 +281,12 @@ func (rt *Runtime) BuildDashboard(ctx context.Context, version string) dashboard
 	var dnsFacts dashboard.DNSFacts
 	dnsFacts.Enabled = rt.cfg.DNSManager.Enabled
 	dnsFacts.Provider = rt.cfg.DNSManager.Provider
+	if dSum, derr := rt.DNSStatus(ctx, time.Now().UTC()); derr == nil {
+		dnsFacts.ManagedRecords = dSum.ManagedRecords
+		dnsFacts.DiscoveredRecords = dSum.DiscoveredRecords
+		dnsFacts.DiscoveryState = dSum.DiscoveryState
+		dnsFacts.ProviderAvailable = dSum.ProviderAvailable
+	}
 	if rt.Store != nil {
 		if eps, err := rt.Store.ListServiceEndpoints(); err == nil {
 			dnsFacts.Endpoints = len(eps)
@@ -388,4 +455,20 @@ func (rt *Runtime) Close() error {
 		return nil
 	}
 	return rt.Orchestrator.ReleaseCoordination()
+}
+
+// ReconcileSyncRestart cleans dangling in-flight sync flags across restarts.
+func (rt *Runtime) ReconcileSyncRestart(ctx context.Context) (int64, error) {
+	if rt == nil || rt.Sync == nil {
+		return 0, nil
+	}
+	return rt.Sync.ReconcileRestart(ctx)
+}
+
+// SyncAll executes a single-flight read-only sync across 3x-ui, DNS, graph, and service health.
+func (rt *Runtime) SyncAll(ctx context.Context, opts SyncOptions) (SyncAllResult, error) {
+	if rt == nil || rt.Sync == nil {
+		return SyncAllResult{}, errors.New("sync coordinator unavailable")
+	}
+	return rt.Sync.SyncAll(ctx, opts)
 }

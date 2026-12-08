@@ -30,27 +30,47 @@ var DefaultWorkflowPaths = map[string]string{
 }
 
 var (
-	ErrWorkflowNotAllowlisted = errors.New("workflow is not in n8n allowlist")
-	ErrOrchestrationPaused    = errors.New("n8n integration is paused")
-	ErrInvalidSignature       = errors.New("invalid orchestration HMAC signature")
-	ErrReplayDetected         = errors.New("orchestration replay nonce detected")
-	ErrTimestampSkew          = errors.New("orchestration request timestamp outside allowed skew")
-	ErrPayloadTooLarge        = errors.New("orchestration payload exceeds size limit")
-	ErrInsecureTransport      = errors.New("orchestration requires HTTPS for non-loopback endpoints")
-	ErrMissingSecret          = errors.New("orchestration signing secret is not configured")
-	ErrUnauthorizedCallback   = errors.New("orchestration callback missing required authentication headers")
+	ErrWorkflowNotAllowlisted    = errors.New("workflow is not in n8n allowlist")
+	ErrOrchestrationPaused       = errors.New("n8n integration is paused")
+	ErrInvalidSignature          = errors.New("invalid orchestration HMAC signature")
+	ErrReplayDetected            = errors.New("orchestration replay nonce detected")
+	ErrTimestampSkew             = errors.New("orchestration request timestamp outside allowed skew")
+	ErrPayloadTooLarge           = errors.New("orchestration payload exceeds size limit")
+	ErrInsecureTransport         = errors.New("orchestration requires HTTPS for non-loopback endpoints")
+	ErrMissingSecret             = errors.New("orchestration signing secret is not configured")
+	ErrUnauthorizedCallback      = errors.New("orchestration callback missing required authentication headers")
+	ErrUnsupportedSchemaVersion  = errors.New("unsupported orchestration event schema version")
+	ErrInvalidEventEnvelope      = errors.New("invalid orchestration event envelope")
+	ErrQueueBackpressure         = errors.New("orchestration outbox queue backpressure limit reached")
+	ErrOutOfOrderCallback        = errors.New("out-of-order orchestration callback")
+	ErrWorkflowVersionMismatch   = errors.New("orchestration workflow version mismatch")
+	ErrUnauthorizedMutationClaim = errors.New("n8n callback cannot authorize infrastructure mutation")
+	ErrUnsupportedCallbackStatus = errors.New("unsupported orchestration callback status")
 )
 
 type WorkflowDispatchRequest struct {
-	ExecutionID    string         `json:"execution_id,omitempty"`
-	OperationID    string         `json:"operation_id"`
-	WorkflowName   string         `json:"workflow_name"`
-	IdempotencyKey string         `json:"idempotency_key"`
-	IncidentID     string         `json:"incident_id,omitempty"`
-	PlanID         string         `json:"plan_id,omitempty"`
-	ServiceID      string         `json:"service_id,omitempty"`
-	CorrelationID  string         `json:"correlation_id,omitempty"`
-	Payload        map[string]any `json:"payload,omitempty"`
+	SchemaVersion   string         `json:"schema_version,omitempty"`
+	WorkflowVersion string         `json:"workflow_version,omitempty"`
+	EventID         string         `json:"event_id,omitempty"`
+	EventType       string         `json:"event_type,omitempty"`
+	Source          string         `json:"source,omitempty"`
+	Timestamp       string         `json:"timestamp,omitempty"`
+	ResourceScope   *ResourceScope `json:"resource_scope,omitempty"`
+	ConfigRevision  string         `json:"config_revision,omitempty"`
+	EvidenceRefs    []string       `json:"evidence_refs,omitempty"`
+	Severity        string         `json:"severity,omitempty"`
+	Priority        int            `json:"priority,omitempty"`
+	Sequence        int64          `json:"sequence,omitempty"`
+	CoalesceKey     string         `json:"coalesce_key,omitempty"`
+	ExecutionID     string         `json:"execution_id,omitempty"`
+	OperationID     string         `json:"operation_id"`
+	WorkflowName    string         `json:"workflow_name"`
+	IdempotencyKey  string         `json:"idempotency_key"`
+	IncidentID      string         `json:"incident_id,omitempty"`
+	PlanID          string         `json:"plan_id,omitempty"`
+	ServiceID       string         `json:"service_id,omitempty"`
+	CorrelationID   string         `json:"correlation_id,omitempty"`
+	Payload         map[string]any `json:"payload,omitempty"`
 }
 
 type WorkflowDispatchResult struct {
@@ -62,37 +82,45 @@ type WorkflowDispatchResult struct {
 	Status           string `json:"status"`
 	Accepted         bool   `json:"accepted"`
 	Deduplicated     bool   `json:"deduplicated,omitempty"`
+	Coalesced        bool   `json:"coalesced,omitempty"`
 	Message          string `json:"message,omitempty"`
 	RedactedResponse string `json:"redacted_response,omitempty"`
 }
 
 type WorkflowCallbackPayload struct {
-	Version        string         `json:"version,omitempty"`
-	EventType      string         `json:"event_type,omitempty"`
-	ExecutionID    string         `json:"execution_id"`
-	OperationID    string         `json:"operation_id,omitempty"`
-	WorkflowName   string         `json:"workflow_name"`
-	N8NExecutionID string         `json:"n8n_execution_id,omitempty"`
-	IdempotencyKey string         `json:"idempotency_key,omitempty"`
-	Status         string         `json:"status"`
-	Summary        string         `json:"summary,omitempty"`
-	Detail         string         `json:"detail,omitempty"`
-	Timestamp      string         `json:"timestamp,omitempty"`
-	Nonce          string         `json:"nonce,omitempty"`
-	Details        map[string]any `json:"details,omitempty"`
+	Version         string         `json:"version,omitempty"`
+	WorkflowVersion string         `json:"workflow_version,omitempty"`
+	EventType       string         `json:"event_type,omitempty"`
+	ExecutionID     string         `json:"execution_id"`
+	OperationID     string         `json:"operation_id,omitempty"`
+	WorkflowName    string         `json:"workflow_name"`
+	N8NExecutionID  string         `json:"n8n_execution_id,omitempty"`
+	IdempotencyKey  string         `json:"idempotency_key,omitempty"`
+	Status          string         `json:"status"`
+	Summary         string         `json:"summary,omitempty"`
+	Detail          string         `json:"detail,omitempty"`
+	Timestamp       string         `json:"timestamp,omitempty"`
+	Sequence        int64          `json:"sequence,omitempty"`
+	Nonce           string         `json:"nonce,omitempty"`
+	Details         map[string]any `json:"details,omitempty"`
 }
 
 type OrchestrationHealth struct {
-	Enabled          bool      `json:"enabled"`
-	Paused           bool      `json:"paused"`
-	BaseURL          string    `json:"base_url,omitempty"`
-	Reachable        bool      `json:"reachable"`
-	AllowedWorkflows []string  `json:"allowed_workflows,omitempty"`
-	OutboxQueued     int       `json:"outbox_queued"`
-	OutboxDeadLetter int       `json:"outbox_dead_letter"`
-	ExecutionsTotal  int       `json:"executions_total"`
-	CheckedAt        time.Time `json:"checked_at"`
-	Error            string    `json:"error,omitempty"`
+	Enabled                   bool      `json:"enabled"`
+	Paused                    bool      `json:"paused"`
+	BaseURL                   string    `json:"base_url,omitempty"`
+	Reachable                 bool      `json:"reachable"`
+	AllowedWorkflows          []string  `json:"allowed_workflows,omitempty"`
+	SchemaVersion             string    `json:"schema_version,omitempty"`
+	BundledWorkflowVersion    string    `json:"bundled_workflow_version,omitempty"`
+	OutboxQueued              int       `json:"outbox_queued"`
+	OutboxPriorityQueued      int       `json:"outbox_priority_queued,omitempty"`
+	OutboxCoalescedTotal      int       `json:"outbox_coalesced_total,omitempty"`
+	OutboxDeadLetter          int       `json:"outbox_dead_letter"`
+	ExecutionsTotal           int       `json:"executions_total"`
+	WorkflowVersionMismatches int       `json:"workflow_version_mismatches,omitempty"`
+	CheckedAt                 time.Time `json:"checked_at"`
+	Error                     string    `json:"error,omitempty"`
 }
 
 // IsCanonicalWorkflow returns true only for the 4 fixed, allowlisted workflow IDs.

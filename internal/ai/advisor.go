@@ -194,9 +194,84 @@ type WorkflowHealthSummary struct {
 	PendingOutbox    int  `json:"pending_outbox"`
 }
 
+// NodeResourcePressureDigest captures non-secret host saturation & capacity headroom.
+type NodeResourcePressureDigest struct {
+	NodeID                 string   `json:"node_id"`
+	Online                 bool     `json:"online"`
+	Severity               string   `json:"severity"`
+	Overloaded             bool     `json:"overloaded"`
+	CPUUtilPct             *float64 `json:"cpu_util_pct,omitempty"`
+	CPUStealPct            *float64 `json:"cpu_steal_pct,omitempty"`
+	MemoryPressurePct      *float64 `json:"memory_pressure_pct,omitempty"`
+	FDUsageRatio           *float64 `json:"fd_usage_ratio,omitempty"`
+	SocketsInUse           *int     `json:"sockets_in_use,omitempty"`
+	NetUtilPct             *float64 `json:"net_util_pct,omitempty"`
+	NetThroughputMbps      *float64 `json:"net_throughput_mbps,omitempty"`
+	AvailableCapacityPct   *float64 `json:"available_capacity_pct,omitempty"`
+	AvailableCapacityState string   `json:"available_capacity_state"`
+	Reasons                []string `json:"reasons,omitempty"`
+}
+
+// InboundISPQualityDigest captures per-ISP separated active vs passive quality state for one inbound.
+type InboundISPQualityDigest struct {
+	ISPFamily        string   `json:"isp_family"`
+	ISPCode          string   `json:"isp_code"`
+	ActiveState      string   `json:"active_state"` // VERIFIED_OPERATIONAL | LIMITED_SINGLE_AGENT | INSUFFICIENT_EVIDENCE | etc.
+	ActiveDLMbps     *float64 `json:"active_dl_mbps,omitempty"`
+	ActiveULMbps     *float64 `json:"active_ul_mbps,omitempty"`
+	ActiveRTTP95Ms   *float64 `json:"active_rtt_p95_ms,omitempty"`
+	ActiveRTTP99Ms   *float64 `json:"active_rtt_p99_ms,omitempty"`
+	ActiveJitterMs   *float64 `json:"active_jitter_ms,omitempty"`
+	ActiveSuccess    *float64 `json:"active_success_rate,omitempty"`
+	PassiveFresh     bool     `json:"passive_fresh"`
+	PassiveAttempts  int      `json:"passive_attempts"`
+	PassiveDLMbps    *float64 `json:"passive_dl_mbps,omitempty"`
+	PassiveULMbps    *float64 `json:"passive_ul_mbps,omitempty"`
+	PassiveSuccess   *float64 `json:"passive_success_rate,omitempty"`
+	PassiveEarlyDrop *float64 `json:"passive_early_drop_rate,omitempty"`
+	PassiveRTTP50Ms  *float64 `json:"passive_rtt_p50_ms,omitempty"`
+	PassiveRTTP95Ms  *float64 `json:"passive_rtt_p95_ms,omitempty"`
+	PassiveRetransDL *float64 `json:"passive_retrans_dl,omitempty"`
+	PassiveRetransUL *float64 `json:"passive_retrans_ul,omitempty"`
+}
+
+// InboundQualityDigest summarizes sanitized per-inbound performance, separating passive demand,
+// controlled active benchmarks, DNS/TLS probes, and host capacity without raw IPs or secrets.
+type InboundQualityDigest struct {
+	NodeID                   string                    `json:"node_id"`
+	InboundID                int                       `json:"inbound_id"`
+	DisplayName              string                    `json:"display_name"`
+	ObjectiveClass           string                    `json:"objective_class"` // speed | gaming
+	ConfigRevision           string                    `json:"config_revision,omitempty"`
+	Enable                   bool                      `json:"enable"`
+	ServerOverloaded         bool                      `json:"server_overloaded"`
+	OverloadReasons          []string                  `json:"overload_reasons,omitempty"`
+	AvailableCapacityPct     *float64                  `json:"available_capacity_pct,omitempty"`
+	AvailableCapacityState   string                    `json:"available_capacity_state"`
+	DNSLatencyMs             *float64                  `json:"dns_latency_ms,omitempty"`
+	DNSLatencyState          string                    `json:"dns_latency_state"`
+	TLSHealthState           string                    `json:"tls_health_state"`
+	TLSCertValid             bool                      `json:"tls_cert_valid"`
+	TLSDaysRemaining         *float64                  `json:"tls_days_remaining,omitempty"`
+	ActivePrimarySource      string                    `json:"active_primary_source"`
+	ObjectiveEligible        bool                      `json:"objective_eligible"`
+	ObjectiveScore           *float64                  `json:"objective_score,omitempty"`
+	AsymmetricDLUL           bool                      `json:"asymmetric_dl_ul,omitempty"`
+	MisleadingAverageWarning bool                      `json:"misleading_average_warning,omitempty"`
+	PassiveConcurrentConns   *float64                  `json:"passive_concurrent_conns,omitempty"`
+	PassiveHandshakeMs       *float64                  `json:"passive_handshake_ms,omitempty"`
+	PassiveSessionDurationS  *float64                  `json:"passive_session_duration_s,omitempty"`
+	ISPBreakdown             []InboundISPQualityDigest `json:"isp_breakdown,omitempty"`
+	Caveats                  []string                  `json:"caveats,omitempty"`
+	DeploymentAuthorized     bool                      `json:"deployment_authorized"` // always false
+}
+
 // ResourcePressureSummary carries high-level resource state when reported by nodes.
 type ResourcePressureSummary struct {
-	Summary string `json:"summary,omitempty"`
+	Summary            string                       `json:"summary,omitempty"`
+	OverloadedNodes    int                          `json:"overloaded_nodes,omitempty"`
+	ObservedDemandNote string                       `json:"observed_demand_note,omitempty"`
+	Nodes              []NodeResourcePressureDigest `json:"nodes,omitempty"`
 }
 
 // EvidenceFreshnessSummary records telemetry age and overall evidence confidence.
@@ -216,33 +291,119 @@ type MaintenanceSummary struct {
 	Summary   string    `json:"summary"`
 }
 
+// SanitizedInboundSummary exposes normalized digital twin metadata without client credentials or raw IPs.
+type SanitizedInboundSummary struct {
+	NodeID             string   `json:"node_id"`
+	InboundID          int      `json:"inbound_id"`
+	DisplayName        string   `json:"display_name,omitempty"`
+	Protocol           string   `json:"protocol"`
+	Transport          string   `json:"transport,omitempty"`
+	Security           string   `json:"security,omitempty"`
+	ListenerPort       int      `json:"listener_port"`
+	AdvertisedPort     int      `json:"advertised_port,omitempty"`
+	Enable             bool     `json:"enable"`
+	PresentUpstream    bool     `json:"present_upstream"`
+	Stale              bool     `json:"stale,omitempty"`
+	ObjectiveClass     string   `json:"objective_class"`
+	RevisionNumber     int64    `json:"revision_number"`
+	ConfigRevision     string   `json:"config_revision,omitempty"`
+	Protected          bool     `json:"protected,omitempty"`
+	Frozen             bool     `json:"frozen,omitempty"`
+	ClientCount        int      `json:"client_count,omitempty"`
+	ClientCountKnown   bool     `json:"client_count_known,omitempty"`
+	PublicHostnames    []string `json:"public_hostnames,omitempty"`
+	CertSNI            string   `json:"cert_sni,omitempty"`
+	RelatedRecordCount int      `json:"related_record_count,omitempty"`
+}
+
+// SanitizedDependencyEdgeSummary exposes a redacted relationship in the infrastructure dependency graph.
+type SanitizedDependencyEdgeSummary struct {
+	EdgeKind           string `json:"edge_kind"`
+	Zone               string `json:"zone,omitempty"`
+	FQDN               string `json:"fqdn,omitempty"`
+	NodeID             string `json:"node_id,omitempty"`
+	InboundID          int    `json:"inbound_id,omitempty"`
+	IPFamily           string `json:"ip_family,omitempty"`
+	EvidenceSource     string `json:"evidence_source"`
+	MatchReason        string `json:"match_reason"`
+	Confidence         string `json:"confidence"`
+	VerificationStatus string `json:"verification_status"`
+	Ambiguous          bool   `json:"ambiguous,omitempty"`
+	Stale              bool   `json:"stale,omitempty"`
+}
+
+// SanitizedSyncStatusSummary exposes read-only provider/panel synchronization freshness to AI without secrets.
+type SanitizedSyncStatusSummary struct {
+	TargetType          string    `json:"target_type"`
+	ProviderName        string    `json:"provider_name"`
+	SyncMode            string    `json:"sync_mode,omitempty"`
+	Status              string    `json:"status"`
+	ConsecutiveFailures int       `json:"consecutive_failures,omitempty"`
+	RecordsObserved     int       `json:"records_observed,omitempty"`
+	LastSuccessAt       time.Time `json:"last_success_at,omitempty"`
+}
+
+// SanitizedDriftSummary exposes one redacted configuration drift event to AI without actors/tokens/IPs.
+type SanitizedDriftSummary struct {
+	EntityType            string    `json:"entity_type"`
+	EntityLabel           string    `json:"entity_label"`
+	Zone                  string    `json:"zone,omitempty"`
+	NodeID                string    `json:"node_id,omitempty"`
+	InboundID             int       `json:"inbound_id,omitempty"`
+	ChangeKind            string    `json:"change_kind"`
+	ChangedFields         []string  `json:"changed_fields,omitempty"`
+	ManualChangeSuspected bool      `json:"manual_change_suspected,omitempty"`
+	ObservedAt            time.Time `json:"observed_at"`
+}
+
+// InfrastructureInventorySummary carries the sanitized digital twin and dependency graph view for AI supervision.
+type InfrastructureInventorySummary struct {
+	InboundCount       int                              `json:"inbound_count"`
+	EnabledCount       int                              `json:"enabled_count"`
+	SpeedInbounds      int                              `json:"speed_inbounds"`
+	GamingInbounds     int                              `json:"gaming_inbounds"`
+	ProtectedInbounds  int                              `json:"protected_inbounds"`
+	FrozenInbounds     int                              `json:"frozen_inbounds"`
+	UnmatchedRecords   int                              `json:"unmatched_records"`
+	UnmatchedInbounds  int                              `json:"unmatched_inbounds"`
+	AmbiguousRelations int                              `json:"ambiguous_relations"`
+	RecentDriftCount   int                              `json:"recent_drift_count,omitempty"`
+	Inbounds           []SanitizedInboundSummary        `json:"inbounds,omitempty"`
+	Edges              []SanitizedDependencyEdgeSummary `json:"edges,omitempty"`
+	SyncStatuses       []SanitizedSyncStatusSummary     `json:"sync_statuses,omitempty"`
+	RecentDrifts       []SanitizedDriftSummary          `json:"recent_drifts,omitempty"`
+}
+
 // Input is the full anonymized snapshot handed to the model.
 type Input struct {
-	GeneratedAt       time.Time                  `json:"generated_at"`
-	Objective         string                     `json:"objective,omitempty"`
-	Routes            []RouteSummary             `json:"routes"`
-	BenchmarkEvidence []BenchmarkEvidenceSummary `json:"benchmark_evidence,omitempty"`
-	ISPCoverage       []ISPCoverageSummary       `json:"isp_coverage,omitempty"`
-	Capability        *CapabilitySummary         `json:"capability,omitempty"`
-	LabValidations    []LabValidationSummary     `json:"lab_validations,omitempty"`
-	ServiceHealth     *ServiceHealthSummary      `json:"service_health,omitempty"`
-	FleetHealth       *FleetHealthSummary        `json:"fleet_health,omitempty"`
-	ComponentHealth   []ComponentHealthItem      `json:"component_health,omitempty"`
-	WorkflowHealth    *WorkflowHealthSummary     `json:"workflow_health,omitempty"`
-	ResourcePressure  *ResourcePressureSummary   `json:"resource_pressure,omitempty"`
-	EvidenceFreshness *EvidenceFreshnessSummary  `json:"evidence_freshness,omitempty"`
-	RecentMaintenance []MaintenanceSummary       `json:"recent_maintenance,omitempty"`
-	OpenIncidents     []IncidentDigest           `json:"open_incidents,omitempty"`
-	RecurringFaults   []RecurringFaultSummary    `json:"recurring_faults,omitempty"`
-	Recoveries        []RecoveryOutcomeSummary   `json:"recovery_outcomes,omitempty"`
-	MissingEvidence   []string                   `json:"missing_evidence,omitempty"`
+	GeneratedAt       time.Time                       `json:"generated_at"`
+	Objective         string                          `json:"objective,omitempty"`
+	Routes            []RouteSummary                  `json:"routes"`
+	BenchmarkEvidence []BenchmarkEvidenceSummary      `json:"benchmark_evidence,omitempty"`
+	ISPCoverage       []ISPCoverageSummary            `json:"isp_coverage,omitempty"`
+	Capability        *CapabilitySummary              `json:"capability,omitempty"`
+	LabValidations    []LabValidationSummary          `json:"lab_validations,omitempty"`
+	ServiceHealth     *ServiceHealthSummary           `json:"service_health,omitempty"`
+	FleetHealth       *FleetHealthSummary             `json:"fleet_health,omitempty"`
+	ComponentHealth   []ComponentHealthItem           `json:"component_health,omitempty"`
+	WorkflowHealth    *WorkflowHealthSummary          `json:"workflow_health,omitempty"`
+	ResourcePressure  *ResourcePressureSummary        `json:"resource_pressure,omitempty"`
+	InboundQualities  []InboundQualityDigest          `json:"inbound_qualities,omitempty"`
+	EvidenceFreshness *EvidenceFreshnessSummary       `json:"evidence_freshness,omitempty"`
+	Inventory         *InfrastructureInventorySummary `json:"inventory,omitempty"`
+	Supervision       *SupervisionContext             `json:"supervision,omitempty"`
+	RecentMaintenance []MaintenanceSummary            `json:"recent_maintenance,omitempty"`
+	OpenIncidents     []IncidentDigest                `json:"open_incidents,omitempty"`
+	RecurringFaults   []RecurringFaultSummary         `json:"recurring_faults,omitempty"`
+	Recoveries        []RecoveryOutcomeSummary        `json:"recovery_outcomes,omitempty"`
+	MissingEvidence   []string                        `json:"missing_evidence,omitempty"`
 }
 
 var (
 	ipv4Re   = regexp.MustCompile(`\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`)
 	ipv6Re   = regexp.MustCompile(`\b[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}\b`)
 	uuidRe   = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
-	secretRe = regexp.MustCompile(`(?i)(?:bearer\s+[A-Za-z0-9._\-]+|sk-[A-Za-z0-9\-_]{8,}|clivpn_(?:ba|nd|enr)_[A-Za-z0-9\-_]+|\b\d{6,12}:[A-Za-z0-9_-]{25,}\b|ghp_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z\-_]{20,}|://[^/\s:@]+:[^/\s@]+@|-----BEGIN [A-Z ]+-----)`)
+	secretRe = regexp.MustCompile(`(?i)(?:https?://[^\s"'<>]+/(?:sub|subscription|subjson)/[^\s"'<>]*|(?:api[_-]?key|token|secret)\s*[=:]\s*[^\s"'<>]+|\b(?:tok|pat)-[A-Za-z0-9\-_]{6,}|\bcf_[A-Za-z0-9\-_]{8,}|bearer\s+[A-Za-z0-9._\-]+|sk-[A-Za-z0-9\-_]{8,}|clivpn_(?:ba|nd|enr)_[A-Za-z0-9\-_]+|\b\d{6,12}:[A-Za-z0-9_-]{25,}\b|ghp_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z\-_]{20,}|://[^/\s:@]+:[^/\s@]+@|-----BEGIN [A-Z ]+-----)`)
 )
 
 // Redact strips IPs, UUIDs, API keys, bot tokens, URL credentials, and key headers.
@@ -370,12 +531,120 @@ func Sanitize(in Input) Input {
 	if in.ResourcePressure != nil {
 		rp := *in.ResourcePressure
 		rp.Summary = redact(rp.Summary)
+		rp.ObservedDemandNote = redact(rp.ObservedDemandNote)
+		if len(in.ResourcePressure.Nodes) > 0 {
+			rp.Nodes = make([]NodeResourcePressureDigest, 0, len(in.ResourcePressure.Nodes))
+			for _, nd := range in.ResourcePressure.Nodes {
+				item := nd
+				item.NodeID = redact(item.NodeID)
+				item.Severity = redact(item.Severity)
+				item.AvailableCapacityState = redact(item.AvailableCapacityState)
+				item.Reasons = sanitizeSlice(item.Reasons)
+				rp.Nodes = append(rp.Nodes, item)
+			}
+		}
 		out.ResourcePressure = &rp
+	}
+	if len(in.InboundQualities) > 0 {
+		out.InboundQualities = make([]InboundQualityDigest, 0, len(in.InboundQualities))
+		for _, iq := range in.InboundQualities {
+			item := iq
+			item.NodeID = redact(item.NodeID)
+			item.DisplayName = redact(item.DisplayName)
+			item.ObjectiveClass = redact(item.ObjectiveClass)
+			item.ConfigRevision = redact(item.ConfigRevision)
+			item.AvailableCapacityState = redact(item.AvailableCapacityState)
+			item.DNSLatencyState = redact(item.DNSLatencyState)
+			item.TLSHealthState = redact(item.TLSHealthState)
+			item.ActivePrimarySource = redact(item.ActivePrimarySource)
+			item.OverloadReasons = sanitizeSlice(item.OverloadReasons)
+			item.Caveats = sanitizeSlice(item.Caveats)
+			item.DeploymentAuthorized = false
+			if len(iq.ISPBreakdown) > 0 {
+				item.ISPBreakdown = make([]InboundISPQualityDigest, 0, len(iq.ISPBreakdown))
+				for _, isp := range iq.ISPBreakdown {
+					iv := isp
+					iv.ISPFamily = redact(iv.ISPFamily)
+					iv.ISPCode = redact(iv.ISPCode)
+					iv.ActiveState = redact(iv.ActiveState)
+					item.ISPBreakdown = append(item.ISPBreakdown, iv)
+				}
+			}
+			out.InboundQualities = append(out.InboundQualities, item)
+		}
 	}
 	if in.EvidenceFreshness != nil {
 		ef := *in.EvidenceFreshness
 		ef.Confidence = redact(ef.Confidence)
 		out.EvidenceFreshness = &ef
+	}
+	if in.Inventory != nil {
+		inv := *in.Inventory
+		if len(in.Inventory.Inbounds) > 0 {
+			inv.Inbounds = make([]SanitizedInboundSummary, 0, len(in.Inventory.Inbounds))
+			for _, ib := range in.Inventory.Inbounds {
+				item := ib
+				item.NodeID = redact(item.NodeID)
+				item.DisplayName = redact(item.DisplayName)
+				item.Protocol = redact(item.Protocol)
+				item.Transport = redact(item.Transport)
+				item.Security = redact(item.Security)
+				item.ObjectiveClass = redact(item.ObjectiveClass)
+				item.ConfigRevision = redact(item.ConfigRevision)
+				item.CertSNI = redact(item.CertSNI)
+				if len(ib.PublicHostnames) > 0 {
+					item.PublicHostnames = make([]string, len(ib.PublicHostnames))
+					for i, h := range ib.PublicHostnames {
+						item.PublicHostnames[i] = redact(h)
+					}
+				}
+				inv.Inbounds = append(inv.Inbounds, item)
+			}
+		}
+		if len(in.Inventory.Edges) > 0 {
+			inv.Edges = make([]SanitizedDependencyEdgeSummary, 0, len(in.Inventory.Edges))
+			for _, e := range in.Inventory.Edges {
+				item := e
+				item.EdgeKind = redact(item.EdgeKind)
+				item.Zone = redact(item.Zone)
+				item.FQDN = redact(item.FQDN)
+				item.NodeID = redact(item.NodeID)
+				item.IPFamily = redact(item.IPFamily)
+				item.EvidenceSource = redact(item.EvidenceSource)
+				item.MatchReason = redact(item.MatchReason)
+				item.Confidence = redact(item.Confidence)
+				item.VerificationStatus = redact(item.VerificationStatus)
+				inv.Edges = append(inv.Edges, item)
+			}
+		}
+		if len(in.Inventory.SyncStatuses) > 0 {
+			inv.SyncStatuses = make([]SanitizedSyncStatusSummary, 0, len(in.Inventory.SyncStatuses))
+			for _, ss := range in.Inventory.SyncStatuses {
+				item := ss
+				item.TargetType = redact(item.TargetType)
+				item.ProviderName = redact(item.ProviderName)
+				item.SyncMode = redact(item.SyncMode)
+				item.Status = redact(item.Status)
+				inv.SyncStatuses = append(inv.SyncStatuses, item)
+			}
+		}
+		if len(in.Inventory.RecentDrifts) > 0 {
+			inv.RecentDrifts = make([]SanitizedDriftSummary, 0, len(in.Inventory.RecentDrifts))
+			for _, d := range in.Inventory.RecentDrifts {
+				item := d
+				item.EntityType = redact(item.EntityType)
+				item.EntityLabel = redact(item.EntityLabel)
+				item.Zone = redact(item.Zone)
+				item.NodeID = redact(item.NodeID)
+				item.ChangeKind = redact(item.ChangeKind)
+				item.ChangedFields = sanitizeSlice(item.ChangedFields)
+				inv.RecentDrifts = append(inv.RecentDrifts, item)
+			}
+		}
+		out.Inventory = &inv
+	}
+	if in.Supervision != nil {
+		out.Supervision = SanitizeSupervisionContext(in.Supervision)
 	}
 	if len(in.RecentMaintenance) > 0 {
 		out.RecentMaintenance = make([]MaintenanceSummary, len(in.RecentMaintenance))

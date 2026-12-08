@@ -863,6 +863,7 @@ func TestV110Acceptance19_CLITopLevelDispatchHelpAndEmptyLists(t *testing.T) {
 	}{
 		{"automation", func(b *bytes.Buffer) error { return runAutomationCLI(b, []string{"--help"}) }},
 		{"incidents", func(b *bytes.Buffer) error { return runIncidentsCLI(b, []string{"--help"}) }},
+		{"inventory", func(b *bytes.Buffer) error { return runInventoryCLI(b, []string{"--help"}) }},
 		{"dns", func(b *bytes.Buffer) error { return runDNSCLI(b, []string{"--help"}) }},
 		{"n8n", func(b *bytes.Buffer) error { return runN8NCLI(b, []string{"--help"}) }},
 		{"dashboard", func(b *bytes.Buffer) error { return runDashboardCLI(b, []string{"--help"}) }},

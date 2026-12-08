@@ -4,9 +4,10 @@
 
 ## Provider Architecture
 
-- **Provider-independent interface (`Provider`)**: `Name()`, `ValidateZoneAuthorization()`, `GetRecord()`, `UpdateRecord()`, `CreateRecord()`, `RestoreRecord()`.
-- **Mock Provider (`MockProvider`)**: Deterministic in-memory provider with simulated timeouts, read-back mismatch, and restore failures for testing without touching live zones.
-- **Optional Cloudflare Provider (`CloudflareProvider`)**: Scoped Cloudflare API v4 client (no assumptions that Cloudflare is active unless explicitly configured with `dns_manager.provider: cloudflare`). Uses comment metadata (`clivpn-owner=<ownerTag>`) to verify record ownership, rejects wildcard zones, omits `DELETE` endpoints entirely, and honors configurable loopback mock URLs only when `allow_insecure_loopback: true`.
+- **Provider-independent interface (`Provider`)**: `Name()`, `ValidateZoneAuthorization()`, `GetRecord()`, `ListRecords()`, `CreateRecord()`, `UpdateRecord()`, `RestoreRecord()` (plus optional `InventoryProvider.ListZoneRecords()` returning completeness and page metadata).
+- **Mock Provider (`MockProvider`)**: Deterministic in-memory provider supporting multi-record zones, simulated timeouts, read-back mismatch, list/partial list failures, and restore failures for testing without touching live zones.
+- **Optional Cloudflare Provider (`CloudflareProvider`)**: Scoped Cloudflare API v4 client (no assumptions that Cloudflare is active unless explicitly configured with `dns_manager.provider: cloudflare`). Uses comment metadata (`clivpn-owner=<ownerTag>`) to verify record ownership, rejects wildcard or out-of-scope zones/records, omits `DELETE` endpoints entirely, enumerates complete zone pages with bounded retries and `Retry-After` handling, deduplicates by stable record ID, and honors configurable loopback mock URLs only when `allow_insecure_loopback: true`.
+- **Read-Only Discovery vs Managed Registry**: `clivpn dns discover` and `clivpn dns inventory` persist upstream records in `discovered_dns_records` (`dns_zone_discovery_status` per zone), strictly separated from `managed_dns_records` and `service_endpoints` so discovery never auto-authorizes endpoints or mutates upstream DNS comments, values, TTLs, proxy settings, or ownership metadata. `clivpn dns status` distinguishes managed records, discovered records, unexecuted discovery, provider unavailability, and genuine verified zero zones.
 
 ## Transactional Recovery State Machine
 

@@ -40,21 +40,23 @@ var hardcodedSecretScan = []*regexp.Regexp{
 }
 
 type WorkflowTemplateReport struct {
-	File        string   `json:"file"`
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Active      bool     `json:"active"`
-	NodeCount   int      `json:"node_count"`
-	WebhookPath string   `json:"webhook_path,omitempty"`
-	Issues      []string `json:"issues,omitempty"`
-	Valid       bool     `json:"valid"`
+	File            string   `json:"file"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	WorkflowVersion string   `json:"workflow_version,omitempty"`
+	Active          bool     `json:"active"`
+	NodeCount       int      `json:"node_count"`
+	WebhookPath     string   `json:"webhook_path,omitempty"`
+	Issues          []string `json:"issues,omitempty"`
+	Valid           bool     `json:"valid"`
 }
 
 // WorkflowTemplate is one importable bundled workflow with its canonical behaviour checksum.
 type WorkflowTemplate struct {
-	File string
-	ID   string
-	Name string
+	File            string
+	ID              string
+	Name            string
+	WorkflowVersion string
 	// WebhookPath is the production URL path n8n serves the workflow under.
 	WebhookPath string
 	Raw         []byte
@@ -116,6 +118,7 @@ func ValidateWorkflowTemplates(dir string) ([]WorkflowTemplateReport, error) {
 			continue
 		}
 		rep.ID, rep.Name, rep.Active, rep.NodeCount = doc.ID, doc.Name, doc.Active, len(doc.Nodes)
+		rep.WorkflowVersion = WorkflowTagVersion(raw)
 		if !remoteIDRe.MatchString(strings.TrimSpace(doc.ID)) {
 			rep.Issues = append(rep.Issues, "template id must be a deterministic identifier matching ^[A-Za-z0-9_-]{1,64}$ (imports upsert by id)")
 		}
@@ -202,7 +205,7 @@ func LoadWorkflowTemplates(dir string) ([]WorkflowTemplate, error) {
 			webhookPath = "/webhook/" + strings.Trim(webhookPath, "/")
 		}
 		out = append(out, WorkflowTemplate{
-			File: rep.File, ID: rep.ID, Name: rep.Name, WebhookPath: webhookPath,
+			File: rep.File, ID: rep.ID, Name: rep.Name, WorkflowVersion: rep.WorkflowVersion, WebhookPath: webhookPath,
 			Raw: raw, Checksum: sum,
 		})
 	}
@@ -298,6 +301,33 @@ func HasCLIVPNTag(raw []byte) bool {
 		}
 	}
 	return false
+}
+
+// WorkflowTagVersion extracts the workflow semantic version from a clivpn-wf-v* tag if declared.
+func WorkflowTagVersion(raw []byte) string {
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		return ""
+	}
+	if data, ok := doc["data"].(map[string]any); ok {
+		doc = data
+	}
+	tags, _ := doc["tags"].([]any)
+	for _, t := range tags {
+		var name string
+		switch tv := t.(type) {
+		case string:
+			name = tv
+		case map[string]any:
+			name, _ = tv["name"].(string)
+		}
+		if strings.HasPrefix(name, "clivpn-wf-v") {
+			return strings.TrimPrefix(name, "clivpn-wf-v")
+		}
+	}
+	return ""
 }
 
 // WithWorkflowID rewrites the top-level id of a template definition (legacy in-place upgrades).

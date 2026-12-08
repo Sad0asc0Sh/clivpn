@@ -70,13 +70,14 @@ func runDoctor(out io.Writer, cfgPath string, demo bool) error {
 // runRemediate parses `remediate <sub> [args] [flags]`.
 // Flags may appear after positional args, so they are parsed manually.
 func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
-	const remUsage = "usage: remediate <plan|apply <#>|rollback <id>|history|pause|resume|status|reconcile|inspect <id>|clear-block <id>> [--yes] [--demo]\n"
+	const remUsage = "usage: remediate <plan|preflight <#>|apply <#>|rollback <id>|authorize <id>|lab-check <id> <lab-run-id>|history|pause|resume|status|reconcile|inspect <id>|clear-block <id>> [--yes] [--demo] [--verify-health] [--lab-run <id>] [--auth-ref <ref>]\n"
 	if hasHelpFlag(rawArgs) {
 		_, _ = io.WriteString(out, remUsage)
 		return nil
 	}
 	var positional []string
-	yes, demo := false, false
+	yes, demo, verifyHealth, explicitApproval := false, false, false, false
+	labRunID, authRef := "", ""
 	limit := 20
 	for i := 0; i < len(rawArgs); i++ {
 		a := rawArgs[i]
@@ -85,6 +86,16 @@ func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
 			yes = true
 		case a == "--demo":
 			demo = true
+		case a == "--verify-health":
+			verifyHealth = true
+		case a == "--explicit-approval":
+			explicitApproval = true
+		case a == "--lab-run" && i+1 < len(rawArgs):
+			i++
+			labRunID = rawArgs[i]
+		case a == "--auth-ref" && i+1 < len(rawArgs):
+			i++
+			authRef = rawArgs[i]
 		case a == "--limit" && i+1 < len(rawArgs):
 			i++
 			limit, _ = strconv.Atoi(rawArgs[i])
@@ -98,7 +109,7 @@ func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
 		}
 	}
 	if len(positional) == 0 {
-		return fmt.Errorf("usage: remediate <plan|apply <#>|rollback <id>|history|pause|resume|status|reconcile|inspect <id>|clear-block <id>> [--yes] [--demo]")
+		return fmt.Errorf("usage: remediate <plan|preflight <#>|apply <#>|rollback <id>|authorize <id>|lab-check <id> <lab-run-id>|history|pause|resume|status|reconcile|inspect <id>|clear-block <id>> [--yes] [--demo]")
 	}
 	sub := positional[0]
 	if isHelpArg(sub) {
@@ -154,14 +165,19 @@ func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
 
 	case "apply":
 		if len(positional) < 2 {
-			return fmt.Errorf("usage: remediate apply <plan-index> [--yes]")
+			return fmt.Errorf("usage: remediate apply <plan-index> [--yes] [--verify-health]")
 		}
 		idx, err := strconv.Atoi(positional[1])
 		if err != nil {
 			return fmt.Errorf("invalid plan index %q", positional[1])
 		}
 		mc := mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
-		e := remediate.New(store, mc, cfg.Remediation)
+		opts := remediate.Options{}
+		if verifyHealth {
+			opts.HealthVerifier = &remediate.NetServiceHealthVerifier{Store: store, Timeout: 5 * time.Second}
+			opts.RequireHealthCheck = true
+		}
+		e := remediate.NewWithOptions(store, mc, cfg.Remediation, opts)
 		plans, err := e.Plan(ctx)
 		if err != nil {
 			return err
@@ -176,6 +192,19 @@ func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
 		if plan == nil {
 			return fmt.Errorf("no plan with index %d (run: remediate plan)", idx)
 		}
+		plan.LabRunID = labRunID
+		plan.AuthorizationRef = authRef
+		plan.ExplicitApproval = yes || explicitApproval
+		rep, preErr := e.Preflight(ctx, *plan, remediate.PreflightOptions{
+			Actor:            operator,
+			LabRunID:         labRunID,
+			AuthorizationRef: authRef,
+			ExplicitApproval: plan.ExplicitApproval,
+		})
+		fmt.Fprint(out, tui.RemediationPreflight(rep))
+		if preErr != nil {
+			return fmt.Errorf("preflight rejected; no change applied: %w", preErr)
+		}
 		// Prepare validates the typed mutation and captures an authoritative
 		// snapshot. Any failure here results in zero update_inbound calls.
 		op, err := e.Prepare(ctx, *plan, operator)
@@ -184,7 +213,7 @@ func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
 		}
 		fmt.Fprintf(out, "%sPlan #%d: %s on %s/%d%s\n", tui.Bold, plan.Index, plan.Action, plan.NodeID, plan.InboundID, tui.Reset)
 		fmt.Fprintln(out, plan.Reason)
-		fmt.Fprintf(out, "Operation: %s (remediation_log id=%d, state=%s)\n", op.OperationID, op.ID, op.State)
+		fmt.Fprintf(out, "Operation: %s (remediation_log id=%d, state=%s, stage=%s)\n", op.OperationID, op.ID, op.State, remediate.LifecycleStageOf(*op))
 		if report, rerr := e.Report(op.OperationID); rerr == nil {
 			fmt.Fprintln(out, "Before/After diff:")
 			fmt.Fprint(out, report.RedactedDiff)
@@ -195,6 +224,9 @@ func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
 			if strings.ToLower(strings.TrimSpace(line)) != "y" {
 				fmt.Fprintf(out, "Cancelled. Operation %s retained as prepared; no change applied.\n", op.OperationID)
 				return nil
+			}
+			if _, aerr := e.AuthorizeOperation(ctx, op.OperationID, operator, authRef); aerr != nil {
+				return fmt.Errorf("authorization failed: %w", aerr)
 			}
 		}
 		applied, execErr := e.Execute(ctx, op.OperationID, operator)
@@ -293,6 +325,59 @@ func runRemediate(out io.Writer, rawArgs []string, cfgPath string) error {
 			return err
 		}
 		fmt.Fprintf(out, "Block cleared for operation %s (state=%s).\n", op.OperationID, op.State)
+		return nil
+
+	case "preflight":
+		if len(positional) < 2 {
+			return fmt.Errorf("usage: remediate preflight <#>")
+		}
+		idx, err := strconv.Atoi(positional[1])
+		if err != nil || idx < 1 {
+			return fmt.Errorf("invalid plan index %q", positional[1])
+		}
+		var mc remediate.MCP
+		if strings.TrimSpace(cfg.Panel.XUIURL) != "" {
+			mc = mcp.NewClient(cfg.Panel.XUIURL, cfg.Panel.APIToken, nil)
+		}
+		e := remediate.New(store, mc, cfg.Remediation)
+		plans, err := e.Plan(ctx)
+		if err != nil {
+			return err
+		}
+		if idx > len(plans) {
+			return fmt.Errorf("plan #%d not found (%d available)", idx, len(plans))
+		}
+		rep, preErr := e.Preflight(ctx, plans[idx-1], remediate.PreflightOptions{
+			Actor:            operator,
+			LabRunID:         labRunID,
+			AuthorizationRef: authRef,
+			ExplicitApproval: yes || explicitApproval,
+		})
+		fmt.Fprint(out, tui.RemediationPreflight(rep))
+		return preErr
+
+	case "authorize":
+		if len(positional) < 2 {
+			return fmt.Errorf("usage: remediate authorize <operation-id|log-id> [--auth-ref <ref>]")
+		}
+		e := remediate.New(store, nil, cfg.Remediation)
+		op, err := e.AuthorizeOperation(ctx, positional[1], operator, authRef)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Operation %s authorized (stage=%s ref=%s).\n", op.OperationID, op.LifecycleStage, op.AuthorizationRef)
+		return nil
+
+	case "lab-check":
+		if len(positional) < 3 {
+			return fmt.Errorf("usage: remediate lab-check <operation-id|log-id> <lab-run-id>")
+		}
+		e := remediate.New(store, nil, cfg.Remediation)
+		op, err := e.RecordLabVerification(ctx, positional[1], positional[2], operator)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Operation %s linked to lab run %s (stage=%s).\n", op.OperationID, op.LabRunID, op.LifecycleStage)
 		return nil
 
 	default:

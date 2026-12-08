@@ -213,25 +213,40 @@ type WorkflowExecutionRecord struct {
 	CallbackReceivedAt   time.Time `json:"callback_received_at,omitempty"`
 	ErrorDetail          string    `json:"error_detail,omitempty"`
 	AttemptCount         int       `json:"attempt_count"`
+	EventID              string    `json:"event_id,omitempty"`
+	EventType            string    `json:"event_type,omitempty"`
+	SchemaVersion        string    `json:"schema_version,omitempty"`
+	WorkflowVersion      string    `json:"workflow_version,omitempty"`
+	CorrelationID        string    `json:"correlation_id,omitempty"`
+	LastSequence         int64     `json:"last_sequence,omitempty"`
+	LastEventAt          time.Time `json:"last_event_at,omitempty"`
+	DeadLetteredAt       time.Time `json:"dead_lettered_at,omitempty"`
 	CreatedAt            time.Time `json:"created_at"`
 	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 // AutomationOutboxRecord stores a durable pending/retryable n8n dispatch item.
 type AutomationOutboxRecord struct {
-	OutboxID       string    `json:"outbox_id"`
-	OperationID    string    `json:"operation_id"`
-	ExecutionID    string    `json:"execution_id"`
-	WorkflowName   string    `json:"workflow_name"`
-	IdempotencyKey string    `json:"idempotency_key"`
-	PayloadJSON    string    `json:"payload_json"`
-	Status         string    `json:"status"`
-	RetryCount     int       `json:"retry_count"`
-	MaxRetries     int       `json:"max_retries"`
-	NextAttemptAt  time.Time `json:"next_attempt_at"`
-	LastError      string    `json:"last_error,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	OutboxID        string    `json:"outbox_id"`
+	OperationID     string    `json:"operation_id"`
+	ExecutionID     string    `json:"execution_id"`
+	WorkflowName    string    `json:"workflow_name"`
+	IdempotencyKey  string    `json:"idempotency_key"`
+	PayloadJSON     string    `json:"payload_json"`
+	Status          string    `json:"status"`
+	Priority        int       `json:"priority,omitempty"`
+	EventID         string    `json:"event_id,omitempty"`
+	EventType       string    `json:"event_type,omitempty"`
+	CoalesceKey     string    `json:"coalesce_key,omitempty"`
+	CoalescedCount  int       `json:"coalesced_count,omitempty"`
+	CorrelationID   string    `json:"correlation_id,omitempty"`
+	WorkflowVersion string    `json:"workflow_version,omitempty"`
+	RetryCount      int       `json:"retry_count"`
+	MaxRetries      int       `json:"max_retries"`
+	NextAttemptAt   time.Time `json:"next_attempt_at"`
+	LastError       string    `json:"last_error,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // AutomationAuditEvent persists a secret-free auditable automation event.
@@ -1246,10 +1261,15 @@ func (s *Store) CreateWorkflowExecutionIdempotent(w WorkflowExecutionRecord) (Wo
 	}
 	if _, err := s.db.Exec(`INSERT INTO workflow_executions
 		(execution_id,operation_id,workflow_name,idempotency_key,n8n_execution_id,status,
-		 request_redacted_json,response_redacted_json,callback_received_at,error_detail,attempt_count,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 request_redacted_json,response_redacted_json,callback_received_at,error_detail,attempt_count,
+		 event_id,event_type,schema_version,workflow_version,correlation_id,last_sequence,last_event_at,dead_lettered_at,
+		 created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		w.ExecutionID, w.OperationID, w.WorkflowName, w.IdempotencyKey, w.N8NExecutionID, firstNonEmptyStr(w.Status, "pending"),
-		reqJ, respJ, unixOrZero(w.CallbackReceivedAt), w.ErrorDetail, w.AttemptCount, unixOrZero(w.CreatedAt), unixOrZero(w.UpdatedAt)); err != nil {
+		reqJ, respJ, unixOrZero(w.CallbackReceivedAt), w.ErrorDetail, w.AttemptCount,
+		w.EventID, w.EventType, w.SchemaVersion, w.WorkflowVersion, w.CorrelationID, w.LastSequence,
+		unixOrZero(w.LastEventAt), unixOrZero(w.DeadLetteredAt),
+		unixOrZero(w.CreatedAt), unixOrZero(w.UpdatedAt)); err != nil {
 		if isSQLiteConstraintError(err) {
 			if ex2, e2 := s.GetWorkflowExecutionByIdempotencyKey(w.IdempotencyKey); e2 == nil {
 				return ex2, true, nil
@@ -1261,30 +1281,35 @@ func (s *Store) CreateWorkflowExecutionIdempotent(w WorkflowExecutionRecord) (Wo
 	return w, false, nil
 }
 
+const workflowExecCols = `execution_id,operation_id,workflow_name,idempotency_key,n8n_execution_id,status,
+		request_redacted_json,response_redacted_json,callback_received_at,error_detail,attempt_count,
+		event_id,event_type,schema_version,workflow_version,correlation_id,last_sequence,last_event_at,dead_lettered_at,
+		created_at,updated_at`
+
 func scanWorkflowExecution(scanner interface{ Scan(...any) error }) (WorkflowExecutionRecord, error) {
 	var w WorkflowExecutionRecord
-	var cbAt, crAt, updAt int64
+	var cbAt, lastEvAt, dlAt, crAt, updAt int64
 	if err := scanner.Scan(&w.ExecutionID, &w.OperationID, &w.WorkflowName, &w.IdempotencyKey, &w.N8NExecutionID,
-		&w.Status, &w.RequestRedactedJSON, &w.ResponseRedactedJSON, &cbAt, &w.ErrorDetail, &w.AttemptCount, &crAt, &updAt); err != nil {
+		&w.Status, &w.RequestRedactedJSON, &w.ResponseRedactedJSON, &cbAt, &w.ErrorDetail, &w.AttemptCount,
+		&w.EventID, &w.EventType, &w.SchemaVersion, &w.WorkflowVersion, &w.CorrelationID, &w.LastSequence, &lastEvAt, &dlAt,
+		&crAt, &updAt); err != nil {
 		return WorkflowExecutionRecord{}, err
 	}
 	w.CallbackReceivedAt = timeFromUnix(cbAt)
+	w.LastEventAt = timeFromUnix(lastEvAt)
+	w.DeadLetteredAt = timeFromUnix(dlAt)
 	w.CreatedAt = timeFromUnix(crAt)
 	w.UpdatedAt = timeFromUnix(updAt)
 	return w, nil
 }
 
 func (s *Store) GetWorkflowExecution(executionID string) (WorkflowExecutionRecord, error) {
-	row := s.db.QueryRow(`SELECT execution_id,operation_id,workflow_name,idempotency_key,n8n_execution_id,status,
-		request_redacted_json,response_redacted_json,callback_received_at,error_detail,attempt_count,created_at,updated_at
-		FROM workflow_executions WHERE execution_id=?`, executionID)
+	row := s.db.QueryRow(`SELECT `+workflowExecCols+` FROM workflow_executions WHERE execution_id=?`, executionID)
 	return scanWorkflowExecution(row)
 }
 
 func (s *Store) GetWorkflowExecutionByIdempotencyKey(idempKey string) (WorkflowExecutionRecord, error) {
-	row := s.db.QueryRow(`SELECT execution_id,operation_id,workflow_name,idempotency_key,n8n_execution_id,status,
-		request_redacted_json,response_redacted_json,callback_received_at,error_detail,attempt_count,created_at,updated_at
-		FROM workflow_executions WHERE idempotency_key=?`, idempKey)
+	row := s.db.QueryRow(`SELECT `+workflowExecCols+` FROM workflow_executions WHERE idempotency_key=?`, idempKey)
 	return scanWorkflowExecution(row)
 }
 
@@ -1294,9 +1319,14 @@ func (s *Store) UpdateWorkflowExecution(w WorkflowExecutionRecord) error {
 		respJ = "{}"
 	}
 	_, err := s.db.Exec(`UPDATE workflow_executions SET
-		n8n_execution_id=?, status=?, response_redacted_json=?, callback_received_at=?, error_detail=?, attempt_count=?, updated_at=?
+		n8n_execution_id=?, status=?, response_redacted_json=?, callback_received_at=?, error_detail=?, attempt_count=?,
+		event_id=COALESCE(NULLIF(?,''),event_id), event_type=COALESCE(NULLIF(?,''),event_type),
+		schema_version=COALESCE(NULLIF(?,''),schema_version), workflow_version=COALESCE(NULLIF(?,''),workflow_version),
+		correlation_id=COALESCE(NULLIF(?,''),correlation_id), last_sequence=?, last_event_at=?, dead_lettered_at=?, updated_at=?
 		WHERE execution_id=?`,
-		w.N8NExecutionID, w.Status, respJ, unixOrZero(w.CallbackReceivedAt), w.ErrorDetail, w.AttemptCount, unixOrZero(w.UpdatedAt), w.ExecutionID)
+		w.N8NExecutionID, w.Status, respJ, unixOrZero(w.CallbackReceivedAt), w.ErrorDetail, w.AttemptCount,
+		w.EventID, w.EventType, w.SchemaVersion, w.WorkflowVersion, w.CorrelationID, w.LastSequence,
+		unixOrZero(w.LastEventAt), unixOrZero(w.DeadLetteredAt), unixOrZero(w.UpdatedAt), w.ExecutionID)
 	return err
 }
 
@@ -1304,9 +1334,7 @@ func (s *Store) ListWorkflowExecutions(limit int) ([]WorkflowExecutionRecord, er
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT execution_id,operation_id,workflow_name,idempotency_key,n8n_execution_id,status,
-		request_redacted_json,response_redacted_json,callback_received_at,error_detail,attempt_count,created_at,updated_at
-		FROM workflow_executions ORDER BY created_at DESC, execution_id DESC LIMIT ?`, limit)
+	rows, err := s.db.Query(`SELECT `+workflowExecCols+` FROM workflow_executions ORDER BY created_at DESC, execution_id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1329,17 +1357,44 @@ func (s *Store) EnqueueOutbox(item AutomationOutboxRecord) (bool, error) {
 	if item.MaxRetries <= 0 {
 		item.MaxRetries = 3
 	}
+	if item.Priority <= 0 {
+		item.Priority = 2
+	}
+	if item.CoalescedCount <= 0 {
+		item.CoalescedCount = 1
+	}
 	_, err := s.db.Exec(`INSERT INTO automation_outbox
 		(outbox_id,operation_id,execution_id,workflow_name,idempotency_key,payload_json,status,
-		 retry_count,max_retries,next_attempt_at,last_error,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 retry_count,max_retries,next_attempt_at,last_error,created_at,updated_at,
+		 priority,event_id,event_type,coalesce_key,coalesced_count,correlation_id,workflow_version)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		item.OutboxID, item.OperationID, item.ExecutionID, item.WorkflowName, item.IdempotencyKey,
 		item.PayloadJSON, firstNonEmptyStr(item.Status, "queued"), item.RetryCount, item.MaxRetries,
-		unixOrZero(item.NextAttemptAt), item.LastError, unixOrZero(item.CreatedAt), unixOrZero(item.UpdatedAt))
+		unixOrZero(item.NextAttemptAt), item.LastError, unixOrZero(item.CreatedAt), unixOrZero(item.UpdatedAt),
+		item.Priority, item.EventID, item.EventType, item.CoalesceKey, item.CoalescedCount,
+		item.CorrelationID, item.WorkflowVersion)
 	if err != nil && isSQLiteConstraintError(err) {
 		return true, nil
 	}
 	return false, err
+}
+
+const outboxCols = `outbox_id,operation_id,execution_id,workflow_name,idempotency_key,payload_json,
+		status,retry_count,max_retries,next_attempt_at,last_error,created_at,updated_at,
+		priority,event_id,event_type,coalesce_key,coalesced_count,correlation_id,workflow_version`
+
+func scanOutboxRecord(scan func(...any) error) (AutomationOutboxRecord, error) {
+	var r AutomationOutboxRecord
+	var nextAt, crAt, updAt int64
+	if err := scan(&r.OutboxID, &r.OperationID, &r.ExecutionID, &r.WorkflowName, &r.IdempotencyKey, &r.PayloadJSON,
+		&r.Status, &r.RetryCount, &r.MaxRetries, &nextAt, &r.LastError, &crAt, &updAt,
+		&r.Priority, &r.EventID, &r.EventType, &r.CoalesceKey, &r.CoalescedCount, &r.CorrelationID, &r.WorkflowVersion); err != nil {
+		return AutomationOutboxRecord{}, err
+	}
+	r.NextAttemptAt = timeFromUnix(nextAt)
+	r.CreatedAt = timeFromUnix(crAt)
+	r.UpdatedAt = timeFromUnix(updAt)
+	return r, nil
 }
 
 func (s *Store) ClaimDueOutbox(now time.Time, limit int) ([]AutomationOutboxRecord, error) {
@@ -1352,25 +1407,20 @@ func (s *Store) ClaimDueOutbox(now time.Time, limit int) ([]AutomationOutboxReco
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.Query(`SELECT outbox_id,operation_id,execution_id,workflow_name,idempotency_key,payload_json,
-		status,retry_count,max_retries,next_attempt_at,last_error,created_at,updated_at
-		FROM automation_outbox WHERE status='queued' AND next_attempt_at<=? ORDER BY next_attempt_at ASC, created_at ASC LIMIT ?`,
+	rows, err := tx.Query(`SELECT `+outboxCols+`
+		FROM automation_outbox WHERE status='queued' AND next_attempt_at<=?
+		ORDER BY priority ASC, next_attempt_at ASC, created_at ASC LIMIT ?`,
 		unixOrZero(now), limit)
 	if err != nil {
 		return nil, err
 	}
 	var out []AutomationOutboxRecord
 	for rows.Next() {
-		var r AutomationOutboxRecord
-		var nextAt, crAt, updAt int64
-		if err := rows.Scan(&r.OutboxID, &r.OperationID, &r.ExecutionID, &r.WorkflowName, &r.IdempotencyKey, &r.PayloadJSON,
-			&r.Status, &r.RetryCount, &r.MaxRetries, &nextAt, &r.LastError, &crAt, &updAt); err != nil {
+		r, serr := scanOutboxRecord(rows.Scan)
+		if serr != nil {
 			rows.Close()
-			return nil, err
+			return nil, serr
 		}
-		r.NextAttemptAt = timeFromUnix(nextAt)
-		r.CreatedAt = timeFromUnix(crAt)
-		r.UpdatedAt = timeFromUnix(updAt)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -1417,24 +1467,18 @@ func (s *Store) ListOutbox(limit int) ([]AutomationOutboxRecord, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT outbox_id,operation_id,execution_id,workflow_name,idempotency_key,payload_json,
-		status,retry_count,max_retries,next_attempt_at,last_error,created_at,updated_at
-		FROM automation_outbox ORDER BY created_at DESC LIMIT ?`, limit)
+	rows, err := s.db.Query(`SELECT `+outboxCols+`
+		FROM automation_outbox ORDER BY priority ASC, created_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []AutomationOutboxRecord
 	for rows.Next() {
-		var r AutomationOutboxRecord
-		var nextAt, crAt, updAt int64
-		if err := rows.Scan(&r.OutboxID, &r.OperationID, &r.ExecutionID, &r.WorkflowName, &r.IdempotencyKey, &r.PayloadJSON,
-			&r.Status, &r.RetryCount, &r.MaxRetries, &nextAt, &r.LastError, &crAt, &updAt); err != nil {
-			return nil, err
+		r, serr := scanOutboxRecord(rows.Scan)
+		if serr != nil {
+			return nil, serr
 		}
-		r.NextAttemptAt = timeFromUnix(nextAt)
-		r.CreatedAt = timeFromUnix(crAt)
-		r.UpdatedAt = timeFromUnix(updAt)
 		out = append(out, r)
 	}
 	return out, rows.Err()

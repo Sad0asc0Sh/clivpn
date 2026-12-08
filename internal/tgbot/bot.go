@@ -120,6 +120,12 @@ type Remediator interface {
 	Operation(ref string) (storage.Operation, error)
 }
 
+// PreflightInspector is optionally implemented by remediate.Engine to provide
+// dependency impact, DNS-vs-port separation, and disruption warnings prior to confirmation.
+type PreflightInspector interface {
+	Preflight(ctx context.Context, p remediate.Plan, opts remediate.PreflightOptions) (remediate.PreflightReport, error)
+}
+
 // AutomationController exposes bounded automation & control-plane actions cleanly.
 type AutomationController interface {
 	Status() (automation.SafetyState, error)
@@ -143,6 +149,7 @@ type AutomationController interface {
 	RejectPlan(planID, actor, reason string) (storage.RecoveryPlanRecord, error)
 	RollbackOperation(ctx context.Context, opID, actor string) (storage.AutomationOperationRecord, error)
 	SummarizeIncidentReport(ctx context.Context, incidentID string) (ai.AdvisoryIncidentReport, error)
+	SuperviseIncident(ctx context.Context, incidentID string) (automation.SupervisionReport, error)
 }
 
 // Dependencies connects the router to live panel services.
@@ -157,6 +164,7 @@ type Dependencies struct {
 	Doctor           func(ctx context.Context) []doctor.Check
 	KernelCheck      func() tuner.Report
 	Sync             func(ctx context.Context) (string, error)
+	InfraSync        func(ctx context.Context) (automation.SyncAllResult, error)
 	MCPStatus        func(ctx context.Context) string
 	Repair           func(ctx context.Context, action string) (string, error)
 	BenchmarkConfig  config.BenchmarkConfig
@@ -168,6 +176,8 @@ type Dependencies struct {
 	DNSConfig        config.DNSManagerConfig
 	N8NConfig        config.N8NConfig
 	N8NHealth        func(ctx context.Context) orchestration.OrchestrationHealth
+	N8NRequeue       func(ctx context.Context, actor string) (int, error)
+	N8NFlush         func(ctx context.Context) (processed, delivered, deadLetter int, err error)
 	Readiness        func(ctx context.Context) automation.ReadinessReport
 	ConfigPath       string
 	AIConfig         config.AIConfig
@@ -550,6 +560,9 @@ func (b *Bot) handleMessage(ctx context.Context, msg *Message) error {
 	case "/infra":
 		text, keyboard, err := b.uxInfraView(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
+	case "/inventory":
+		text, keyboard, err := b.autoInventoryView(ctx)
+		return b.reply(ctx, chatID, 0, text, keyboard, err)
 	case "/emergency", "/stop":
 		text, keyboard, err := b.uxEmergencyConfirmView(ctx)
 		return b.reply(ctx, chatID, 0, text, keyboard, err)
@@ -637,6 +650,9 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
 	if strings.HasPrefix(cb.Data, "bench:") {
 		return b.handleBenchmarkCallback(ctx, chatID, messageID, cb.Data)
 	}
+	if strings.HasPrefix(cb.Data, "perf:") {
+		return b.handlePerfCallback(ctx, chatID, messageID, cb.Data)
+	}
 	if strings.HasPrefix(cb.Data, "m3:") {
 		return b.handleMilestone3Callback(ctx, chatID, messageID, cb.Data)
 	}
@@ -645,6 +661,9 @@ func (b *Bot) handleCallback(ctx context.Context, cb *CallbackQuery) error {
 	}
 	if strings.HasPrefix(cb.Data, "auto:") {
 		return b.handleMilestone5Callback(ctx, chatID, messageID, cb.Data)
+	}
+	if strings.HasPrefix(cb.Data, "infra:") {
+		return b.handleInfraCallback(ctx, chatID, messageID, cb.Data)
 	}
 	if strings.HasPrefix(cb.Data, "ux:") {
 		return b.handleMilestone6Callback(ctx, chatID, messageID, cb.Data)
@@ -875,7 +894,14 @@ func (b *Bot) diffPlan(ctx context.Context, chatID int64, messageID int, token s
 	if err != nil {
 		return b.reply(ctx, chatID, messageID, "", nil, err)
 	}
-	text, keyboard := remediationDiffView(b.cfg.Language, action.plan, token, before, after)
+	var preflight *remediate.PreflightReport
+	if pi, ok := b.deps.Remediation.(PreflightInspector); ok {
+		rep, _ := pi.Preflight(ctx, action.plan, remediate.PreflightOptions{
+			Actor: fmt.Sprintf("telegram:%d", chatID),
+		})
+		preflight = &rep
+	}
+	text, keyboard := remediationDiffWithPreflightView(b.cfg.Language, action.plan, token, before, after, preflight)
 	return b.edit(ctx, chatID, messageID, text, keyboard)
 }
 
@@ -886,6 +912,12 @@ func (b *Bot) applyPlan(ctx context.Context, chatID int64, messageID int, token 
 	if !ok {
 		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("plan expired; open /plan again"))
 	}
+	// Clicking Confirm & Apply is an explicit human administrator approval.
+	approvedAction := action
+	approvedAction.plan.ExplicitApproval = true
+	if strings.TrimSpace(approvedAction.plan.AuthorizationRef) == "" {
+		approvedAction.plan.AuthorizationRef = fmt.Sprintf("telegram:%d:%s", chatID, token)
+	}
 	b.stateMu.Lock()
 	_, retry := b.prepared[token]
 	conflict := len(b.prepared) > 0 && !retry
@@ -894,7 +926,7 @@ func (b *Bot) applyPlan(ctx context.Context, chatID int64, messageID int, token 
 		return b.reply(ctx, chatID, messageID, "", nil, fmt.Errorf("another apply outcome is uncertain; retry it first"))
 	}
 	operator := fmt.Sprintf("telegram:%d", chatID)
-	prepared, err := b.prepare(ctx, token, action, operator)
+	prepared, err := b.prepare(ctx, token, approvedAction, operator)
 	if err != nil {
 		return b.reply(ctx, chatID, messageID, "", nil, err)
 	}
@@ -904,7 +936,7 @@ func (b *Bot) applyPlan(ctx context.Context, chatID int64, messageID int, token 
 		b.stateMu.Lock()
 		delete(b.prepared, token)
 		b.stateMu.Unlock()
-		prepared, err = b.prepare(ctx, token, action, operator)
+		prepared, err = b.prepare(ctx, token, approvedAction, operator)
 		if err != nil {
 			return b.reply(ctx, chatID, messageID, "", nil, err)
 		}
@@ -932,7 +964,7 @@ func (b *Bot) applyPlan(ctx context.Context, chatID int64, messageID int, token 
 	b.plans = map[string]plannedAction{}
 	b.prepared = map[string]preparedAction{}
 	b.stateMu.Unlock()
-	text, keyboard := remediationAppliedView(b.cfg.Language, action.plan, prepared.logID, op.OperationID)
+	text, keyboard := remediationAppliedOperationView(b.cfg.Language, action.plan, op)
 	return b.edit(ctx, chatID, messageID, text, keyboard)
 }
 

@@ -65,6 +65,11 @@ func NewClient(cfg config.N8NConfig, store *storage.Store, nowFn func() time.Tim
 	}, nil
 }
 
+// IsEnabled reports whether n8n orchestration is configured and enabled on this client.
+func (c *Client) IsEnabled() bool {
+	return c != nil && c.cfg.Enabled
+}
+
 // ValidateEndpointURL enforces HTTPS for non-loopback targets, permitting plain HTTP only for
 // explicit loopback testing when allowInsecureLoopback is true.
 func ValidateEndpointURL(rawURL string, allowInsecureLoopback bool) error {
@@ -197,6 +202,12 @@ func (c *Client) DispatchWorkflow(ctx context.Context, req WorkflowDispatchReque
 	if strings.TrimSpace(req.IdempotencyKey) == "" {
 		return WorkflowDispatchResult{}, errors.New("idempotency_key is required")
 	}
+	if strings.TrimSpace(req.SchemaVersion) != "" && strings.TrimSpace(req.SchemaVersion) != EventSchemaVersion {
+		return WorkflowDispatchResult{}, fmt.Errorf("%w: %q", ErrUnsupportedSchemaVersion, req.SchemaVersion)
+	}
+	if expectedVer := strings.TrimSpace(c.cfg.ExpectedWorkflowVersion); expectedVer != "" && strings.TrimSpace(req.WorkflowVersion) != "" && strings.TrimSpace(req.WorkflowVersion) != expectedVer {
+		return WorkflowDispatchResult{}, fmt.Errorf("%w: got %q, want %q", ErrWorkflowVersionMismatch, req.WorkflowVersion, expectedVer)
+	}
 	if strings.TrimSpace(req.ExecutionID) == "" {
 		req.ExecutionID = newID("wfexec")
 	}
@@ -222,6 +233,12 @@ func (c *Client) DispatchWorkflow(ctx context.Context, req WorkflowDispatchReque
 			Status:              "pending",
 			RequestRedactedJSON: redactedReq,
 			AttemptCount:        0,
+			EventID:             req.EventID,
+			EventType:           req.EventType,
+			SchemaVersion:       req.SchemaVersion,
+			WorkflowVersion:     req.WorkflowVersion,
+			CorrelationID:       req.CorrelationID,
+			LastSequence:        req.Sequence,
 			CreatedAt:           now,
 			UpdatedAt:           now,
 		})
@@ -276,6 +293,12 @@ func (c *Client) DispatchWorkflow(ctx context.Context, req WorkflowDispatchReque
 	httpReq.Header.Set(HeaderExecutionID, rec.ExecutionID)
 	httpReq.Header.Set(HeaderOperationID, req.OperationID)
 	httpReq.Header.Set(HeaderWorkflowName, req.WorkflowName)
+	if strings.TrimSpace(req.SchemaVersion) != "" {
+		httpReq.Header.Set("X-CLIVPN-Schema-Version", req.SchemaVersion)
+	}
+	if strings.TrimSpace(req.WorkflowVersion) != "" {
+		httpReq.Header.Set("X-CLIVPN-Workflow-Version", req.WorkflowVersion)
+	}
 	if tok := c.ResolveBearerToken(); tok != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+tok)
 	}
@@ -380,12 +403,18 @@ func (c *Client) DispatchWorkflow(ctx context.Context, req WorkflowDispatchReque
 
 // HealthCheck checks whether n8n is reachable cleanly without failing CLIVPN services.
 func (c *Client) HealthCheck(ctx context.Context) OrchestrationHealth {
+	expectedVer := strings.TrimSpace(c.cfg.ExpectedWorkflowVersion)
+	if expectedVer == "" {
+		expectedVer = BundledWorkflowVersion
+	}
 	h := OrchestrationHealth{
-		Enabled:          c.cfg.Enabled,
-		Paused:           c.IsPaused(),
-		BaseURL:          strings.TrimSpace(c.cfg.BaseURL),
-		AllowedWorkflows: append([]string(nil), c.cfg.AllowedWorkflows...),
-		CheckedAt:        c.now().UTC(),
+		Enabled:                c.cfg.Enabled,
+		Paused:                 c.IsPaused(),
+		BaseURL:                strings.TrimSpace(c.cfg.BaseURL),
+		AllowedWorkflows:       append([]string(nil), c.cfg.AllowedWorkflows...),
+		SchemaVersion:          EventSchemaVersion,
+		BundledWorkflowVersion: expectedVer,
+		CheckedAt:              c.now().UTC(),
 	}
 	if len(h.AllowedWorkflows) == 0 {
 		h.AllowedWorkflows = []string{
@@ -396,7 +425,12 @@ func (c *Client) HealthCheck(ctx context.Context) OrchestrationHealth {
 		}
 	}
 	if c.store != nil {
-		if items, err := c.store.ListOutbox(200); err == nil {
+		if stats, err := c.store.OutboxStats(); err == nil {
+			h.OutboxQueued = stats.Queued + stats.Sending
+			h.OutboxPriorityQueued = stats.PriorityQueued
+			h.OutboxCoalescedTotal = stats.CoalescedTotal
+			h.OutboxDeadLetter = stats.DeadLetter
+		} else if items, err := c.store.ListOutbox(200); err == nil {
 			for _, it := range items {
 				switch it.Status {
 				case "queued", "sending":
@@ -408,6 +442,13 @@ func (c *Client) HealthCheck(ctx context.Context) OrchestrationHealth {
 		}
 		if wfs, err := c.store.ListWorkflowExecutions(200); err == nil {
 			h.ExecutionsTotal = len(wfs)
+		}
+		if installed, err := c.store.ListN8NInstalledWorkflows(); err == nil {
+			for _, wf := range installed {
+				if wf.WorkflowVersion != "" && wf.WorkflowVersion != expectedVer {
+					h.WorkflowVersionMismatches++
+				}
+			}
 		}
 	}
 	if !c.cfg.Enabled || h.BaseURL == "" {

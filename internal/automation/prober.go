@@ -23,34 +23,38 @@ func newID(prefix string) string {
 // Observation captures an independent multi-layer health reading for a managed service.
 // ICMPReachable is intentionally separated from TLS/TCP/HTTP application checks.
 type Observation struct {
-	SourceID            string    `json:"source_id"`
-	ISP                 string    `json:"isp,omitempty"`
-	ObservedAt          time.Time `json:"observed_at"`
-	ProbeInfraHealthy   bool      `json:"probe_infra_healthy"`
-	ICMPReachable       *bool     `json:"icmp_reachable,omitempty"`
-	DNSResolvedOK       bool      `json:"dns_resolved_ok"`
-	ResolvedIPs         []string  `json:"resolved_ips,omitempty"`
-	AuthoritativeIPs    []string  `json:"authoritative_ips,omitempty"`
-	DNSConsistent       bool      `json:"dns_consistent"`
-	DNSNote             string    `json:"dns_note,omitempty"`
-	TLSHandshakeOK      bool      `json:"tls_handshake_ok"`
-	TLSCertValid        bool      `json:"tls_cert_valid"`
-	TLSCertExpiresAt    time.Time `json:"tls_cert_expires_at,omitempty"`
-	TLSError            string    `json:"tls_error,omitempty"`
-	TCPConnectOK        bool      `json:"tcp_connect_ok"`
-	HTTPHealthOK        bool      `json:"http_health_ok"`
-	HTTPStatus          int       `json:"http_status,omitempty"`
-	AppError            string    `json:"app_error,omitempty"`
-	NodeOnline          bool      `json:"node_online"`
-	CPUPercent          float64   `json:"cpu_percent,omitempty"`
-	MemoryPercent       float64   `json:"memory_percent,omitempty"`
-	DiskPercent         float64   `json:"disk_percent,omitempty"`
-	FDUsageRatio        float64   `json:"fd_usage_ratio,omitempty"`
-	GoodputMbps         float64   `json:"goodput_mbps,omitempty"`
-	BaselineGoodputMbps float64   `json:"baseline_goodput_mbps,omitempty"`
-	RTTP50Ms            float64   `json:"rtt_p50_ms,omitempty"`
-	PacketLossPct       float64   `json:"packet_loss_pct,omitempty"`
-	EvidenceRef         string    `json:"evidence_ref,omitempty"`
+	SourceID             string    `json:"source_id"`
+	ISP                  string    `json:"isp,omitempty"`
+	ObservedAt           time.Time `json:"observed_at"`
+	ProbeInfraHealthy    bool      `json:"probe_infra_healthy"`
+	ICMPReachable        *bool     `json:"icmp_reachable,omitempty"`
+	DNSResolvedOK        bool      `json:"dns_resolved_ok"`
+	DNSLatencyMs         float64   `json:"dns_latency_ms,omitempty"`
+	DNSLatencyMeasured   bool      `json:"dns_latency_measured,omitempty"`
+	ResolvedIPs          []string  `json:"resolved_ips,omitempty"`
+	AuthoritativeIPs     []string  `json:"authoritative_ips,omitempty"`
+	DNSConsistent        bool      `json:"dns_consistent"`
+	DNSNote              string    `json:"dns_note,omitempty"`
+	TLSHandshakeOK       bool      `json:"tls_handshake_ok"`
+	TLSHandshakeMs       float64   `json:"tls_handshake_ms,omitempty"`
+	TLSHandshakeMeasured bool      `json:"tls_handshake_measured,omitempty"`
+	TLSCertValid         bool      `json:"tls_cert_valid"`
+	TLSCertExpiresAt     time.Time `json:"tls_cert_expires_at,omitempty"`
+	TLSError             string    `json:"tls_error,omitempty"`
+	TCPConnectOK         bool      `json:"tcp_connect_ok"`
+	HTTPHealthOK         bool      `json:"http_health_ok"`
+	HTTPStatus           int       `json:"http_status,omitempty"`
+	AppError             string    `json:"app_error,omitempty"`
+	NodeOnline           bool      `json:"node_online"`
+	CPUPercent           float64   `json:"cpu_percent,omitempty"`
+	MemoryPercent        float64   `json:"memory_percent,omitempty"`
+	DiskPercent          float64   `json:"disk_percent,omitempty"`
+	FDUsageRatio         float64   `json:"fd_usage_ratio,omitempty"`
+	GoodputMbps          float64   `json:"goodput_mbps,omitempty"`
+	BaselineGoodputMbps  float64   `json:"baseline_goodput_mbps,omitempty"`
+	RTTP50Ms             float64   `json:"rtt_p50_ms,omitempty"`
+	PacketLossPct        float64   `json:"packet_loss_pct,omitempty"`
+	EvidenceRef          string    `json:"evidence_ref,omitempty"`
 }
 
 type NodeStatusSnapshot struct {
@@ -94,13 +98,19 @@ func (p *NetServiceProber) Observe(ctx context.Context, ep storage.ServiceEndpoi
 
 	targetHost := strings.TrimSpace(ep.RecordName)
 	if targetHost != "" {
+		tDNS := time.Now()
 		ips, err := net.DefaultResolver.LookupHost(pctx, targetHost)
+		dnsDurMs := float64(time.Since(tDNS).Microseconds()) / 1000.0
 		if err != nil {
 			obs.DNSResolvedOK = false
 			obs.DNSConsistent = false
 			obs.DNSNote = err.Error()
 		} else {
 			obs.DNSResolvedOK = len(ips) > 0
+			if obs.DNSResolvedOK && dnsDurMs >= 0 {
+				obs.DNSLatencyMs = dnsDurMs
+				obs.DNSLatencyMeasured = true
+			}
 			obs.ResolvedIPs = ips
 			obs.DNSConsistent = true
 			if ep.CurrentDestination != "" {
@@ -147,7 +157,9 @@ func (p *NetServiceProber) Observe(ctx context.Context, ep storage.ServiceEndpoi
 		NetDialer: dialer,
 		Config:    &tls.Config{ServerName: sni, MinVersion: tls.VersionTLS12},
 	}
+	tTLS := time.Now()
 	tlsConn, err := tlsDialer.DialContext(pctx, "tcp", net.JoinHostPort(dialTarget, "443"))
+	tlsDurMs := float64(time.Since(tTLS).Microseconds()) / 1000.0
 	if err != nil {
 		obs.TLSHandshakeOK = false
 		obs.TLSCertValid = false
@@ -155,6 +167,10 @@ func (p *NetServiceProber) Observe(ctx context.Context, ep storage.ServiceEndpoi
 		return []Observation{obs}, nil
 	}
 	obs.TLSHandshakeOK = true
+	if tlsDurMs >= 0 {
+		obs.TLSHandshakeMs = tlsDurMs
+		obs.TLSHandshakeMeasured = true
+	}
 	if tc, ok := tlsConn.(*tls.Conn); ok {
 		state := tc.ConnectionState()
 		if len(state.PeerCertificates) > 0 {

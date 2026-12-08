@@ -68,6 +68,7 @@ type IngestPayload struct {
 	Arch                   string               `json:"arch,omitempty"`
 	OSInfo                 string               `json:"os_info,omitempty"`
 	Capabilities           []string             `json:"capabilities,omitempty"`
+	HostMetrics            *HostMetricsSnapshot `json:"host_metrics,omitempty"`
 }
 
 // EnrollmentRequest exchanges a short-lived single-use enrollment token for a bound credential.
@@ -92,20 +93,21 @@ type EnrollmentResponse struct {
 
 // NodeHealthReport is sent over POST /api/v1/nodes/health with HMAC authentication.
 type NodeHealthReport struct {
-	NodeID          string   `json:"node_id"`
-	AgentVersion    string   `json:"agent_version"`
-	Arch            string   `json:"arch,omitempty"`
-	OSInfo          string   `json:"os_info,omitempty"`
-	CollectorStatus string   `json:"collector_status,omitempty"`
-	PortsObserved   int      `json:"ports_observed"`
-	PPS             float64  `json:"pps"`
-	ReconnectCount  int      `json:"reconnect_count,omitempty"`
-	BufferedBuckets int      `json:"buffered_buckets,omitempty"`
-	UpgradeID       string   `json:"upgrade_id,omitempty"`
-	UpgradeState    string   `json:"upgrade_state,omitempty"`
-	UpgradeDetail   string   `json:"upgrade_detail,omitempty"`
-	Capabilities    []string `json:"capabilities,omitempty"`
-	Timestamp       int64    `json:"timestamp"`
+	NodeID          string               `json:"node_id"`
+	AgentVersion    string               `json:"agent_version"`
+	Arch            string               `json:"arch,omitempty"`
+	OSInfo          string               `json:"os_info,omitempty"`
+	CollectorStatus string               `json:"collector_status,omitempty"`
+	PortsObserved   int                  `json:"ports_observed"`
+	PPS             float64              `json:"pps"`
+	ReconnectCount  int                  `json:"reconnect_count,omitempty"`
+	BufferedBuckets int                  `json:"buffered_buckets,omitempty"`
+	UpgradeID       string               `json:"upgrade_id,omitempty"`
+	UpgradeState    string               `json:"upgrade_state,omitempty"`
+	UpgradeDetail   string               `json:"upgrade_detail,omitempty"`
+	Capabilities    []string             `json:"capabilities,omitempty"`
+	HostMetrics     *HostMetricsSnapshot `json:"host_metrics,omitempty"`
+	Timestamp       int64                `json:"timestamp"`
 }
 
 // PanelAPI serves the node-facing endpoints plus authenticated binary downloads
@@ -386,6 +388,22 @@ func (p *PanelAPI) Handler() http.Handler {
 			b, _ := json.Marshal(payload.Capabilities)
 			capsJSON = string(b)
 		}
+		healthJSON := ""
+		if payload.HostMetrics != nil {
+			hbRaw, _ := json.Marshal(NodeHealthReport{
+				NodeID:          nodeID,
+				AgentVersion:    payload.AgentVersion,
+				Arch:            payload.Arch,
+				OSInfo:          payload.OSInfo,
+				CollectorStatus: payload.CollectorStatus,
+				PortsObserved:   payload.PortsObserved,
+				PPS:             payload.PPS,
+				Capabilities:    payload.Capabilities,
+				HostMetrics:     payload.HostMetrics,
+				Timestamp:       now.Unix(),
+			})
+			healthJSON = string(hbRaw)
+		}
 		_ = p.Store.RecordNodeAgentHeartbeat(storage.NodeAgentHeartbeat{
 			ID:                     nodeID,
 			Addr:                   r.RemoteAddr,
@@ -398,6 +416,7 @@ func (p *PanelAPI) Handler() http.Handler {
 			Arch:                   payload.Arch,
 			OSInfo:                 payload.OSInfo,
 			CapabilitiesJSON:       capsJSON,
+			HealthJSON:             healthJSON,
 			Status:                 status,
 			StatusReason:           reason,
 			HeartbeatAt:            now,

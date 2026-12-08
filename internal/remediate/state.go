@@ -50,7 +50,7 @@ var validTransitions = map[State][]State{
 	// An ambiguous network failure is never resolved by assumption.
 	StateOutcomeUnknown: {StateReconciling, StateManualInterventionNeeded},
 
-	StateReconciling: {StateApplied, StateRollingBack, StateAborted, StateConflictDetected,
+	StateReconciling: {StateApplied, StateVerifying, StateVerificationFailed, StateRollingBack, StateAborted, StateConflictDetected,
 		StateOutcomeUnknown, StateManualInterventionNeeded},
 
 	StateRollingBack: {StateRolledBack, StateRollbackFailed, StateConflictDetected,
@@ -147,6 +147,10 @@ func (e *Engine) transition(op *storage.Operation, to State, reason, detail stri
 	}
 	now := e.clock()
 	from := op.State
+	fromStage := op.LifecycleStage
+	if fromStage == "" && from != "" {
+		fromStage = stageForState(from, *op, "")
+	}
 	next := *op
 	next.State = to
 	next.UpdatedAt = now
@@ -156,10 +160,14 @@ func (e *Engine) transition(op *storage.Operation, to State, reason, detail stri
 	if detail != "" {
 		next.ErrorDetail = detail
 	}
+	toStage := stageForState(to, next, reason)
+	next.LifecycleStage = toStage
 	tr := storage.Transition{
 		OperationID: op.OperationID,
 		From:        from,
 		To:          to,
+		FromStage:   fromStage,
+		ToStage:     toStage,
 		At:          now,
 		Reason:      reason,
 		Detail:      detail,
@@ -168,6 +176,7 @@ func (e *Engine) transition(op *storage.Operation, to State, reason, detail stri
 		return fmt.Errorf("persist transition: %w", err)
 	}
 	*op = next
+	e.notifyLifecycleChange(next, detail)
 	return nil
 }
 
