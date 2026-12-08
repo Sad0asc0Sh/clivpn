@@ -18,7 +18,7 @@ func inboundObj() []map[string]any {
 		{"id": 3, "port": 2087, "protocol": "trojan", "tag": "relay-hop", "remark": "", "enable": true,
 			"streamSettings": `{"network":"grpc","security":"tls"}`},
 		{"id": 4, "port": 9999, "protocol": "vmess", "tag": "disabled", "remark": "", "enable": false,
-			"streamSettings": ``},
+			"streamSettings": `{"network":"tcp","security":"none"}`},
 	}
 }
 
@@ -334,5 +334,64 @@ func TestParseStreamSettingsBothForms(t *testing.T) {
 		if n != c.network || s != c.security {
 			t.Errorf("%s: got (%q,%q) want (%q,%q)", c.name, n, s, c.network, c.security)
 		}
+	}
+}
+
+func TestSlimMetadataGapUpgradesToFullList(t *testing.T) {
+	mux := http.NewServeMux()
+	slimHits, fullHits := 0, 0
+	mux.HandleFunc("/panel/api/inbounds/list/slim", func(w http.ResponseWriter, _ *http.Request) {
+		slimHits++
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": []map[string]any{
+			{"id": 1, "port": 2053, "protocol": "vless", "remark": "edge", "enable": true},
+		}})
+	})
+	mux.HandleFunc("/panel/api/inbounds/list", func(w http.ResponseWriter, _ *http.Request) {
+		fullHits++
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": []map[string]any{
+			{"id": 1, "port": 2053, "protocol": "vless", "remark": "edge", "enable": true,
+				"streamSettings": map[string]any{
+					"network": "ws", "security": "tls",
+					"externalProxy": []map[string]any{{"dest": "edge.example.com", "port": 8443}},
+					"tlsSettings":   map[string]any{"serverName": "cert.example.com"},
+				}},
+		}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "tok", "", "")
+	inbs, err := c.ListInbounds()
+	if err != nil || len(inbs) != 1 {
+		t.Fatalf("inbounds: %+v err=%v", inbs, err)
+	}
+	if slimHits != 1 || fullHits != 1 {
+		t.Fatalf("expected one slim and one full request, got slim=%d full=%d", slimHits, fullHits)
+	}
+	if inbs[0].AdvertisedPort != 8443 || len(inbs[0].PublicHostnames) != 1 || inbs[0].PublicHostnames[0] != "edge.example.com" {
+		t.Fatalf("slim metadata was not upgraded from the full list: %+v", inbs[0])
+	}
+	if inbs[0].CertSNI != "cert.example.com" || inbs[0].MetadataIncomplete {
+		t.Fatalf("certificate metadata must be complete: %+v", inbs[0])
+	}
+}
+
+func TestPanelNodeAssociationMetadataParsed(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/panel/api/inbounds/list/slim", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": []map[string]any{
+			{"id": 1, "port": 443, "protocol": "vless", "nodeId": 2, "streamSettings": map[string]any{"network": "tcp", "security": "reality"}},
+			{"id": 2, "port": 443, "protocol": "vless", "node": map[string]any{"id": "node-3"}, "streamSettings": map[string]any{"network": "tcp", "security": "reality"}},
+			{"id": 3, "port": 443, "protocol": "vless", "streamSettings": map[string]any{"network": "tcp", "security": "reality"}},
+		}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "tok", "", "")
+	inbs, err := c.ListInbounds()
+	if err != nil || len(inbs) != 3 {
+		t.Fatalf("inbounds: %+v err=%v", inbs, err)
+	}
+	if inbs[0].PanelNodeID != "2" || inbs[1].PanelNodeID != "node-3" || inbs[2].PanelNodeID != "" {
+		t.Fatalf("unexpected node metadata: %q %q %q", inbs[0].PanelNodeID, inbs[1].PanelNodeID, inbs[2].PanelNodeID)
 	}
 }

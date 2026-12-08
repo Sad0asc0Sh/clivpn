@@ -312,18 +312,31 @@ func (b *Bot) autoMenuView(ctx context.Context) (string, *InlineKeyboardMarkup, 
 			mode = m
 		}
 	} else if b.deps.Store != nil {
-		p1, _ := b.deps.Store.Setting(automation.SettingAutomationPaused)
-		p2, _ := b.deps.Store.Setting(automation.SettingDNSPaused)
-		p3, _ := b.deps.Store.Setting(automation.SettingN8NPaused)
+		p1, err := b.deps.Store.Setting(automation.SettingAutomationPaused)
+		if err != nil {
+			return "", nil, fmt.Errorf("read automation pause state: %w", err)
+		}
+		p2, err := b.deps.Store.Setting(automation.SettingDNSPaused)
+		if err != nil {
+			return "", nil, fmt.Errorf("read DNS pause state: %w", err)
+		}
+		p3, err := b.deps.Store.Setting(automation.SettingN8NPaused)
+		if err != nil {
+			return "", nil, fmt.Errorf("read n8n pause state: %w", err)
+		}
 		state.GlobalPaused = p1 == "true"
 		state.DNSPaused = p2 == "true"
 		state.N8NPaused = p3 == "true"
-		if incs, err := b.deps.Store.ListServiceIncidents("open", 100); err == nil {
-			state.OpenIncidents = len(incs)
+		incs, err := b.deps.Store.ListServiceIncidents("open", 100)
+		if err != nil {
+			return "", nil, fmt.Errorf("read open incidents: %w", err)
 		}
-		if plans, err := b.deps.Store.ListRecoveryPlans("awaiting_approval", 100); err == nil {
-			state.PendingPlans = len(plans)
+		state.OpenIncidents = len(incs)
+		plans, err := b.deps.Store.ListRecoveryPlans("awaiting_approval", 100)
+		if err != nil {
+			return "", nil, fmt.Errorf("read pending recovery plans: %w", err)
 		}
+		state.PendingPlans = len(plans)
 	}
 	rep := b.readinessReport(ctx)
 
@@ -423,10 +436,22 @@ func (b *Bot) autoDNSView(_ context.Context) (string, *InlineKeyboardMarkup, err
 	if err != nil {
 		return "", nil, err
 	}
-	recs, _ := b.deps.Store.ListManagedDNSRecords()
-	discRecs, _ := b.deps.Store.ListDiscoveredDNSRecords(storage.DiscoveredDNSFilter{IncludeMissingUpstream: true})
-	zones, _ := b.deps.Store.ListZoneDiscoveryStatuses("")
-	locks, _ := b.deps.Store.ListDNSLocks()
+	recs, err := b.deps.Store.ListManagedDNSRecords()
+	if err != nil {
+		return "", nil, fmt.Errorf("read managed DNS records: %w", err)
+	}
+	discRecs, err := b.deps.Store.ListDiscoveredDNSRecords(storage.DiscoveredDNSFilter{IncludeMissingUpstream: true})
+	if err != nil {
+		return "", nil, fmt.Errorf("read discovered DNS records: %w", err)
+	}
+	zones, err := b.deps.Store.ListZoneDiscoveryStatuses("")
+	if err != nil {
+		return "", nil, fmt.Errorf("read DNS zone status: %w", err)
+	}
+	locks, err := b.deps.Store.ListDNSLocks()
+	if err != nil {
+		return "", nil, fmt.Errorf("read DNS locks: %w", err)
+	}
 	staleRecs := 0
 	for _, r := range discRecs {
 		if r.Stale {
@@ -496,7 +521,10 @@ func (b *Bot) autoN8NViewWithNotice(ctx context.Context, notice string) (string,
 	} else {
 		h.Enabled = b.deps.N8NConfig.Enabled
 		h.BaseURL = b.deps.N8NConfig.BaseURL
-		p, _ := b.deps.Store.Setting(automation.SettingN8NPaused)
+		p, err := b.deps.Store.Setting(automation.SettingN8NPaused)
+		if err != nil {
+			return "", nil, fmt.Errorf("read n8n pause state: %w", err)
+		}
 		h.Paused = p == "true"
 		h.SchemaVersion = orchestration.EventSchemaVersion
 		h.BundledWorkflowVersion = orchestration.BundledWorkflowVersion
@@ -515,7 +543,20 @@ func (b *Bot) autoN8NViewWithNotice(ctx context.Context, notice string) (string,
 			h.OutboxDeadLetter = stats.DeadLetter
 		}
 	}
-	execs, _ := b.deps.Store.ListWorkflowExecutions(8)
+	execs, err := b.deps.Store.ListWorkflowExecutions(8)
+	if err != nil {
+		return "", nil, fmt.Errorf("read n8n executions: %w", err)
+	}
+	execOK, execFailed := 0, 0
+	for _, w := range execs {
+		switch strings.ToLower(strings.TrimSpace(w.Status)) {
+		case "succeeded", "success", "completed":
+			execOK++
+		case "failed", "error", "dead_letter":
+			execFailed++
+		}
+	}
+	execOther := len(execs) - execOK - execFailed
 	var sb strings.Builder
 	if b.cfg.Language == "en" {
 		sb.WriteString("<b>🔗 Self-Hosted n8n Orchestration</b>\n")
@@ -529,6 +570,7 @@ func (b *Bot) autoN8NViewWithNotice(ctx context.Context, notice string) (string,
 			html.EscapeString(firstNonEmptyString(h.BundledWorkflowVersion, orchestration.BundledWorkflowVersion)))
 		fmt.Fprintf(&sb, "• Outbox: queued <b>%d</b> (urgent: <b>%d</b>) | coalesced: <b>%d</b> | dead-letter: <b>%d</b>\n",
 			h.OutboxQueued, h.OutboxPriorityQueued, h.OutboxCoalescedTotal, h.OutboxDeadLetter)
+		fmt.Fprintf(&sb, "• Recent executions: succeeded <b>%d</b> | failed <b>%d</b> | running/other <b>%d</b>\n", execOK, execFailed, execOther)
 		if h.WorkflowVersionMismatches > 0 {
 			fmt.Fprintf(&sb, "• ⚠️ Version mismatch detected on <b>%d</b> installed workflow(s); run <code>clivpn n8n setup --install</code>\n", h.WorkflowVersionMismatches)
 		}
@@ -557,6 +599,7 @@ func (b *Bot) autoN8NViewWithNotice(ctx context.Context, notice string) (string,
 			html.EscapeString(firstNonEmptyString(h.BundledWorkflowVersion, orchestration.BundledWorkflowVersion)))
 		fmt.Fprintf(&sb, "• صف Outbox: در انتظار <b>%d</b> (فوری: <b>%d</b>) | تجمیع‌شده: <b>%d</b> | ناموفق دائمی: <b>%d</b>\n",
 			h.OutboxQueued, h.OutboxPriorityQueued, h.OutboxCoalescedTotal, h.OutboxDeadLetter)
+		fmt.Fprintf(&sb, "• اجراهای اخیر: موفق <b>%d</b> | ناموفق <b>%d</b> | در جریان/سایر <b>%d</b>\n", execOK, execFailed, execOther)
 		if h.WorkflowVersionMismatches > 0 {
 			fmt.Fprintf(&sb, "• ⚠️ ناهماهنگی نسخه در <b>%d</b> گردش‌کار نصب‌شده؛ دستور <code>clivpn n8n setup --install</code> را اجرا کنید.\n", h.WorkflowVersionMismatches)
 		}
@@ -987,8 +1030,14 @@ func (b *Bot) autoAuditView(_ context.Context) (string, *InlineKeyboardMarkup, e
 	if b.deps.Store == nil {
 		return "", nil, fmt.Errorf("panel store is unavailable")
 	}
-	ops, _ := b.deps.Store.ListAutomationOperations("", 8)
-	aud, _ := b.deps.Store.ListAutomationAuditEvents(8)
+	ops, err := b.deps.Store.ListAutomationOperations("", 8)
+	if err != nil {
+		return "", nil, fmt.Errorf("read automation operations: %w", err)
+	}
+	aud, err := b.deps.Store.ListAutomationAuditEvents(8)
+	if err != nil {
+		return "", nil, fmt.Errorf("read automation audit events: %w", err)
+	}
 	var sb strings.Builder
 	sb.WriteString("<b>📜 عملیات تراکنشی DNS و گزارش‌های ممیزی</b>\n\n")
 	var rows [][]InlineKeyboardButton

@@ -1,6 +1,7 @@
 package learning
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,10 +21,106 @@ func testWindow(at time.Time, success int, dl, ul, retrans float64) Window {
 	w := Window{
 		Start: at.Add(-5 * time.Minute), End: at,
 		ISPFamily: "MCI", Objective: "speed", WorkloadID: "wl-1", ConfigRevision: "rev-1",
-		Attempts: 100, Successes: success, DownloadMbps: dl, UploadMbps: ul,
+		ResourceKey: "node-1|1", NodeID: "node-1", InboundID: 1, InboundCount: 1,
+		RevisionSource: RevisionSourceHistory,
+		Attempts:       100, Successes: success, DownloadMbps: dl, UploadMbps: ul,
 		P95RTTMs: 100, RetransmissionRate: retrans, Sources: 2, IndependentWindows: 3,
 	}
 	return w
+}
+
+func TestPassiveWindowsKeepInboundIdentitiesSeparate(t *testing.T) {
+	start := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	rows := []storage.PassiveRouteWindow{
+		{WindowStart: start, NodeID: "node-1", InboundID: 1, ISP: "MCI", ASN: 44244, Attempts: 10, OK: 9, GoodputKBps: 100},
+		{WindowStart: start, NodeID: "node-1", InboundID: 2, ISP: "MCI", ASN: 44244, Attempts: 20, OK: 18, GoodputKBps: 200},
+	}
+	ws := WindowsFromPassive(rows, nil)
+	if len(ws) != 2 {
+		t.Fatalf("distinct inbound identities must stay separate, got %+v", ws)
+	}
+	for _, w := range ws {
+		if w.InboundCount != 1 || w.ResourceKey == "" || w.NodeID == "" || w.InboundID == 0 {
+			t.Fatalf("unexpected resource window: %+v", w)
+		}
+		if w.RevisionSource != RevisionSourceUnknown || w.ConfigRevision != "" {
+			t.Fatalf("historical revision must stay unknown without evidence: %+v", w)
+		}
+		if w.Objective != "" {
+			t.Fatalf("passive learning must not assume an objective: %+v", w)
+		}
+	}
+	agg := AggregateWindows(ws)
+	if len(agg) != 1 || agg[0].InboundCount != 2 {
+		t.Fatalf("aggregate must record composition, got %+v", agg)
+	}
+	if agg[0].RevisionSource != RevisionSourceUnknown {
+		t.Fatalf("aggregate without shared revision must be unknown, got %+v", agg[0])
+	}
+}
+
+func TestCompositionChangeIsNotConfigurationDrift(t *testing.T) {
+	start := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	var ws []Window
+	for i := 0; i < 6; i++ {
+		w := testWindow(start.Add(time.Duration(i)*10*time.Minute), 100, 100, 50, 0.01)
+		w.InboundCount = 1
+		if i >= 3 {
+			w.InboundCount = 2
+		}
+		w.RevisionSource = RevisionSourceMixedComposition
+		ws = append(ws, w)
+	}
+	rep := AnalyzeWindowSeries(ws, TrendOptions{})
+	var sawComposition, sawRevision bool
+	for _, sh := range rep.Shifts {
+		if sh.Kind == "sample_composition_changed" {
+			sawComposition = true
+		}
+		if sh.Kind == "config_revision_changed" {
+			sawRevision = true
+		}
+	}
+	if !sawComposition || sawRevision {
+		t.Fatalf("composition change must be reported separately, got %+v", rep.Shifts)
+	}
+	if len(rep.Uncertainty) == 0 {
+		t.Fatalf("mixed revision must produce explicit uncertainty: %+v", rep)
+	}
+}
+
+func TestRevisionResolverUsesOnlyMeasurementTimeHistory(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "rev.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	t0 := time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC)
+	twinA := storage.InboundDigitalTwinRecord{
+		TwinKey: "p1:node-1:1", PanelID: "p1", NodeID: "node-1", InboundID: 1,
+		Enable: true, PresentUpstream: true, ListenerPort: 443, Protocol: "vless",
+		Transport: "tcp", Security: "reality", ConfigRevision: "rev-A",
+	}
+	if _, err := st.ReconcileInboundTwinsSnapshot("p1", true, []storage.InboundDigitalTwinRecord{twinA}, t0); err != nil {
+		t.Fatal(err)
+	}
+	twinB := twinA
+	twinB.ListenerPort = 8443
+	twinB.ConfigRevision = "rev-B"
+	if _, err := st.ReconcileInboundTwinsSnapshot("p1", true, []storage.InboundDigitalTwinRecord{twinB}, t0.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	twins, _ := st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
+	resolver := NewRevisionResolver(st, twins, 200)
+	if rev, ok := resolver("node-1", 1, t0.Add(-time.Hour)); ok || rev != "" {
+		t.Fatalf("no revision evidence exists before the first observation: %q %v", rev, ok)
+	}
+	if rev, ok := resolver("node-1", 1, t0.Add(time.Hour)); !ok || rev != "rev-A" {
+		t.Fatalf("expected measurement-time revision rev-A, got %q %v", rev, ok)
+	}
+	if rev, ok := resolver("node-1", 1, t0.Add(3*time.Hour)); !ok || rev != "rev-B" {
+		t.Fatalf("expected rev-B after the second observation, got %q %v", rev, ok)
+	}
 }
 
 func TestCompareWindowsRejectsInvalidComparisons(t *testing.T) {
@@ -141,6 +238,35 @@ func TestRecurringIssuesSeparateNoiseFromPatterns(t *testing.T) {
 	got = DetectRecurringIssues(spread, RecurrenceOptions{})
 	if len(got) != 1 || !got[0].Recurring || got[0].DistinctDays != 3 {
 		t.Fatalf("a multi-day pattern must be recurring: %+v", got)
+	}
+}
+
+func TestSummaryKeepsEvidenceSourcesDistinct(t *testing.T) {
+	start := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	var windows []Window
+	for i := 0; i < 5; i++ {
+		windows = append(windows, testWindow(start.Add(time.Duration(i)*10*time.Minute), 100, 100, 50, 0.01))
+	}
+	sum := BuildSummary(nil, SummaryOptions{
+		Windows:       windows,
+		CapacityState: CapacityUnreadable,
+		Now:           start.Add(time.Hour),
+	})
+	if sum.EvidenceFreshness != "missing" {
+		t.Fatalf("empty decision memory must report missing decision evidence, got %q", sum.EvidenceFreshness)
+	}
+	joined := strings.Join(sum.MissingEvidence, "|")
+	if !strings.Contains(joined, "decision_memory_empty") {
+		t.Fatalf("expected explicit empty decision history: %v", sum.MissingEvidence)
+	}
+	if strings.Contains(joined, "measurement_windows_empty") {
+		t.Fatalf("fresh telemetry must not be reported as missing: %v", sum.MissingEvidence)
+	}
+	if !strings.Contains(joined, "capacity_history_unreadable") {
+		t.Fatalf("unreadable capacity evidence must be distinct from empty: %v", sum.MissingEvidence)
+	}
+	if len(sum.Trends) == 0 {
+		t.Fatal("fresh windows must still be analyzed when decision memory is empty")
 	}
 }
 

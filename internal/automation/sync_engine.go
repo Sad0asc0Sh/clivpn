@@ -15,6 +15,7 @@ import (
 	"clivpn/internal/ai"
 	"clivpn/internal/config"
 	"clivpn/internal/dnsmanager"
+	"clivpn/internal/optimizer"
 	"clivpn/internal/orchestration"
 	"clivpn/internal/storage"
 	"clivpn/internal/xui"
@@ -658,27 +659,49 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 		defaultNode = strings.TrimSpace(s.cfg.Panel.NodeID)
 	}
 
+	objectiveOverrides := map[string]optimizer.Purpose{}
+	if s.cfg != nil {
+		for title, purpose := range s.cfg.Optimizer.ObjectiveOverrides {
+			switch strings.ToLower(strings.TrimSpace(purpose)) {
+			case string(optimizer.Speed):
+				objectiveOverrides[title] = optimizer.Speed
+			case string(optimizer.Gaming):
+				objectiveOverrides[title] = optimizer.Gaming
+			}
+		}
+	}
+	nodeNames := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		nodeNames[n.ID] = n.Name
+	}
+	// Registered fleet nodes also make "master" a guess when the panel exposes no
+	// per-inbound node metadata.
+	remoteNodeCount := 0
+	if s.store != nil {
+		if stored, serr := s.store.Nodes(); serr == nil {
+			for _, n := range stored {
+				if id := strings.TrimSpace(n.ID); id != "" && id != strings.TrimSpace(defaultNode) {
+					remoteNodeCount++
+				}
+			}
+		}
+	}
+
 	sinbs := make([]storage.Inbound, 0, len(inbs))
-	for _, i := range inbs {
+	twins := make([]storage.InboundDigitalTwinRecord, 0, len(inbs))
+	for _, inb := range inbs {
+		nodeID, source, attribution := resolveInboundNode(inb, nodes, defaultNode, remoteNodeCount)
 		sinbs = append(sinbs, storage.Inbound{
-			ID: i.ID, NodeID: defaultNode, Port: i.Port, Protocol: i.Protocol,
-			Transport: i.Transport, Security: i.Security, Tag: i.Tag, Direct: i.Direct,
+			ID: inb.ID, NodeID: nodeID, Port: inb.Port, Protocol: inb.Protocol,
+			Transport: inb.Transport, Security: inb.Security, Tag: inb.Tag, Direct: inb.Direct,
 		})
+		twins = append(twins, BuildInboundDigitalTwinWithAttribution(panelID, nodeID, nodeNames[nodeID], inb, attribution, source, objectiveOverrides))
 	}
 	if err := s.store.UpsertInbounds(sinbs); err != nil {
 		return SyncTargetOutcome{TargetKey: targetKey, Status: storage.InfraSyncStatusError, Error: redactErr(err)}, nil, err
 	}
 	for _, n := range nodes {
 		_ = s.store.UpsertPanelDiscoveredNode(n.ID, n.Name, n.Addr, n.Online, now)
-	}
-
-	twins := make([]storage.InboundDigitalTwinRecord, 0, len(inbs))
-	nodeNames := make(map[string]string, len(nodes))
-	for _, n := range nodes {
-		nodeNames[n.ID] = n.Name
-	}
-	for _, inb := range inbs {
-		twins = append(twins, BuildInboundDigitalTwin(panelID, defaultNode, nodeNames[defaultNode], inb))
 	}
 	persistedTwins, err := s.store.ReconcileInboundTwinsSnapshot(panelID, true, twins, now)
 	if err != nil {
@@ -744,6 +767,28 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 		DurationMs:      dur,
 		LastSuccessAt:   now,
 	}, drifts, nil
+}
+
+// resolveInboundNode attributes one inbound to a node using authoritative read-only
+// panel metadata only. When metadata is absent and more than one node identity is
+// possible, attribution is explicitly unresolved instead of defaulting to master.
+// Remarks, flags, tags, and shared ports are never used as identity evidence.
+func resolveInboundNode(inb xui.Inbound, nodes []xui.Node, defaultNode string, remoteNodeCount int) (nodeID, source, attribution string) {
+	if id := strings.TrimSpace(inb.PanelNodeID); id != "" {
+		for _, n := range nodes {
+			if strings.TrimSpace(n.ID) == id {
+				return id, "panel_metadata", storage.NodeAttributionResolved
+			}
+		}
+		if id == strings.TrimSpace(defaultNode) {
+			return id, "panel_metadata", storage.NodeAttributionResolved
+		}
+		return storage.NodeUnresolved, "panel_metadata_unknown_node", storage.NodeAttributionUnresolved
+	}
+	if len(nodes) == 0 && remoteNodeCount == 0 {
+		return defaultNode, "single_node_default", storage.NodeAttributionResolved
+	}
+	return storage.NodeUnresolved, "no_panel_node_metadata", storage.NodeAttributionUnresolved
 }
 
 func (s *SyncCoordinator) syncDNSDirect(ctx context.Context, opts SyncOptions, trigger, runID string) (SyncTargetOutcome, []storage.InfraDriftEventRecord, error) {

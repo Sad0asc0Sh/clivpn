@@ -6,6 +6,22 @@ import (
 	"testing"
 )
 
+func TestObjectiveOverridesAreValidated(t *testing.T) {
+	cfg := Default()
+	cfg.Optimizer.ObjectiveOverrides = map[string]string{"Edge Focus": "gaming", "Lab": "speed"}
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("valid objective overrides rejected: %v", err)
+	}
+	cfg.Optimizer.ObjectiveOverrides = map[string]string{"Edge Focus": "turbo"}
+	if err := Validate(cfg); err == nil {
+		t.Fatal("unknown objective override value must be rejected")
+	}
+	cfg.Optimizer.ObjectiveOverrides = map[string]string{"": "speed"}
+	if err := Validate(cfg); err == nil {
+		t.Fatal("empty override key must be rejected")
+	}
+}
+
 func TestAIAutoRecoveryOptInRequiresValidControlledAuto(t *testing.T) {
 	write := func(t *testing.T, body string) string {
 		t.Helper()

@@ -395,6 +395,22 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time)
 				}
 			}
 		}
+		if execs, xerr := store.ListWorkflowExecutions(50); xerr == nil {
+			wh.ExecutionsTotal = len(execs)
+			for _, ex := range execs {
+				switch strings.ToLower(strings.TrimSpace(ex.Status)) {
+				case "succeeded", "success", "completed":
+					wh.ExecutionsSucceeded++
+				case "failed", "error", "dead_letter":
+					wh.ExecutionsFailed++
+				default:
+					wh.ExecutionsRunning++
+				}
+			}
+		}
+		if stats, serr := store.OutboxStats(); serr == nil {
+			wh.OutboxDeadLetter = stats.DeadLetter
+		}
 		in.WorkflowHealth = wh
 	}
 

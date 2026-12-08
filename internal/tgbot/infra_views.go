@@ -209,11 +209,26 @@ func (b *Bot) autoInventoryView(_ context.Context) (string, *InlineKeyboardMarku
 	if err != nil {
 		return "", nil, err
 	}
-	zones, _ := b.deps.Store.ListZoneDiscoveryStatuses("")
-	discRecs, _ := b.deps.Store.ListDiscoveredDNSRecords(storage.DiscoveredDNSFilter{IncludeMissingUpstream: true})
-	managedRecs, _ := b.deps.Store.ListManagedDNSRecords()
-	syncStatuses, _ := b.deps.Store.ListInfraSyncStatuses("")
-	driftCount, _ := b.deps.Store.CountInfraDriftEvents(now.Add(-24 * time.Hour))
+	zones, err := b.deps.Store.ListZoneDiscoveryStatuses("")
+	if err != nil {
+		return "", nil, fmt.Errorf("read DNS zone status: %w", err)
+	}
+	discRecs, err := b.deps.Store.ListDiscoveredDNSRecords(storage.DiscoveredDNSFilter{IncludeMissingUpstream: true})
+	if err != nil {
+		return "", nil, fmt.Errorf("read discovered DNS records: %w", err)
+	}
+	managedRecs, err := b.deps.Store.ListManagedDNSRecords()
+	if err != nil {
+		return "", nil, fmt.Errorf("read managed DNS records: %w", err)
+	}
+	syncStatuses, err := b.deps.Store.ListInfraSyncStatuses("")
+	if err != nil {
+		return "", nil, fmt.Errorf("read infrastructure sync status: %w", err)
+	}
+	driftCount, err := b.deps.Store.CountInfraDriftEvents(now.Add(-24 * time.Hour))
+	if err != nil {
+		return "", nil, fmt.Errorf("count infrastructure drift: %w", err)
+	}
 
 	staleDNS := 0
 	for _, r := range discRecs {
@@ -262,6 +277,7 @@ func (b *Bot) autoInventoryView(_ context.Context) (string, *InlineKeyboardMarku
 		fmt.Fprintf(&sb, "• <b>Objectives &amp; Graph:</b> Speed=%d | Gaming=%d | Edges=<b>%d</b> (verified=%d, ambiguous=<b>%d</b>)\n",
 			rep.SpeedInbounds, rep.GamingInbounds, rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount)
 		fmt.Fprintf(&sb, "• <b>Drift Events (24h):</b> <b>%d</b>\n", driftCount)
+		fmt.Fprintf(&sb, "• <b>Diagnostics:</b> %d (details: <code>clivpn inventory diagnose</code>)\n", len(rep.Diagnostics))
 		sb.WriteString("• <b>Provider &amp; Panel Connectivity:</b>\n")
 	} else {
 		fmt.Fprintf(&sb, "• <b>اینباندها:</b> <b>%d</b> (تطبیق‌یافته=<b>%d</b>، بدون‌نگاشت=<b>%d</b>، فعال=%d، کهنه=%d، قفل=%d، فریز=%d)\n",
@@ -269,6 +285,7 @@ func (b *Bot) autoInventoryView(_ context.Context) (string, *InlineKeyboardMarku
 		fmt.Fprintf(&sb, "• <b>اهداف و گراف:</b> Speed=%d | Gaming=%d | یال=<b>%d</b> (تایید=%d، مبهم=<b>%d</b>)\n",
 			rep.SpeedInbounds, rep.GamingInbounds, rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount)
 		fmt.Fprintf(&sb, "• <b>تغییرات پیکربندی (۲۴ساعت):</b> <b>%d</b>\n", driftCount)
+		fmt.Fprintf(&sb, "• <b>تشخیص‌ها:</b> %d مورد (جزئیات: <code>clivpn inventory diagnose</code>)\n", len(rep.Diagnostics))
 		sb.WriteString("• <b>اتصال پنل و ارائه‌دهنده:</b>\n")
 	}
 
@@ -409,7 +426,10 @@ func (b *Bot) infraZonesViewPage(_ context.Context, page int) (string, *InlineKe
 	if err != nil {
 		return "", nil, err
 	}
-	managedRecs, _ := b.deps.Store.ListManagedDNSRecords()
+	managedRecs, err := b.deps.Store.ListManagedDNSRecords()
+	if err != nil {
+		return "", nil, fmt.Errorf("read managed DNS records: %w", err)
+	}
 	managedByZone := map[string]int{}
 	for _, r := range managedRecs {
 		managedByZone[strings.ToLower(strings.TrimSpace(r.Zone))]++
@@ -454,7 +474,10 @@ func (b *Bot) infraRecordsViewPage(_ context.Context, zoneRef string, page int) 
 	}
 	zoneFilter := ""
 	if zoneRef != "" {
-		zones, _ := b.deps.Store.ListZoneDiscoveryStatuses("")
+		zones, err := b.deps.Store.ListZoneDiscoveryStatuses("")
+		if err != nil {
+			return "", nil, fmt.Errorf("read DNS zone status: %w", err)
+		}
 		for _, z := range zones {
 			if shortInfraRef(strings.ToLower(strings.TrimSpace(z.Zone))) == zoneRef {
 				zoneFilter = z.Zone
@@ -594,9 +617,18 @@ func (b *Bot) infraInboundDetailView(_ context.Context, twinRef string, backPage
 	tw := *found
 	authMap := b.inboundAuthStateMap()
 	authSt := localizeAuthState(b.cfg.Language, authMap[fmt.Sprintf("%s|%d", tw.NodeID, tw.InboundID)])
-	edges, _ := b.deps.Store.ListInfraDependencyEdges(storage.InfraEdgeFilter{TwinKey: tw.TwinKey})
-	hist, _ := b.deps.Store.ListInboundRevisionHistory(tw.TwinKey, 5)
-	drifts, _ := b.deps.Store.ListInfraDriftEvents(storage.InfraDriftFilter{EntityKey: tw.TwinKey, Limit: 5})
+	edges, err := b.deps.Store.ListInfraDependencyEdges(storage.InfraEdgeFilter{TwinKey: tw.TwinKey})
+	if err != nil {
+		return "", nil, fmt.Errorf("read dependency edges: %w", err)
+	}
+	hist, err := b.deps.Store.ListInboundRevisionHistory(tw.TwinKey, 5)
+	if err != nil {
+		return "", nil, fmt.Errorf("read revision history: %w", err)
+	}
+	drifts, err := b.deps.Store.ListInfraDriftEvents(storage.InfraDriftFilter{EntityKey: tw.TwinKey, Limit: 5})
+	if err != nil {
+		return "", nil, fmt.Errorf("read drift events: %w", err)
+	}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "<b>🔍 %s (<code>%s/%d</code>)</b>\n\n",
@@ -609,6 +641,10 @@ func (b *Bot) infraInboundDetailView(_ context.Context, twinRef string, backPage
 	fmt.Fprintf(&sb, "• Proto/Transport/Sec: <code>%s/%s/%s</code> | Enabled: <b>%v</b> | Stale: <b>%v</b>\n",
 		html.EscapeString(tw.Protocol), html.EscapeString(nonEmptyStr(tw.Transport, "-")), html.EscapeString(nonEmptyStr(tw.Security, "-")),
 		tw.Enable, tw.Stale)
+	fmt.Fprintf(&sb, "• Node attribution: <b>%s</b> (source=%s) | Metadata complete: <b>%v</b> | Identity: <code>%s</code>\n",
+		html.EscapeString(nonEmptyStr(tw.NodeAttribution, "unknown")),
+		html.EscapeString(nonEmptyStr(tw.NodeAttributionSource, "unknown")),
+		!tw.MetadataIncomplete, html.EscapeString(shortInfraRef(nonEmptyStr(tw.IdentityKey, tw.TwinKey))))
 	fmt.Fprintf(&sb, "• Ports: listener=<b>%d</b> | advertised=<b>%d</b>\n", tw.ListenerPort, tw.AdvertisedPort)
 	hosts := sanitizeTGText(strings.Join(tw.PublicHostnames, ", "))
 	if hosts == "" {

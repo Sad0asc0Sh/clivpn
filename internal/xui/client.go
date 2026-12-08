@@ -44,7 +44,10 @@ type Inbound struct {
 	Enable    bool   `json:"enable"`
 	Direct    bool   `json:"direct"`
 
-	PanelID              string                  `json:"panel_id,omitempty"`
+	PanelID string `json:"panel_id,omitempty"`
+	// PanelNodeID is the authoritative node association reported by the panel, if any.
+	// Empty means the panel did not report one; it is never inferred from labels.
+	PanelNodeID          string                  `json:"panel_node_id,omitempty"`
 	Listen               string                  `json:"listen,omitempty"`
 	AdvertisedPort       uint16                  `json:"advertised_port,omitempty"`
 	ExternalEndpoints    []ExternalProxyEndpoint `json:"external_endpoints,omitempty"`
@@ -310,12 +313,51 @@ func (c *Client) ListInbounds() ([]Inbound, error) {
 // ListInboundsContext runs ListInbounds respecting ctx timeouts and cancellations.
 func (c *Client) ListInboundsContext(ctx context.Context) ([]Inbound, error) {
 	body, err := c.doContext(ctx, "GET", "/panel/api/inbounds/list/slim")
+	usedSlim := err == nil
 	if err != nil && (strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405")) {
 		body, err = c.doContext(ctx, "GET", "/panel/api/inbounds/list")
 	}
 	if err != nil {
 		return nil, err
 	}
+	out, err := c.parseInboundsBody(body)
+	if err != nil {
+		return nil, err
+	}
+	// The slim response may omit streamSettings/externalProxy. When metadata is
+	// incomplete, upgrade to the full read-only list; if that is unavailable, keep the
+	// observation but mark it incomplete instead of pretending the fields are empty.
+	if usedSlim && needsFullInboundMetadata(out) {
+		fullBody, ferr := c.doContext(ctx, "GET", "/panel/api/inbounds/list")
+		if ferr == nil {
+			if full, perr := c.parseInboundsBody(fullBody); perr == nil && len(full) >= len(out) {
+				return full, nil
+			}
+		}
+		for idx := range out {
+			out[idx].MetadataIncomplete = true
+			out[idx].ParseWarnings = append(out[idx].ParseWarnings, "full_metadata_unavailable")
+		}
+	}
+	return out, nil
+}
+
+// needsFullInboundMetadata reports whether the observed list is missing metadata that
+// only the full endpoint can provide. A legitimately absent externalProxy does not by
+// itself imply missing metadata, but an empty stream settings object does.
+func needsFullInboundMetadata(in []Inbound) bool {
+	if len(in) == 0 {
+		return false
+	}
+	for _, i := range in {
+		if i.MetadataIncomplete {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) parseInboundsBody(body []byte) ([]Inbound, error) {
 	var env apiEnvelope
 	if err := json.Unmarshal(body, &env); err != nil {
 		return nil, fmt.Errorf("inbounds decode: %w", err)
@@ -332,6 +374,9 @@ func (c *Client) ListInboundsContext(ctx context.Context) ([]Inbound, error) {
 		StreamSettings json.RawMessage `json:"streamSettings"`
 		Sniffing       json.RawMessage `json:"sniffing"`
 		ExternalProxy  json.RawMessage `json:"externalProxy"`
+		NodeID         json.RawMessage `json:"nodeId"`
+		NodeIDAlt      json.RawMessage `json:"node_id"`
+		NodeRef        json.RawMessage `json:"node"`
 		Tag            string          `json:"tag"`
 		Remark         string          `json:"remark"`
 		Enable         bool            `json:"enable"`
@@ -380,6 +425,11 @@ func (c *Client) ListInboundsContext(ctx context.Context) ([]Inbound, error) {
 		if len(bytes.TrimSpace(r.ExternalProxy)) > 0 {
 			mergeExternalProxies(r.ExternalProxy, &i)
 		}
+		i.PanelNodeID = firstNonEmptyString(
+			rawScalarString(r.NodeID),
+			rawScalarString(r.NodeIDAlt),
+			rawScalarString(r.NodeRef),
+		)
 
 		i.PublicHostnames = dedupeSortedLowerHosts(i.PublicHostnames)
 		i.CertNames = dedupeSortedLowerHosts(i.CertNames)
@@ -764,6 +814,40 @@ func dedupeSortedLowerHosts(xs []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// rawScalarString normalizes a JSON scalar or object reference to a node identifier.
+func rawScalarString(raw json.RawMessage) string {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return ""
+	}
+	switch t[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(t, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+	case '{':
+		var obj map[string]any
+		if json.Unmarshal(t, &obj) == nil {
+			for _, k := range []string{"id", "nodeId", "node_id", "name"} {
+				if v, ok := obj[k]; ok {
+					return strings.TrimSpace(fmt.Sprint(v))
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(string(t))
 }
 
 func dedupeSortedStrings(xs []string) []string {

@@ -371,7 +371,7 @@ func BuildClusterPerformanceReport(store *storage.Store, opts Options, now time.
 	// Build unified list of inbound twins (with fallback to legacy inbounds if twin sync hasn't populated yet).
 	if len(twins) == 0 && len(legacyInbounds) > 0 {
 		for _, ib := range legacyInbounds {
-			obj := string(optimizer.PurposeFromTitle(ib.Tag))
+			obj := string(optimizer.ClassifyPurpose(ib.Tag, nil).Purpose)
 			twins = append(twins, storage.InboundDigitalTwinRecord{
 				TwinKey:         fmt.Sprintf("legacy:%s:%d", ib.NodeID, ib.ID),
 				NodeID:          ib.NodeID,
@@ -1110,7 +1110,7 @@ func evaluateInboundObjective(
 	nc NodeCapacityView,
 	opts Options,
 ) ObjectiveAssessment {
-	obj := string(optimizer.PurposeFromTitle(firstNonEmpty(tw.OriginalRemark, tw.DisplayName)))
+	obj := string(optimizer.ClassifyPurpose(firstNonEmpty(tw.OriginalRemark, tw.DisplayName), nil).Purpose)
 	if strings.EqualFold(tw.ObjectiveClass, string(optimizer.Gaming)) {
 		obj = string(optimizer.Gaming)
 	} else if strings.EqualFold(tw.ObjectiveClass, string(optimizer.Speed)) {
@@ -1147,7 +1147,7 @@ func evaluateInboundObjective(
 			} else {
 				a.ObjectiveReason = "missing_bidirectional_goodput"
 			}
-		} else {
+		} else if obj == string(optimizer.Gaming) {
 			if a.SuccessRate.State != StateMeasured || a.SuccessRate.Value == nil || *a.SuccessRate.Value < 0.98 {
 				a.ObjectiveReason = "reliability_below_0.98"
 				continue
@@ -1168,6 +1168,9 @@ func evaluateInboundObjective(
 			} else {
 				a.ObjectiveReason = "missing_latency_or_ipdv_jitter"
 			}
+		} else {
+			// An unclassified objective is not silently treated as Speed or Gaming.
+			a.ObjectiveReason = "objective_unclassified"
 		}
 	}
 
@@ -1221,8 +1224,9 @@ func firstNonEmpty(a, b string) string {
 // incomparable Gaming endpoints.
 func CompareInboundsForObjective(reports []InboundQualityReport, objective, ispFamily, targetEndpointID string) []InboundQualityReport {
 	obj := strings.ToLower(strings.TrimSpace(objective))
-	if obj != string(optimizer.Gaming) {
-		obj = string(optimizer.Speed)
+	if obj != string(optimizer.Gaming) && obj != string(optimizer.Speed) {
+		// Unknown objective: rank nothing rather than assuming Speed.
+		return nil
 	}
 	targetEP := strings.TrimSpace(targetEndpointID)
 	ispFam := strings.TrimSpace(ispFamily)

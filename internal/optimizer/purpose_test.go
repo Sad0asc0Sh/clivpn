@@ -19,6 +19,28 @@ func TestPurposeFromTitle(t *testing.T) {
 	}
 }
 
+func TestClassifyPurposeOverridesAmbiguityAndUnknown(t *testing.T) {
+	overrides := map[string]Purpose{
+		"Edge Focus": Gaming,
+		"edge lab":   Speed,
+	}
+	if d := ClassifyPurpose("Edge Focus", overrides); !d.Known || d.Purpose != Gaming || d.Source != "operator_override" {
+		t.Fatalf("exact override failed: %+v", d)
+	}
+	if d := ClassifyPurpose("EDGE LAB", overrides); !d.Known || d.Purpose != Speed || d.Source != "operator_override" {
+		t.Fatalf("case-insensitive override failed: %+v", d)
+	}
+	if d := ClassifyPurpose("US-G1", overrides); !d.Known || d.Purpose != Gaming || d.Source != "title_marker" {
+		t.Fatalf("title marker failed: %+v", d)
+	}
+	if d := ClassifyPurpose("Germany", nil); d.Known || d.Purpose != Unknown {
+		t.Fatalf("unrecognized names must be explicitly unknown: %+v", d)
+	}
+	if d := ClassifyPurpose("", overrides); d.Known || d.Purpose != Unknown {
+		t.Fatalf("empty title must be unknown: %+v", d)
+	}
+}
+
 func TestPreviewPurposeGroups(t *testing.T) {
 	makeObs := func(id, title, code string, dl, ul, p50, p95, loss float64) PurposeObservation {
 		return PurposeObservation{ID: id, Title: title, ISPCode: code, Verified: true, Attempts: 100, SuccessRate: .99,

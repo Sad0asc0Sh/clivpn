@@ -83,22 +83,47 @@ func runLearningCLI(out io.Writer, args []string) error {
 		return err
 	}
 	since := now.Add(-time.Duration(*sinceHours) * time.Hour)
-	windows := learningWindows(st, since, now)
+	resourceWindows, aggregateWindows, err := learningWindows(st, since, now)
+	if err != nil {
+		return err
+	}
+	capacityState := learning.CapacityLimitUnknown
 	var capacityPoints []learning.CapacityPoint
-	if *capacity > 0 {
-		for _, w := range windows {
+	capacityMetric := "aggregate_throughput_mbps"
+	if samples, serr := st.ListNodeCapacitySamples(since, "", 2000); serr != nil {
+		capacityState = learning.CapacityUnreadable
+	} else if len(samples) > 0 {
+		for _, sm := range samples {
+			if sm.AvailableCapacityPct == nil {
+				continue
+			}
+			capacityPoints = append(capacityPoints, learning.CapacityPoint{
+				At: sm.ObservedAt, Observed: 100 - *sm.AvailableCapacityPct, Capacity: 100,
+			})
+		}
+		if len(capacityPoints) > 0 {
+			capacityState = learning.CapacityAvailable
+			capacityMetric = "capacity_utilization_pct"
+		} else {
+			capacityState = learning.CapacityHistoryMissing
+		}
+	} else if *capacity > 0 {
+		capacityState = learning.CapacityAvailable
+		for _, w := range aggregateWindows {
 			capacityPoints = append(capacityPoints, learning.CapacityPoint{
 				At: w.End, Observed: w.DownloadMbps + w.UploadMbps, Capacity: *capacity,
 			})
 		}
 	}
 	summary := learning.BuildSummary(records, learning.SummaryOptions{
-		Windows:        windows,
-		Faults:         learningFaults(st),
-		Capacity:       capacityPoints,
-		CapacityMetric: "aggregate_throughput_mbps",
-		CapacityLimit:  *capacity,
-		Now:            now,
+		Windows:          resourceWindows,
+		AggregateWindows: aggregateWindows,
+		Faults:           learningFaults(st),
+		Capacity:         capacityPoints,
+		CapacityMetric:   capacityMetric,
+		CapacityLimit:    *capacity,
+		CapacityState:    capacityState,
+		Now:              now,
 	})
 	if *jsonOut {
 		return writeJSONOut(out, map[string]any{"sync": syncRes, "summary": summary})
@@ -107,18 +132,18 @@ func runLearningCLI(out io.Writer, args []string) error {
 	return nil
 }
 
-func learningWindows(st *storage.Store, since, until time.Time) []learning.Window {
+func learningWindows(st *storage.Store, since, until time.Time) ([]learning.Window, []learning.Window, error) {
 	rows, err := st.ListPassiveRouteWindows(since, until, "", 0)
 	if err != nil {
-		return nil
+		return nil, nil, err
 	}
-	revisions := map[string]string{}
-	if twins, err := st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true}); err == nil {
-		for _, tw := range twins {
-			revisions[fmt.Sprintf("%s|%d", tw.NodeID, tw.InboundID)] = tw.ConfigRevision
-		}
+	twins, err := st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
+	if err != nil {
+		return nil, nil, err
 	}
-	return learning.WindowsFromPassive(rows, revisions)
+	resolver := learning.NewRevisionResolver(st, twins, 200)
+	resourceWindows := learning.WindowsFromPassive(rows, resolver)
+	return resourceWindows, learning.AggregateWindows(resourceWindows), nil
 }
 
 func learningFaults(st *storage.Store) []learning.FaultEvent {

@@ -35,6 +35,7 @@ type InfraInventoryReport struct {
 	UnmatchedDNSCount   int                                 `json:"unmatched_dns_count"`
 	UnmatchedInboundCnt int                                 `json:"unmatched_inbound_count"`
 	AmbiguousCount      int                                 `json:"ambiguous_count"`
+	Diagnostics         []InventoryDiagnostic               `json:"diagnostics,omitempty"`
 	Inbounds            []storage.InboundDigitalTwinRecord  `json:"inbounds"`
 	Edges               []storage.InfraDependencyEdgeRecord `json:"edges"`
 	UnmatchedDNSRecords []storage.DiscoveredDNSRecord       `json:"unmatched_dns_records"`
@@ -42,8 +43,34 @@ type InfraInventoryReport struct {
 	AmbiguousEdges      []storage.InfraDependencyEdgeRecord `json:"ambiguous_edges"`
 }
 
-// BuildInboundDigitalTwin constructs one sanitized digital twin from normalized 3x-ui discovery data.
-func BuildInboundDigitalTwin(panelID, nodeID, serverName string, inb xui.Inbound) storage.InboundDigitalTwinRecord {
+// InventoryDiagnostic explains why one resource remains unmatched, ambiguous, stale, or
+// metadata-incomplete. It is an evidence explanation, never an authorization.
+type InventoryDiagnostic struct {
+	EntityType string `json:"entity_type"` // dns_record | inbound | endpoint | zone
+	EntityRef  string `json:"entity_ref"`
+	Reason     string `json:"reason"`
+	Detail     string `json:"detail,omitempty"`
+	Confidence string `json:"confidence,omitempty"`
+}
+
+// BuildInboundDigitalTwin constructs one sanitized digital twin from normalized 3x-ui
+// discovery data. Optional objective overrides are the operator's explicit
+// remark/tag-to-objective configuration.
+func BuildInboundDigitalTwin(panelID, nodeID, serverName string, inb xui.Inbound, overrides ...map[string]optimizer.Purpose) storage.InboundDigitalTwinRecord {
+	var ov map[string]optimizer.Purpose
+	if len(overrides) > 0 {
+		ov = overrides[0]
+	}
+	attribution, source := storage.NodeAttributionResolved, "legacy"
+	if nodeID == storage.NodeUnresolved {
+		attribution, source = storage.NodeAttributionUnresolved, "unresolved"
+	}
+	return BuildInboundDigitalTwinWithAttribution(panelID, nodeID, serverName, inb, attribution, source, ov)
+}
+
+// BuildInboundDigitalTwinWithAttribution is BuildInboundDigitalTwin plus explicit node
+// attribution provenance.
+func BuildInboundDigitalTwinWithAttribution(panelID, nodeID, serverName string, inb xui.Inbound, attribution, attributionSource string, overrides map[string]optimizer.Purpose) storage.InboundDigitalTwinRecord {
 	pid := firstNonEmpty(panelID, inb.PanelID, "panel-default")
 	nid := firstNonEmpty(nodeID, "master")
 	remark := strings.TrimSpace(inb.Remark)
@@ -53,7 +80,7 @@ func BuildInboundDigitalTwin(panelID, nodeID, serverName string, inb xui.Inbound
 	if title == "" {
 		title = tag
 	}
-	objClass := string(optimizer.PurposeFromTitle(title))
+	objClass := string(optimizer.ClassifyPurpose(title, overrides).Purpose)
 
 	displayName := firstNonEmpty(remark, tag, fmt.Sprintf("%s-%s:%d", nid, inb.Protocol, inb.Port))
 	displayName = ai.Redact(displayName)
@@ -64,47 +91,50 @@ func BuildInboundDigitalTwin(panelID, nodeID, serverName string, inb xui.Inbound
 	}
 
 	tw := storage.InboundDigitalTwinRecord{
-		TwinKey:              storage.InboundTwinKey(pid, nid, inb.ID),
-		PanelID:              pid,
-		NodeID:               nid,
-		ServerName:           strings.TrimSpace(serverName),
-		InboundID:            inb.ID,
-		Tag:                  tag,
-		OriginalRemark:       remark,
-		DisplayName:          displayName,
-		Enable:               inb.Enable,
-		Direct:               inb.Direct,
-		ListenAddr:           strings.TrimSpace(inb.Listen),
-		ListenerPort:         inb.Port,
-		AdvertisedPort:       inb.AdvertisedPort,
-		Protocol:             strings.ToLower(strings.TrimSpace(inb.Protocol)),
-		Transport:            strings.ToLower(strings.TrimSpace(inb.Transport)),
-		Security:             strings.ToLower(strings.TrimSpace(inb.Security)),
-		PublicHostnames:      append([]string(nil), inb.PublicHostnames...),
-		ExternalEndpoints:    ext,
-		CertSNI:              strings.ToLower(strings.TrimSpace(inb.CertSNI)),
-		CertNames:            append([]string(nil), inb.CertNames...),
-		CertALPN:             append([]string(nil), inb.CertALPN...),
-		HasCertFile:          inb.HasCertFile,
-		RealityServerNames:   append([]string(nil), inb.RealityServerNames...),
-		RealityTarget:        strings.TrimSpace(inb.RealityTarget),
-		TransportHost:        strings.ToLower(strings.TrimSpace(inb.TransportHost)),
-		TransportPath:        strings.TrimSpace(inb.TransportPath),
-		TransportMode:        strings.ToLower(strings.TrimSpace(inb.TransportMode)),
-		ServiceName:          strings.TrimSpace(inb.ServiceName),
-		SniffingEnabled:      inb.SniffingEnabled,
-		ObjectiveClass:       objClass,
-		PresentUpstream:      true,
-		MetadataIncomplete:   inb.MetadataIncomplete,
-		ParseWarnings:        append([]string(nil), inb.ParseWarnings...),
-		ClientCount:          inb.ClientCount,
-		ActiveClientCount:    inb.ActiveClientCount,
-		ClientCountKnown:     inb.ClientCountKnown,
-		UpBytes:              inb.UpBytes,
-		DownBytes:            inb.DownBytes,
-		TotalBytesLimit:      inb.TotalBytesLimit,
-		ExpiryTimeUnix:       inb.ExpiryTimeUnix,
-		TrafficCountersKnown: inb.TrafficCountersKnown,
+		TwinKey:               storage.InboundTwinKey(pid, nid, inb.ID),
+		IdentityKey:           storage.InboundIdentityKey(pid, inb.ID),
+		PanelID:               pid,
+		NodeID:                nid,
+		NodeAttribution:       firstNonEmpty(attribution, storage.NodeAttributionResolved),
+		NodeAttributionSource: firstNonEmpty(attributionSource, "legacy"),
+		ServerName:            strings.TrimSpace(serverName),
+		InboundID:             inb.ID,
+		Tag:                   tag,
+		OriginalRemark:        remark,
+		DisplayName:           displayName,
+		Enable:                inb.Enable,
+		Direct:                inb.Direct,
+		ListenAddr:            strings.TrimSpace(inb.Listen),
+		ListenerPort:          inb.Port,
+		AdvertisedPort:        inb.AdvertisedPort,
+		Protocol:              strings.ToLower(strings.TrimSpace(inb.Protocol)),
+		Transport:             strings.ToLower(strings.TrimSpace(inb.Transport)),
+		Security:              strings.ToLower(strings.TrimSpace(inb.Security)),
+		PublicHostnames:       append([]string(nil), inb.PublicHostnames...),
+		ExternalEndpoints:     ext,
+		CertSNI:               strings.ToLower(strings.TrimSpace(inb.CertSNI)),
+		CertNames:             append([]string(nil), inb.CertNames...),
+		CertALPN:              append([]string(nil), inb.CertALPN...),
+		HasCertFile:           inb.HasCertFile,
+		RealityServerNames:    append([]string(nil), inb.RealityServerNames...),
+		RealityTarget:         strings.TrimSpace(inb.RealityTarget),
+		TransportHost:         strings.ToLower(strings.TrimSpace(inb.TransportHost)),
+		TransportPath:         strings.TrimSpace(inb.TransportPath),
+		TransportMode:         strings.ToLower(strings.TrimSpace(inb.TransportMode)),
+		ServiceName:           strings.TrimSpace(inb.ServiceName),
+		SniffingEnabled:       inb.SniffingEnabled,
+		ObjectiveClass:        objClass,
+		PresentUpstream:       true,
+		MetadataIncomplete:    inb.MetadataIncomplete,
+		ParseWarnings:         append([]string(nil), inb.ParseWarnings...),
+		ClientCount:           inb.ClientCount,
+		ActiveClientCount:     inb.ActiveClientCount,
+		ClientCountKnown:      inb.ClientCountKnown,
+		UpBytes:               inb.UpBytes,
+		DownBytes:             inb.DownBytes,
+		TotalBytesLimit:       inb.TotalBytesLimit,
+		ExpiryTimeUnix:        inb.ExpiryTimeUnix,
+		TrafficCountersKnown:  inb.TrafficCountersKnown,
 	}
 	tw.ConfigRevision = storage.ComputeInboundConfigRevision(tw)
 	return tw
@@ -227,6 +257,10 @@ func RebuildDependencyGraph(store *storage.Store, now time.Time) ([]storage.Infr
 
 	// Index twins cleanly by (nodeID, inboundID) and by explicit public hostnames.
 	twinByNodeInb := make(map[string][]storage.InboundDigitalTwinRecord)
+	twinByKey := make(map[string]storage.InboundDigitalTwinRecord, len(twins))
+	for _, tw := range twins {
+		twinByKey[tw.TwinKey] = tw
+	}
 	twinsByExtHost := make(map[string][]storage.InboundDigitalTwinRecord)
 	twinsByExtHostPort := make(map[string][]storage.InboundDigitalTwinRecord)
 	twinsByCertSNI := make(map[string][]storage.InboundDigitalTwinRecord)
@@ -261,12 +295,14 @@ func RebuildDependencyGraph(store *storage.Store, now time.Time) ([]storage.Infr
 	dnsByTuple := make(map[string][]storage.DiscoveredDNSRecord)
 	dnsByZoneName := make(map[string][]storage.DiscoveredDNSRecord)
 	dnsByFQDN := make(map[string][]storage.DiscoveredDNSRecord)
+	dnsByKey := make(map[string]storage.DiscoveredDNSRecord, len(dnsRecs))
 	for _, r := range dnsRecs {
 		tk := fmt.Sprintf("%s|%s|%s", r.Zone, r.Name, r.RecordType)
 		dnsByTuple[tk] = append(dnsByTuple[tk], r)
 		zk := r.Zone + "|" + r.Name
 		dnsByZoneName[zk] = append(dnsByZoneName[zk], r)
 		dnsByFQDN[r.Name] = append(dnsByFQDN[r.Name], r)
+		dnsByKey[r.InventoryKey] = r
 	}
 
 	edgeMap := make(map[string]storage.InfraDependencyEdgeRecord)
@@ -744,6 +780,77 @@ func RebuildDependencyGraph(store *storage.Store, now time.Time) ([]storage.Infr
 		}
 	}
 
+	// 3C. Operator-reviewed explicit associations for resources discovery could not
+	// resolve. They are inventory evidence ("operator_attested"), never authorization:
+	// recovery still requires the endpoint's own Authorized/OwnershipVerified flags.
+	if assocs, aerr := store.ListInventoryAssociations(); aerr == nil {
+		for _, assoc := range assocs {
+			tw, twinOK := twinByKey[assoc.TwinKey]
+			rec, dnsOK := dnsByKey[assoc.DNSRecordKey]
+			if !twinOK || !dnsOK {
+				continue
+			}
+			epNodeID := "endpoint:twin:" + tw.TwinKey
+			if svc := firstNonEmpty(assoc.ServiceID, rec.MatchedServiceID); svc != "" {
+				epNodeID = "endpoint:" + svc
+			}
+			stale := rec.Stale || tw.Stale || !tw.PresentUpstream
+			addEdge(storage.InfraDependencyEdgeRecord{
+				EdgeKind:             "dns_to_endpoint",
+				SourceType:           "dns_record",
+				SourceID:             "dns:" + rec.InventoryKey,
+				SourceLabel:          fmt.Sprintf("%s %s", rec.Name, rec.RecordType),
+				TargetType:           "public_endpoint",
+				TargetID:             epNodeID,
+				TargetLabel:          firstNonEmpty(assoc.ServiceID, rec.Name),
+				IPFamily:             ipFamilyOfRecordType(rec.RecordType),
+				Zone:                 rec.Zone,
+				DNSRecordKey:         rec.InventoryKey,
+				FQDN:                 rec.Name,
+				ServiceID:            assoc.ServiceID,
+				TwinKey:              tw.TwinKey,
+				NodeID:               tw.NodeID,
+				InboundID:            tw.InboundID,
+				EvidenceSource:       "operator_reviewed_association",
+				MatchReason:          "explicit_operator_mapping",
+				Confidence:           "high",
+				VerificationStatus:   "operator_attested",
+				Stale:                stale,
+				LastObservedRevision: rec.RevisionHash + "|" + tw.ConfigRevision,
+				LastVerifiedAt:       assoc.UpdatedAt,
+			})
+			addEdge(storage.InfraDependencyEdgeRecord{
+				EdgeKind:             "endpoint_to_inbound",
+				SourceType:           "public_endpoint",
+				SourceID:             epNodeID,
+				SourceLabel:          firstNonEmpty(assoc.ServiceID, rec.Name),
+				TargetType:           "inbound",
+				TargetID:             tw.TwinKey,
+				TargetLabel:          fmt.Sprintf("%s/%d (%s)", tw.NodeID, tw.InboundID, tw.DisplayName),
+				Zone:                 rec.Zone,
+				FQDN:                 rec.Name,
+				ServiceID:            assoc.ServiceID,
+				TwinKey:              tw.TwinKey,
+				PanelID:              tw.PanelID,
+				NodeID:               tw.NodeID,
+				InboundID:            tw.InboundID,
+				AdvertisedPort:       tw.AdvertisedPort,
+				ListenerPort:         tw.ListenerPort,
+				ListenAddr:           tw.ListenAddr,
+				EvidenceSource:       "operator_reviewed_association",
+				MatchReason:          "explicit_operator_mapping",
+				Confidence:           "high",
+				VerificationStatus:   "operator_attested",
+				Stale:                stale,
+				LastObservedRevision: tw.ConfigRevision,
+				LastVerifiedAt:       assoc.UpdatedAt,
+			})
+			matchedDNSKeys[rec.InventoryKey] = true
+			matchedTwinKeys[tw.TwinKey] = true
+			addRelatedDNS(tw.TwinKey, rec.InventoryKey)
+		}
+	}
+
 	// 4. Explicit Ambiguous Hostname & Unmatched Inventory Markers (NEVER infer unique inbound by shared IP or cert alone).
 	for _, r := range dnsRecs {
 		if matchedDNSKeys[r.InventoryKey] {
@@ -1000,5 +1107,51 @@ func BuildInfraInventoryReport(store *storage.Store, now time.Time) (InfraInvent
 	rep.UnmatchedDNSCount = len(rep.UnmatchedDNSRecords)
 	rep.UnmatchedInboundCnt = len(rep.UnmatchedInbounds)
 	rep.AmbiguousCount = len(rep.AmbiguousEdges)
+	rep.Diagnostics = buildInventoryDiagnostics(twins, edges)
 	return rep, nil
+}
+
+// buildInventoryDiagnostics explains each unresolved or uncertain association. It is
+// bounded and deterministic.
+func buildInventoryDiagnostics(twins []storage.InboundDigitalTwinRecord, edges []storage.InfraDependencyEdgeRecord) []InventoryDiagnostic {
+	const limit = 128
+	var out []InventoryDiagnostic
+	add := func(d InventoryDiagnostic) {
+		if len(out) < limit {
+			out = append(out, d)
+		}
+	}
+	for _, e := range edges {
+		switch e.EdgeKind {
+		case "unmatched_dns":
+			add(InventoryDiagnostic{EntityType: "dns_record", EntityRef: e.SourceLabel, Reason: e.MatchReason,
+				Detail: "DNS record has no explicit endpoint or inbound binding", Confidence: e.Confidence})
+		case "unmatched_inbound":
+			add(InventoryDiagnostic{EntityType: "inbound", EntityRef: e.SourceLabel, Reason: e.MatchReason,
+				Detail: "inbound has no public endpoint or DNS binding", Confidence: e.Confidence})
+		case "ambiguous_association":
+			add(InventoryDiagnostic{EntityType: e.SourceType, EntityRef: e.SourceLabel, Reason: e.MatchReason,
+				Detail: "multiple candidates; an operator-reviewed association is required", Confidence: e.Confidence})
+		}
+		if e.Stale {
+			add(InventoryDiagnostic{EntityType: e.SourceType, EntityRef: e.SourceLabel, Reason: "stale_evidence",
+				Detail: "upstream observation is stale", Confidence: e.Confidence})
+		}
+	}
+	for _, tw := range twins {
+		ref := fmt.Sprintf("%s/%d", tw.NodeID, tw.InboundID)
+		if tw.MetadataIncomplete {
+			add(InventoryDiagnostic{EntityType: "inbound", EntityRef: ref, Reason: "metadata_incomplete",
+				Detail: "public endpoint, certificate, or transport metadata unavailable"})
+		}
+		if len(tw.PublicHostnames) == 0 && len(tw.ExternalEndpoints) == 0 && tw.AdvertisedPort == 0 {
+			add(InventoryDiagnostic{EntityType: "inbound", EntityRef: ref, Reason: "no_explicit_public_endpoint",
+				Detail: "listener address/port known, but no public endpoint configured"})
+		}
+		if tw.NodeAttribution == storage.NodeAttributionUnresolved {
+			add(InventoryDiagnostic{EntityType: "inbound", EntityRef: ref, Reason: "node_attribution_unresolved",
+				Detail: "panel metadata does not identify the owning node; identity is preserved but attribution is explicit"})
+		}
+	}
+	return out
 }

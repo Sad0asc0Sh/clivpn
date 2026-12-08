@@ -168,6 +168,10 @@ type OptimizerConfig struct {
 	AutoApply bool                   `yaml:"auto_apply"` // MUST stay false
 	Policy    OptimizerPolicyConfig  `yaml:"policy"`
 	Ranking   OptimizerRankingConfig `yaml:"ranking"`
+	// ObjectiveOverrides explicitly maps an inbound remark/tag to speed or gaming. It is
+	// the validated operator override for objective classification; unlisted names are
+	// classified by the title marker or reported as unknown, never assumed speed.
+	ObjectiveOverrides map[string]string `yaml:"objective_overrides,omitempty"`
 }
 
 // BenchmarkSchedulerConfig aliases benchmark.SchedulerConfig for YAML config compatibility.
@@ -952,6 +956,20 @@ func normalizeAndValidate(cfg *Config) error {
 		}
 	default:
 		return fmt.Errorf("invalid automation.mode %q (want monitor|shadow|approval|controlled_auto)", cfg.Automation.Mode)
+	}
+	if len(cfg.Optimizer.ObjectiveOverrides) > 100 {
+		return fmt.Errorf("optimizer.objective_overrides supports at most 100 entries")
+	}
+	for title, purpose := range cfg.Optimizer.ObjectiveOverrides {
+		if len(title) == 0 || len(title) > 128 {
+			return fmt.Errorf("optimizer.objective_overrides key must be 1..128 characters")
+		}
+		switch strings.ToLower(strings.TrimSpace(purpose)) {
+		case "speed", "gaming":
+			cfg.Optimizer.ObjectiveOverrides[title] = strings.ToLower(strings.TrimSpace(purpose))
+		default:
+			return fmt.Errorf("optimizer.objective_overrides[%q] must be speed or gaming", title)
+		}
 	}
 	// AI-originated recovery always needs an explicit operator opt-in tied to a valid
 	// controlled_auto authorization; anything less is forced off (fail closed).

@@ -97,10 +97,19 @@ func (b *Bot) benchMenuView(_ context.Context) (string, *InlineKeyboardMarkup, e
 	if b.deps.Store == nil {
 		return "", nil, fmt.Errorf("panel store is unavailable")
 	}
-	pausedVal, _ := b.deps.Store.Setting("benchmark_paused")
+	pausedVal, err := b.deps.Store.Setting("benchmark_paused")
+	if err != nil {
+		return "", nil, fmt.Errorf("read benchmark pause state: %w", err)
+	}
 	paused := strings.TrimSpace(pausedVal) == "1"
-	agents, _ := b.deps.Store.ListBenchmarkAgents()
-	activeJobs, _ := b.deps.Store.ActiveBenchmarkJobs()
+	agents, err := b.deps.Store.ListBenchmarkAgents()
+	if err != nil {
+		return "", nil, fmt.Errorf("read benchmark agents: %w", err)
+	}
+	activeJobs, err := b.deps.Store.ActiveBenchmarkJobs()
+	if err != nil {
+		return "", nil, fmt.Errorf("read active benchmark jobs: %w", err)
+	}
 	var sb strings.Builder
 	if b.cfg.Language == "en" {
 		sb.WriteString("<b>🧪 CLIVPN Active Measurement Foundation (Read-Only)</b>\n\n")
@@ -182,7 +191,10 @@ func (b *Bot) benchSpeedView(_ context.Context) (string, *InlineKeyboardMarkup, 
 	if err != nil {
 		return "", nil, err
 	}
-	inbs, _ := b.deps.Store.Inbounds()
+	inbs, err := b.deps.Store.Inbounds()
+	if err != nil {
+		return "", nil, fmt.Errorf("read inbounds: %w", err)
+	}
 	evItems := evidence.BuildPurposeEvidence(aggs, inbs, now)
 
 	var sb strings.Builder
@@ -361,8 +373,14 @@ func (b *Bot) benchResourcesView(_ context.Context) (string, *InlineKeyboardMark
 	if err != nil {
 		return "", nil, err
 	}
-	activeJobs, _ := b.deps.Store.ActiveBenchmarkJobs()
-	pausedVal, _ := b.deps.Store.Setting("benchmark_paused")
+	activeJobs, err := b.deps.Store.ActiveBenchmarkJobs()
+	if err != nil {
+		return "", nil, fmt.Errorf("read active benchmark jobs: %w", err)
+	}
+	pausedVal, err := b.deps.Store.Setting("benchmark_paused")
+	if err != nil {
+		return "", nil, fmt.Errorf("read benchmark pause state: %w", err)
+	}
 	globalMB := b.deps.BenchmarkConfig.Scheduler.GlobalDailyMB
 	if globalMB <= 0 {
 		globalMB = 2048

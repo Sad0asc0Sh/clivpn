@@ -93,12 +93,35 @@ func enrichAIWithSupervisionContext(store *storage.Store, cfg *config.Config, in
 			MissingEvidence: []string{"decision_memory_unreadable"},
 		}
 	case len(decisions) > 0:
-		windows, werr := passiveLearningWindows(store, now.Add(-6*time.Hour), now)
+		windows, aggregateWindows, werr := passiveLearningWindows(store, now.Add(-6*time.Hour), now)
 		faults, ferr := faultEventsFromIncidents(store)
+		capacityState := learning.CapacityLimitUnknown
+		capacityMetric := ""
+		var capacityPoints []learning.CapacityPoint
+		if samples, serr := store.ListNodeCapacitySamples(now.Add(-24*time.Hour), "", 1000); serr != nil {
+			capacityState = learning.CapacityUnreadable
+		} else if len(samples) > 0 {
+			for _, sm := range samples {
+				if sm.AvailableCapacityPct == nil {
+					continue
+				}
+				capacityPoints = append(capacityPoints, learning.CapacityPoint{At: sm.ObservedAt, Observed: 100 - *sm.AvailableCapacityPct, Capacity: 100})
+			}
+			if len(capacityPoints) > 0 {
+				capacityState = learning.CapacityAvailable
+				capacityMetric = "capacity_utilization_pct"
+			} else {
+				capacityState = learning.CapacityHistoryMissing
+			}
+		}
 		summ := learning.BuildSummary(decisions, learning.SummaryOptions{
-			Windows: windows,
-			Faults:  faults,
-			Now:     now,
+			Windows:          windows,
+			AggregateWindows: aggregateWindows,
+			Faults:           faults,
+			Capacity:         capacityPoints,
+			CapacityMetric:   capacityMetric,
+			CapacityState:    capacityState,
+			Now:              now,
 		})
 		if werr != nil {
 			summ.MissingEvidence = append(summ.MissingEvidence, "measurement_windows_unreadable")
@@ -118,18 +141,20 @@ func enrichAIWithSupervisionContext(store *storage.Store, cfg *config.Config, in
 
 // passiveLearningWindows aggregates persisted 5-minute passive rows into comparable
 // learning windows per ISP. It never synthesizes missing counters as zeros.
-func passiveLearningWindows(store *storage.Store, since, until time.Time) ([]learning.Window, error) {
+func passiveLearningWindows(store *storage.Store, since, until time.Time) ([]learning.Window, []learning.Window, error) {
 	rows, err := store.ListPassiveRouteWindows(since, until, "", 0)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	revByTarget := map[string]string{}
-	if twins, terr := store.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true}); terr == nil {
-		for _, tw := range twins {
-			revByTarget[fmt.Sprintf("%s|%d", tw.NodeID, tw.InboundID)] = tw.ConfigRevision
-		}
+	twins, terr := store.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
+	if terr != nil {
+		return nil, nil, terr
 	}
-	return learning.WindowsFromPassive(rows, revByTarget), nil
+	// Resolve the revision valid at measurement time; never apply the current revision
+	// backwards to historical telemetry.
+	resolver := learning.NewRevisionResolver(store, twins, 200)
+	resourceWindows := learning.WindowsFromPassive(rows, resolver)
+	return resourceWindows, learning.AggregateWindows(resourceWindows), nil
 }
 
 func faultEventsFromIncidents(store *storage.Store) ([]learning.FaultEvent, error) {

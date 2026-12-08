@@ -257,6 +257,12 @@ func migrate(db *sql.DB) error {
 	if err := migrateDecisionMemory(db); err != nil {
 		return err
 	}
+	if err := migrateInventoryAssociations(db); err != nil {
+		return err
+	}
+	if err := migrateCapacityHistory(db); err != nil {
+		return err
+	}
 	return migrateV110(db)
 }
 

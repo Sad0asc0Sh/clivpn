@@ -12,17 +12,52 @@ type Purpose string
 const (
 	Speed  Purpose = "speed"
 	Gaming Purpose = "gaming"
+	// Unknown means the objective could not be classified. It is explicit and never
+	// treated as Speed.
+	Unknown Purpose = "unknown"
 )
 
-// PurposeFromTitle recognizes uppercase G as a delimited marker, including
-// G1, G2, etc. It does not mistake Germany, GB or Gaming for a marker.
-// Title must be the original inbound remark, not a generated client label.
-func PurposeFromTitle(title string) Purpose {
+// PurposeDecision is the authoritative objective classification with provenance.
+type PurposeDecision struct {
+	Purpose      Purpose `json:"purpose"`
+	Known        bool    `json:"known"`
+	Source       string  `json:"source"` // operator_override | title_marker | unknown
+	MatchedToken string  `json:"matched_token,omitempty"`
+}
+
+// ClassifyPurpose is the single objective classifier used by inventory, storage,
+// telemetry, dashboards, and AI inputs. Operator overrides (exact title, then
+// case-insensitive, deterministic) take precedence over the legacy title marker.
+func ClassifyPurpose(title string, overrides map[string]Purpose) PurposeDecision {
+	trimmed := strings.TrimSpace(title)
+	if len(overrides) > 0 {
+		if p, ok := overrides[trimmed]; ok {
+			return PurposeDecision{Purpose: p, Known: true, Source: "operator_override", MatchedToken: trimmed}
+		}
+		var matchKey string
+		for k := range overrides {
+			if strings.EqualFold(strings.TrimSpace(k), trimmed) && (matchKey == "" || k < matchKey) {
+				matchKey = k
+			}
+		}
+		if matchKey != "" {
+			return PurposeDecision{Purpose: overrides[matchKey], Known: true, Source: "operator_override", MatchedToken: matchKey}
+		}
+	}
+	if p, token, ok := titleMarker(title); ok {
+		return PurposeDecision{Purpose: p, Known: true, Source: "title_marker", MatchedToken: token}
+	}
+	return PurposeDecision{Purpose: Unknown, Known: false, Source: "unknown"}
+}
+
+// titleMarker recognizes uppercase G as a delimited marker, including G1, G2, etc.
+// It does not mistake Germany, GB or Gaming for a marker.
+func titleMarker(title string) (Purpose, string, bool) {
 	for _, token := range strings.FieldsFunc(title, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
 	}) {
 		if token == "G" {
-			return Gaming
+			return Gaming, token, true
 		}
 		if strings.HasPrefix(token, "G") && len(token) > 1 {
 			numeric := true
@@ -33,9 +68,19 @@ func PurposeFromTitle(title string) Purpose {
 				}
 			}
 			if numeric {
-				return Gaming
+				return Gaming, token, true
 			}
 		}
+	}
+	return Unknown, "", false
+}
+
+// PurposeFromTitle is the legacy heuristic retained for backward compatibility:
+// it defaults to Speed when no marker exists. New code that must distinguish an
+// unclassified objective uses ClassifyPurpose instead.
+func PurposeFromTitle(title string) Purpose {
+	if p, _, ok := titleMarker(title); ok {
+		return p
 	}
 	return Speed
 }
@@ -109,6 +154,8 @@ func PreviewPurposeGroups(code string, observations []PurposeObservation, p Purp
 			e.Reason = "insufficient_samples"
 		case !fraction(o.SuccessRate) || o.SuccessRate < p.MinSuccessRate:
 			e.Reason = "reliability"
+		case e.Purpose == Unknown:
+			e.Reason = "objective_unknown"
 		case e.Purpose == Speed:
 			if finite(o.DownloadMbps) && o.DownloadMbps > 0 && finite(o.UploadMbps) && o.UploadMbps > 0 {
 				// Log geometric mean: equal relative importance for both directions.
@@ -240,6 +287,8 @@ func PreviewPurposeEvidence(code string, items []PurposeEvidence, p PurposeEvide
 			e.Reason = "insufficient_samples"
 		case !it.SuccessRate.Usable() || !fraction(it.SuccessRate.Value) || it.SuccessRate.Value < p.MinSuccessRate:
 			e.Reason = "reliability"
+		case purpose == Unknown:
+			e.Reason = "objective_unknown"
 		case purpose == Speed:
 			if it.DownloadMbps.Usable() && positiveFinite(it.DownloadMbps.Value) &&
 				it.UploadMbps.Usable() && positiveFinite(it.UploadMbps.Value) {

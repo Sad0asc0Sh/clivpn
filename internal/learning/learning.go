@@ -52,22 +52,45 @@ func (s Scope) key() string {
 // Window is one aggregate observation window. It carries counters, not samples, so it
 // can be derived from passive telemetry or benchmark aggregates without storing user data.
 type Window struct {
-	Start              time.Time `json:"start"`
-	End                time.Time `json:"end"`
-	ASN                uint      `json:"asn,omitempty"`
-	ISPFamily          string    `json:"isp_family,omitempty"`
-	Objective          string    `json:"objective,omitempty"`
-	WorkloadID         string    `json:"workload_id,omitempty"`
-	ConfigRevision     string    `json:"config_revision,omitempty"`
-	Attempts           int       `json:"attempts"`
-	Successes          int       `json:"successes"`
-	DownloadMbps       float64   `json:"download_mbps"`
-	UploadMbps         float64   `json:"upload_mbps"`
-	P95RTTMs           float64   `json:"p95_rtt_ms"`
-	RetransmissionRate float64   `json:"retransmission_rate"`
-	Sources            int       `json:"sources"`
-	IndependentWindows int       `json:"independent_windows"`
+	Start     time.Time `json:"start"`
+	End       time.Time `json:"end"`
+	ASN       uint      `json:"asn,omitempty"`
+	ISPFamily string    `json:"isp_family,omitempty"`
+	// ResourceKey identifies one inbound/listener (node|inbound) for resource-level
+	// windows, or "aggregate|<ISP>" for explicitly aggregated observations.
+	ResourceKey string `json:"resource_key,omitempty"`
+	NodeID      string `json:"node_id,omitempty"`
+	InboundID   int    `json:"inbound_id,omitempty"`
+	// InboundCount is how many inbound identities contributed to this window. A change
+	// in composition is not a configuration revision change.
+	InboundCount int `json:"inbound_count,omitempty"`
+	// Objective is empty when the measured-time objective is unknown. It is never
+	// defaulted to speed.
+	Objective string `json:"objective,omitempty"`
+	// ObjectiveSource records where the objective came from: history is trustworthy;
+	// unknown means no measurement-time evidence exists.
+	ObjectiveSource string `json:"objective_source,omitempty"`
+	WorkloadID      string `json:"workload_id,omitempty"`
+	ConfigRevision  string `json:"config_revision,omitempty"`
+	// RevisionSource is "history" only when the revision was resolved from evidence
+	// valid at measurement time; otherwise "unknown" or "mixed_composition".
+	RevisionSource     string  `json:"revision_source,omitempty"`
+	Attempts           int     `json:"attempts"`
+	Successes          int     `json:"successes"`
+	DownloadMbps       float64 `json:"download_mbps"`
+	UploadMbps         float64 `json:"upload_mbps"`
+	P95RTTMs           float64 `json:"p95_rtt_ms"`
+	RetransmissionRate float64 `json:"retransmission_rate"`
+	Sources            int     `json:"sources"`
+	IndependentWindows int     `json:"independent_windows"`
 }
+
+// Measurement-time revision source values.
+const (
+	RevisionSourceHistory          = "history"
+	RevisionSourceUnknown          = "unknown"
+	RevisionSourceMixedComposition = "mixed_composition"
+)
 
 // SuccessRate returns successes/attempts, or -1 when no attempts were observed.
 func (w Window) SuccessRate() float64 {

@@ -51,64 +51,85 @@ type InboundRevisionSummary struct {
 // InboundDigitalTwinRecord persists one versioned normalized inbound digital twin in SQLite.
 // Client secrets, UUIDs, private keys, and raw unredacted configs are never persisted.
 type InboundDigitalTwinRecord struct {
-	TwinKey              string                 `json:"twin_key"`
-	PanelID              string                 `json:"panel_id"`
-	NodeID               string                 `json:"node_id"`
-	ServerName           string                 `json:"server_name,omitempty"`
-	InboundID            int                    `json:"inbound_id"`
-	Tag                  string                 `json:"tag,omitempty"`
-	OriginalRemark       string                 `json:"original_remark,omitempty"`
-	DisplayName          string                 `json:"display_name,omitempty"`
-	Enable               bool                   `json:"enable"`
-	Direct               bool                   `json:"direct"`
-	ListenAddr           string                 `json:"listen_addr,omitempty"`
-	ListenerPort         uint16                 `json:"listener_port"`
-	AdvertisedPort       uint16                 `json:"advertised_port,omitempty"`
-	Protocol             string                 `json:"protocol"`
-	Transport            string                 `json:"transport"`
-	Security             string                 `json:"security"`
-	PublicHostnames      []string               `json:"public_hostnames,omitempty"`
-	ExternalEndpoints    []ExternalEndpointSpec `json:"external_endpoints,omitempty"`
-	CertSNI              string                 `json:"cert_sni,omitempty"`
-	CertNames            []string               `json:"cert_names,omitempty"`
-	CertALPN             []string               `json:"cert_alpn,omitempty"`
-	HasCertFile          bool                   `json:"has_cert_file,omitempty"`
-	RealityServerNames   []string               `json:"reality_server_names,omitempty"`
-	RealityTarget        string                 `json:"reality_target,omitempty"`
-	TransportHost        string                 `json:"transport_host,omitempty"`
-	TransportPath        string                 `json:"transport_path,omitempty"`
-	TransportMode        string                 `json:"transport_mode,omitempty"`
-	ServiceName          string                 `json:"service_name,omitempty"`
-	SniffingEnabled      bool                   `json:"sniffing_enabled,omitempty"`
-	ObjectiveClass       string                 `json:"objective_class"`
-	ConfigRevision       string                 `json:"config_revision"`
-	RevisionNumber       int                    `json:"revision_number"`
-	PresentUpstream      bool                   `json:"present_upstream"`
-	Stale                bool                   `json:"stale"`
-	MetadataIncomplete   bool                   `json:"metadata_incomplete,omitempty"`
-	ParseWarnings        []string               `json:"parse_warnings,omitempty"`
-	ClientCount          int                    `json:"client_count,omitempty"`
-	ActiveClientCount    int                    `json:"active_client_count,omitempty"`
-	ClientCountKnown     bool                   `json:"client_count_known,omitempty"`
-	UpBytes              int64                  `json:"up_bytes,omitempty"`
-	DownBytes            int64                  `json:"down_bytes,omitempty"`
-	TotalBytesLimit      int64                  `json:"total_bytes_limit,omitempty"`
-	ExpiryTimeUnix       int64                  `json:"expiry_time_unix,omitempty"`
-	TrafficCountersKnown bool                   `json:"traffic_counters_known,omitempty"`
-	Protected            bool                   `json:"protected"`
-	Frozen               bool                   `json:"frozen"`
-	RelatedRecordKeys    []string               `json:"related_record_keys,omitempty"`
-	FirstSeenAt          time.Time              `json:"first_seen_at"`
-	LastSyncedAt         time.Time              `json:"last_synced_at"`
-	LastChangedAt        time.Time              `json:"last_changed_at"`
-	UpdatedAt            time.Time              `json:"updated_at"`
+	TwinKey string `json:"twin_key"`
+	// IdentityKey is the stable panel-scoped inbound identity (panelID|inboundID). It
+	// survives node reassignment so historical revisions are never lost.
+	IdentityKey string `json:"identity_key,omitempty"`
+	PanelID     string `json:"panel_id"`
+	NodeID      string `json:"node_id"`
+	// NodeAttribution records whether the node was resolved from authoritative panel
+	// metadata or is explicitly unresolved. It is never guessed from a remark or tag.
+	NodeAttribution       string                 `json:"node_attribution,omitempty"`
+	NodeAttributionSource string                 `json:"node_attribution_source,omitempty"`
+	ServerName            string                 `json:"server_name,omitempty"`
+	InboundID             int                    `json:"inbound_id"`
+	Tag                   string                 `json:"tag,omitempty"`
+	OriginalRemark        string                 `json:"original_remark,omitempty"`
+	DisplayName           string                 `json:"display_name,omitempty"`
+	Enable                bool                   `json:"enable"`
+	Direct                bool                   `json:"direct"`
+	ListenAddr            string                 `json:"listen_addr,omitempty"`
+	ListenerPort          uint16                 `json:"listener_port"`
+	AdvertisedPort        uint16                 `json:"advertised_port,omitempty"`
+	Protocol              string                 `json:"protocol"`
+	Transport             string                 `json:"transport"`
+	Security              string                 `json:"security"`
+	PublicHostnames       []string               `json:"public_hostnames,omitempty"`
+	ExternalEndpoints     []ExternalEndpointSpec `json:"external_endpoints,omitempty"`
+	CertSNI               string                 `json:"cert_sni,omitempty"`
+	CertNames             []string               `json:"cert_names,omitempty"`
+	CertALPN              []string               `json:"cert_alpn,omitempty"`
+	HasCertFile           bool                   `json:"has_cert_file,omitempty"`
+	RealityServerNames    []string               `json:"reality_server_names,omitempty"`
+	RealityTarget         string                 `json:"reality_target,omitempty"`
+	TransportHost         string                 `json:"transport_host,omitempty"`
+	TransportPath         string                 `json:"transport_path,omitempty"`
+	TransportMode         string                 `json:"transport_mode,omitempty"`
+	ServiceName           string                 `json:"service_name,omitempty"`
+	SniffingEnabled       bool                   `json:"sniffing_enabled,omitempty"`
+	ObjectiveClass        string                 `json:"objective_class"`
+	ConfigRevision        string                 `json:"config_revision"`
+	RevisionNumber        int                    `json:"revision_number"`
+	PresentUpstream       bool                   `json:"present_upstream"`
+	Stale                 bool                   `json:"stale"`
+	MetadataIncomplete    bool                   `json:"metadata_incomplete,omitempty"`
+	ParseWarnings         []string               `json:"parse_warnings,omitempty"`
+	ClientCount           int                    `json:"client_count,omitempty"`
+	ActiveClientCount     int                    `json:"active_client_count,omitempty"`
+	ClientCountKnown      bool                   `json:"client_count_known,omitempty"`
+	UpBytes               int64                  `json:"up_bytes,omitempty"`
+	DownBytes             int64                  `json:"down_bytes,omitempty"`
+	TotalBytesLimit       int64                  `json:"total_bytes_limit,omitempty"`
+	ExpiryTimeUnix        int64                  `json:"expiry_time_unix,omitempty"`
+	TrafficCountersKnown  bool                   `json:"traffic_counters_known,omitempty"`
+	Protected             bool                   `json:"protected"`
+	Frozen                bool                   `json:"frozen"`
+	RelatedRecordKeys     []string               `json:"related_record_keys,omitempty"`
+	FirstSeenAt           time.Time              `json:"first_seen_at"`
+	LastSyncedAt          time.Time              `json:"last_synced_at"`
+	LastChangedAt         time.Time              `json:"last_changed_at"`
+	UpdatedAt             time.Time              `json:"updated_at"`
 }
+
+// Canonical node attribution states.
+const (
+	NodeAttributionResolved   = "resolved"
+	NodeAttributionUnresolved = "unresolved"
+	// NodeUnresolved is the explicit sentinel used when panel metadata cannot attribute
+	// an inbound to a node. It is never treated as a real node identity.
+	NodeUnresolved = "unresolved"
+)
 
 // InboundTwinKey returns the stable identity for one inbound twin that survives remark and port changes.
 func InboundTwinKey(panelID, nodeID string, inboundID int) string {
 	p := firstNonEmptyStr(panelID, "panel-default")
 	n := firstNonEmptyStr(nodeID, "master")
 	return fmt.Sprintf("%s|%s|%d", p, n, inboundID)
+}
+
+// InboundIdentityKey is the node-independent identity of one panel inbound.
+func InboundIdentityKey(panelID string, inboundID int) string {
+	return fmt.Sprintf("%s|%d", firstNonEmptyStr(panelID, "panel-default"), inboundID)
 }
 
 // ComputeInboundConfigRevision hashes normalized structural inbound configuration
@@ -233,8 +254,11 @@ func migrateInfraInventory(db *sql.DB) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS inbound_digital_twins (
 			twin_key TEXT PRIMARY KEY,
+			identity_key TEXT NOT NULL DEFAULT '',
 			panel_id TEXT NOT NULL,
 			node_id TEXT NOT NULL,
+			node_attribution TEXT NOT NULL DEFAULT 'resolved',
+			node_attribution_source TEXT NOT NULL DEFAULT 'legacy',
 			server_name TEXT NOT NULL DEFAULT '',
 			inbound_id INTEGER NOT NULL,
 			tag TEXT NOT NULL DEFAULT '',
@@ -284,6 +308,7 @@ func migrateInfraInventory(db *sql.DB) error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_twin_node_inb ON inbound_digital_twins (node_id, inbound_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_twin_panel_present ON inbound_digital_twins (panel_id, present_upstream, stale)`,
+		`CREATE INDEX IF NOT EXISTS idx_twin_identity ON inbound_digital_twins (identity_key)`,
 
 		`CREATE TABLE IF NOT EXISTS inbound_revision_history (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -341,10 +366,25 @@ func migrateInfraInventory(db *sql.DB) error {
 			return fmt.Errorf("infra inventory schema: %w", err)
 		}
 	}
+	// Additive upgrade for databases created before Phase 10. Legacy rows get an explicit
+	// "legacy" attribution source instead of a fabricated resolved claim.
+	if err := ensureColumns(db, "inbound_digital_twins", []colDef{
+		{name: "identity_key", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "node_attribution", ddl: "TEXT NOT NULL DEFAULT 'resolved'"},
+		{name: "node_attribution_source", ddl: "TEXT NOT NULL DEFAULT 'legacy'"},
+	}); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`UPDATE inbound_digital_twins SET identity_key = panel_id || '|' || inbound_id WHERE identity_key = ''`); err != nil {
+		return fmt.Errorf("backfill twin identity: %w", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_twin_identity ON inbound_digital_twins (identity_key)`); err != nil {
+		return err
+	}
 	return nil
 }
 
-const twinSelectCols = `twin_key,panel_id,node_id,server_name,inbound_id,tag,original_remark,display_name,
+const twinSelectCols = `twin_key,identity_key,panel_id,node_id,node_attribution,node_attribution_source,server_name,inbound_id,tag,original_remark,display_name,
 	enable,direct,listen_addr,listener_port,advertised_port,protocol,transport,security,
 	public_hostnames_json,external_endpoints_json,cert_sni,cert_names_json,cert_alpn_json,has_cert_file,
 	reality_server_names_json,reality_target,transport_host,transport_path,transport_mode,service_name,
@@ -360,7 +400,8 @@ func scanTwinRow(scanner interface{ Scan(...any) error }) (InboundDigitalTwinRec
 	var pubJSON, extJSON, certNamesJSON, alpnJSON, realNamesJSON, warnJSON, relKeysJSON string
 	var firstAt, syncAt, chgAt, updAt int64
 	if err := scanner.Scan(
-		&r.TwinKey, &r.PanelID, &r.NodeID, &r.ServerName, &r.InboundID, &r.Tag, &r.OriginalRemark, &r.DisplayName,
+		&r.TwinKey, &r.IdentityKey, &r.PanelID, &r.NodeID, &r.NodeAttribution, &r.NodeAttributionSource,
+		&r.ServerName, &r.InboundID, &r.Tag, &r.OriginalRemark, &r.DisplayName,
 		&enable, &direct, &r.ListenAddr, &lPort, &aPort, &r.Protocol, &r.Transport, &r.Security,
 		&pubJSON, &extJSON, &r.CertSNI, &certNamesJSON, &alpnJSON, &hasCert,
 		&realNamesJSON, &r.RealityTarget, &r.TransportHost, &r.TransportPath, &r.TransportMode, &r.ServiceName,
@@ -434,15 +475,40 @@ func (s *Store) ReconcileInboundTwinsSnapshot(panelID string, complete bool, obs
 	}
 	_ = rows.Close()
 
+	// Identity index: the panel-scoped inbound identity, not the mutable node label, is
+	// what preserves history across node reassignment. Duplicate legacy identities resolve
+	// deterministically to the most recently synchronized row.
+	identityIndex := map[string]string{}
+	for key, cur := range existing {
+		id := cur.IdentityKey
+		if id == "" {
+			id = InboundIdentityKey(cur.PanelID, cur.InboundID)
+		}
+		if prevKey, ok := identityIndex[id]; ok {
+			if !existing[prevKey].LastSyncedAt.Before(cur.LastSyncedAt) {
+				continue
+			}
+		}
+		identityIndex[id] = key
+	}
+
 	seen := make(map[string]bool, len(observed))
 	out := make([]InboundDigitalTwinRecord, 0, len(observed))
 
 	for _, rec := range observed {
 		rec.PanelID = panelID
 		rec.NodeID = firstNonEmptyStr(rec.NodeID, "master")
+		rec.IdentityKey = InboundIdentityKey(panelID, rec.InboundID)
 		if rec.TwinKey == "" {
 			rec.TwinKey = InboundTwinKey(panelID, rec.NodeID, rec.InboundID)
 		}
+		if _, exists := existing[rec.TwinKey]; !exists {
+			if stableKey, ok := identityIndex[rec.IdentityKey]; ok {
+				rec.TwinKey = stableKey
+			}
+		}
+		rec.NodeAttribution = firstNonEmptyStr(rec.NodeAttribution, NodeAttributionResolved)
+		rec.NodeAttributionSource = firstNonEmptyStr(rec.NodeAttributionSource, "legacy")
 		rec.PresentUpstream = true
 		rec.Stale = false
 		rec.LastSyncedAt = syncedAt
@@ -481,7 +547,8 @@ func (s *Store) ReconcileInboundTwinsSnapshot(panelID string, complete bool, obs
 			if len(rec.RelatedRecordKeys) == 0 {
 				rec.RelatedRecordKeys = prev.RelatedRecordKeys
 			}
-			changed := prev.ConfigRevision != rec.ConfigRevision || !prev.PresentUpstream
+			nodeChanged := prev.NodeID != rec.NodeID || prev.NodeAttribution != rec.NodeAttribution
+			changed := prev.ConfigRevision != rec.ConfigRevision || !prev.PresentUpstream || nodeChanged
 			if changed {
 				rec.RevisionNumber = prev.RevisionNumber + 1
 				if rec.RevisionNumber <= 1 {
@@ -489,6 +556,14 @@ func (s *Store) ReconcileInboundTwinsSnapshot(panelID string, complete bool, obs
 				}
 				rec.LastChangedAt = syncedAt
 				kind, fields := diffTwinSummaries(prev, rec)
+				if nodeChanged {
+					kind = "node_reassigned"
+					fields = append(fields, "node_id")
+					if prev.NodeAttribution != rec.NodeAttribution {
+						fields = append(fields, "node_attribution")
+					}
+					fields = dedupeSortedStrings(fields)
+				}
 				prevJSON, _ := json.Marshal(prev.Summary())
 				curJSON, _ := json.Marshal(rec.Summary())
 				if err := insertInboundRevisionTx(tx, InboundRevisionRecord{
@@ -580,6 +655,20 @@ func (s *Store) MarkPanelTwinsStale(panelID string, at time.Time) error {
 	return err
 }
 
+func dedupeSortedStrings(xs []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(xs))
+	for _, x := range xs {
+		if x == "" || seen[x] {
+			continue
+		}
+		seen[x] = true
+		out = append(out, x)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func upsertInboundTwinTx(tx *sql.Tx, r InboundDigitalTwinRecord) error {
 	pubJSON, _ := json.Marshal(r.PublicHostnames)
 	extJSON, _ := json.Marshal(r.ExternalEndpoints)
@@ -590,7 +679,7 @@ func upsertInboundTwinTx(tx *sql.Tx, r InboundDigitalTwinRecord) error {
 	relJSON, _ := json.Marshal(r.RelatedRecordKeys)
 
 	_, err := tx.Exec(`INSERT INTO inbound_digital_twins (
-		twin_key,panel_id,node_id,server_name,inbound_id,tag,original_remark,display_name,
+		twin_key,identity_key,panel_id,node_id,node_attribution,node_attribution_source,server_name,inbound_id,tag,original_remark,display_name,
 		enable,direct,listen_addr,listener_port,advertised_port,protocol,transport,security,
 		public_hostnames_json,external_endpoints_json,cert_sni,cert_names_json,cert_alpn_json,has_cert_file,
 		reality_server_names_json,reality_target,transport_host,transport_path,transport_mode,service_name,
@@ -598,8 +687,12 @@ func upsertInboundTwinTx(tx *sql.Tx, r InboundDigitalTwinRecord) error {
 		metadata_incomplete,parse_warnings_json,client_count,active_client_count,client_count_known,
 		up_bytes,down_bytes,total_bytes_limit,expiry_time_unix,traffic_counters_known,related_record_keys_json,
 		first_seen_at,last_synced_at,last_changed_at,updated_at
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(twin_key) DO UPDATE SET
+			identity_key=excluded.identity_key,
+			node_id=excluded.node_id,
+			node_attribution=excluded.node_attribution,
+			node_attribution_source=excluded.node_attribution_source,
 			server_name=excluded.server_name,
 			tag=excluded.tag,
 			original_remark=excluded.original_remark,
@@ -645,11 +738,12 @@ func upsertInboundTwinTx(tx *sql.Tx, r InboundDigitalTwinRecord) error {
 			last_synced_at=excluded.last_synced_at,
 			last_changed_at=excluded.last_changed_at,
 			updated_at=excluded.updated_at`,
-		r.TwinKey, r.PanelID, r.NodeID, r.ServerName, r.InboundID, r.Tag, r.OriginalRemark, r.DisplayName,
+		r.TwinKey, r.IdentityKey, r.PanelID, r.NodeID, r.NodeAttribution, r.NodeAttributionSource,
+		r.ServerName, r.InboundID, r.Tag, r.OriginalRemark, r.DisplayName,
 		boolInt(r.Enable), boolInt(r.Direct), r.ListenAddr, r.ListenerPort, r.AdvertisedPort, r.Protocol, r.Transport, r.Security,
 		string(pubJSON), string(extJSON), r.CertSNI, string(certJSON), string(alpnJSON), boolInt(r.HasCertFile),
 		string(realJSON), r.RealityTarget, r.TransportHost, r.TransportPath, r.TransportMode, r.ServiceName,
-		boolInt(r.SniffingEnabled), firstNonEmptyStr(r.ObjectiveClass, "speed"), r.ConfigRevision, r.RevisionNumber, boolInt(r.PresentUpstream), boolInt(r.Stale),
+		boolInt(r.SniffingEnabled), firstNonEmptyStr(r.ObjectiveClass, "unknown"), r.ConfigRevision, r.RevisionNumber, boolInt(r.PresentUpstream), boolInt(r.Stale),
 		boolInt(r.MetadataIncomplete), string(warnJSON), r.ClientCount, r.ActiveClientCount, boolInt(r.ClientCountKnown),
 		r.UpBytes, r.DownBytes, r.TotalBytesLimit, r.ExpiryTimeUnix, boolInt(r.TrafficCountersKnown), string(relJSON),
 		unixOrZero(r.FirstSeenAt), unixOrZero(r.LastSyncedAt), unixOrZero(r.LastChangedAt), unixOrZero(r.UpdatedAt),

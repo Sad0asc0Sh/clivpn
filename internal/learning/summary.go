@@ -7,14 +7,28 @@ import (
 	"clivpn/internal/storage"
 )
 
+// Capacity evidence states distinguish "no limit configured", "no history",
+// "read failed", and "available".
+const (
+	CapacityAvailable      = "available"
+	CapacityLimitUnknown   = "limit_unknown"
+	CapacityHistoryMissing = "history_missing"
+	CapacityUnreadable     = "unreadable"
+)
+
 // SummaryOptions supplies the non-persisted series used to enrich decision memory.
 type SummaryOptions struct {
-	Windows        []Window
-	Faults         []FaultEvent
-	Capacity       []CapacityPoint
-	CapacityMetric string
-	CapacityLimit  float64
-	Now            time.Time
+	// Windows are resource-level observations (one inbound identity per window).
+	Windows []Window
+	// AggregateWindows are explicitly aggregated per ISP; composition changes are
+	// reported separately from configuration revisions.
+	AggregateWindows []Window
+	Faults           []FaultEvent
+	Capacity         []CapacityPoint
+	CapacityMetric   string
+	CapacityLimit    float64
+	CapacityState    string
+	Now              time.Time
 }
 
 // Summary is the complete deterministic learning view: decision effectiveness,
@@ -65,7 +79,10 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 	// Trends per ISP/objective cohort. Mixed cohorts are never merged into one series.
 	groups := map[string][]Window{}
 	for _, w := range opts.Windows {
-		k := w.ISPFamily + "|" + w.Objective
+		k := w.ResourceKey
+		if k == "" {
+			k = w.ISPFamily + "|" + w.Objective
+		}
 		groups[k] = append(groups[k], w)
 	}
 	keys := make([]string, 0, len(groups))
@@ -90,7 +107,20 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 			sum.Shifts = append(sum.Shifts, sh)
 		}
 	}
-	if len(opts.Windows) == 0 {
+	if len(opts.AggregateWindows) > 0 {
+		rep := AnalyzeWindowSeries(opts.AggregateWindows, TrendOptions{Now: now})
+		rep.ResourceKey = "aggregate"
+		sum.Trends = append(sum.Trends, rep)
+		for _, sh := range rep.Shifts {
+			key := sh.Kind + "|" + sh.Before + "|" + sh.After + "|" + sh.At.String()
+			if seenShift[key] || len(sum.Shifts) >= 12 {
+				continue
+			}
+			seenShift[key] = true
+			sum.Shifts = append(sum.Shifts, sh)
+		}
+	}
+	if len(opts.Windows) == 0 && len(opts.AggregateWindows) == 0 {
 		sum.MissingEvidence = append(sum.MissingEvidence, "measurement_windows_empty")
 	}
 
@@ -99,14 +129,23 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 		sum.Recurring = sum.Recurring[:12]
 	}
 
-	if len(opts.Capacity) > 0 {
-		f := ForecastCapacity(opts.Capacity, CapacityOptions{
-			Metric:        opts.CapacityMetric,
-			AbsoluteLimit: opts.CapacityLimit,
-		})
-		sum.Forecasts = append(sum.Forecasts, f)
-	} else {
+	switch opts.CapacityState {
+	case CapacityUnreadable:
+		sum.MissingEvidence = append(sum.MissingEvidence, "capacity_history_unreadable")
+	case CapacityLimitUnknown:
+		sum.MissingEvidence = append(sum.MissingEvidence, "capacity_limit_unknown")
+	case CapacityHistoryMissing:
 		sum.MissingEvidence = append(sum.MissingEvidence, "capacity_history_empty")
+	default:
+		if len(opts.Capacity) > 0 {
+			f := ForecastCapacity(opts.Capacity, CapacityOptions{
+				Metric:        opts.CapacityMetric,
+				AbsoluteLimit: opts.CapacityLimit,
+			})
+			sum.Forecasts = append(sum.Forecasts, f)
+		} else {
+			sum.MissingEvidence = append(sum.MissingEvidence, "capacity_history_empty")
+		}
 	}
 
 	if sum.Stats.Pending > 0 {

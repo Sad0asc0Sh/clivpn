@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,10 @@ Subcommands:
   inbound --node NODE --id ID       Inspect one inbound digital twin, edges, and revision history
   graph                             Inspect infrastructure dependency edges (Zone -> DNS -> Endpoint -> Inbound -> Listener -> Node)
   unmatched                         Inspect unmatched DNS records, unmatched inbounds, and ambiguous associations
+  diagnose                          Explain why each record/inbound remains unmatched or uncertain
+  associate --record KEY --twin KEY  Record an operator-reviewed explicit record-to-inbound association
+  associations                      List operator-reviewed associations
+  unassociate --id ID               Remove one operator-reviewed association
 
 Examples:
   clivpn inventory status [--config PATH] [--json]
@@ -47,6 +52,11 @@ var inventoryValueFlags = map[string]bool{
 	"scope":       true,
 	"entity-type": true,
 	"limit":       true,
+	"record":      true,
+	"twin":        true,
+	"service":     true,
+	"reviewed-by": true,
+	"reason":      true,
 }
 
 func runInventoryCLI(out io.Writer, args []string) error {
@@ -71,6 +81,14 @@ func runInventoryCLI(out io.Writer, args []string) error {
 		return runInventoryGraphCLI(out, rest)
 	case "unmatched":
 		return runInventoryUnmatchedCLI(out, rest)
+	case "diagnose":
+		return runInventoryDiagnoseCLI(out, rest)
+	case "associate":
+		return runInventoryAssociateCLI(out, rest)
+	case "associations":
+		return runInventoryAssociationsCLI(out, rest)
+	case "unassociate":
+		return runInventoryUnassociateCLI(out, rest)
 	default:
 		return fmt.Errorf("unknown inventory subcommand %q\n%s", sub, inventoryCLIUsage)
 	}
@@ -479,6 +497,165 @@ func runInventoryUnmatchedCLI(out io.Writer, args []string) error {
 		fmt.Fprintf(out, "  [%s] %s -> %s evidence=%s reason=%s status=%s\n",
 			e.EdgeKind, e.SourceLabel, e.TargetLabel, e.EvidenceSource, e.MatchReason, e.VerificationStatus)
 	}
+	return nil
+}
+
+func runInventoryDiagnoseCLI(out io.Writer, args []string) error {
+	fs := flag.NewFlagSet("inventory diagnose", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cfgPath := fs.String("config", "", "config path")
+	zone := fs.String("zone", "", "zone filter")
+	nodeID := fs.String("node", "", "node filter")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	usageText := "Usage: clivpn inventory diagnose [--zone ZONE] [--node NODE] [--config PATH] [--json]\n"
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, inventoryValueFlags), out, usageText); err != nil {
+		return err
+	} else if shown {
+		return nil
+	}
+	_, store, err := loadAIOConfigAndStore(*cfgPath)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	rep, err := automation.BuildInfraInventoryReport(store, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	zFilter := strings.ToLower(strings.TrimSpace(*zone))
+	nFilter := strings.TrimSpace(*nodeID)
+	diags := make([]automation.InventoryDiagnostic, 0, len(rep.Diagnostics))
+	for _, d := range rep.Diagnostics {
+		if zFilter != "" && !strings.Contains(strings.ToLower(d.EntityRef), zFilter) {
+			continue
+		}
+		if nFilter != "" && !strings.Contains(d.EntityRef, nFilter) {
+			continue
+		}
+		diags = append(diags, d)
+	}
+	if *jsonOut {
+		return writeJSONOut(out, diags)
+	}
+	if len(diags) == 0 {
+		fmt.Fprintln(out, "No inventory diagnostics: every observed resource is resolved, or discovery has not run yet.")
+		return nil
+	}
+	counts := map[string]int{}
+	for _, d := range diags {
+		counts[d.Reason]++
+	}
+	fmt.Fprintf(out, "Inventory Diagnostics (%d):\n", len(diags))
+	for _, d := range diags {
+		fmt.Fprintf(out, "  [%s] %s reason=%s confidence=%s %s\n",
+			d.EntityType, d.EntityRef, invOrDash(d.Reason), invOrDash(d.Confidence), d.Detail)
+	}
+	fmt.Fprintln(out, "Reason counts:")
+	reasons := make([]string, 0, len(counts))
+	for reason := range counts {
+		reasons = append(reasons, reason)
+	}
+	sort.Strings(reasons)
+	for _, reason := range reasons {
+		fmt.Fprintf(out, "  %-40s %d\n", reason, counts[reason])
+	}
+	return nil
+}
+
+func runInventoryAssociateCLI(out io.Writer, args []string) error {
+	fs := flag.NewFlagSet("inventory associate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cfgPath := fs.String("config", "", "config path")
+	record := fs.String("record", "", "discovered DNS record inventory key")
+	twin := fs.String("twin", "", "inbound twin key")
+	service := fs.String("service", "", "optional service endpoint ID")
+	reviewedBy := fs.String("reviewed-by", "", "operator who reviewed the association")
+	reason := fs.String("reason", "", "review reason")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	usageText := "Usage: clivpn inventory associate --record KEY --twin KEY [--service ID] [--reviewed-by NAME] [--reason R] [--config PATH] [--json]\n"
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, inventoryValueFlags), out, usageText); err != nil {
+		return err
+	} else if shown {
+		return nil
+	}
+	_, store, err := loadAIOConfigAndStore(*cfgPath)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	assoc, err := store.UpsertInventoryAssociation(storage.InventoryAssociation{
+		DNSRecordKey: *record, TwinKey: *twin, ServiceID: *service,
+		Reason: *reason, ReviewedBy: *reviewedBy,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeJSONOut(out, assoc)
+	}
+	fmt.Fprintf(out, "association saved: %s (record=%s twin=%s service=%s)\n",
+		assoc.AssociationID, assoc.DNSRecordKey, assoc.TwinKey, invOrDash(assoc.ServiceID))
+	return nil
+}
+
+func runInventoryAssociationsCLI(out io.Writer, args []string) error {
+	fs := flag.NewFlagSet("inventory associations", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cfgPath := fs.String("config", "", "config path")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	usageText := "Usage: clivpn inventory associations [--config PATH] [--json]\n"
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, inventoryValueFlags), out, usageText); err != nil {
+		return err
+	} else if shown {
+		return nil
+	}
+	_, store, err := loadAIOConfigAndStore(*cfgPath)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	list, err := store.ListInventoryAssociations()
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeJSONOut(out, list)
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(out, "No operator-reviewed inventory associations recorded.")
+		return nil
+	}
+	for _, a := range list {
+		fmt.Fprintf(out, "%s | record=%s | twin=%s | service=%s | reviewed_by=%s | %s\n",
+			a.AssociationID, a.DNSRecordKey, a.TwinKey, invOrDash(a.ServiceID), invOrDash(a.ReviewedBy), a.Reason)
+	}
+	return nil
+}
+
+func runInventoryUnassociateCLI(out io.Writer, args []string) error {
+	fs := flag.NewFlagSet("inventory unassociate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cfgPath := fs.String("config", "", "config path")
+	id := fs.String("id", "", "association ID")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	usageText := "Usage: clivpn inventory unassociate --id ID [--config PATH] [--json]\n"
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, inventoryValueFlags), out, usageText); err != nil {
+		return err
+	} else if shown {
+		return nil
+	}
+	_, store, err := loadAIOConfigAndStore(*cfgPath)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	if err := store.DeleteInventoryAssociation(*id); err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeJSONOut(out, map[string]any{"deleted": *id})
+	}
+	fmt.Fprintf(out, "association removed: %s\n", *id)
 	return nil
 }
 

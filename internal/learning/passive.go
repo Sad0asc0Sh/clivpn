@@ -2,43 +2,103 @@ package learning
 
 import (
 	"fmt"
+	"sort"
 	"time"
 
 	"clivpn/internal/storage"
 )
 
-// WindowsFromPassive aggregates persisted 5-minute passive telemetry rows into comparable
-// learning windows per (window start, ISP). It never coerces a missing counter into a
-// measured zero: retransmission is only set when packet counters exist.
+// RevisionLookup resolves the configuration revision that was valid for a target at a
+// measurement time. trustworthy=false means no measurement-time evidence exists; callers
+// must record "unknown" instead of applying a current revision backwards.
+type RevisionLookup func(nodeID string, inboundID int, at time.Time) (revision string, trustworthy bool)
+
+// NewRevisionResolver builds a measurement-time revision lookup from the persisted
+// inbound revision history. The current configuration revision is never used as a
+// substitute for history.
+func NewRevisionResolver(store *storage.Store, twins []storage.InboundDigitalTwinRecord, historyLimit int) RevisionLookup {
+	if store == nil {
+		return nil
+	}
+	if historyLimit <= 0 || historyLimit > 1000 {
+		historyLimit = 200
+	}
+	keysByTarget := map[string][]string{}
+	for _, tw := range twins {
+		k := fmt.Sprintf("%s|%d", tw.NodeID, tw.InboundID)
+		keysByTarget[k] = append(keysByTarget[k], tw.TwinKey)
+	}
+	cache := map[string][]storage.InboundRevisionRecord{}
+	history := func(twinKey string) []storage.InboundRevisionRecord {
+		if h, ok := cache[twinKey]; ok {
+			return h
+		}
+		h, err := store.ListInboundRevisionHistory(twinKey, historyLimit)
+		if err != nil {
+			h = nil
+		}
+		cache[twinKey] = h
+		return h
+	}
+	return func(nodeID string, inboundID int, at time.Time) (string, bool) {
+		keys := keysByTarget[fmt.Sprintf("%s|%d", nodeID, inboundID)]
+		var best storage.InboundRevisionRecord
+		for _, key := range keys {
+			for _, r := range history(key) {
+				if r.ObservedAt.IsZero() || r.ObservedAt.After(at) || r.ConfigRevision == "" {
+					continue
+				}
+				if best.ObservedAt.IsZero() || r.ObservedAt.After(best.ObservedAt) {
+					best = r
+				}
+			}
+		}
+		if best.ConfigRevision == "" {
+			return "", false
+		}
+		return best.ConfigRevision, true
+	}
+}
+
+// WindowsFromPassive builds resource-level windows: one per (window start, ISP, node,
+// inbound). It never combines distinct inbound identities and never attaches a current
+// configuration revision to historical telemetry. Missing counters stay missing.
 //
-// revisionByTarget optionally maps "nodeID|inboundID" to the current configuration
-// revision so trend analysis can detect revision changes. Rows spanning several
-// revisions are marked "mixed" instead of pretending one revision applied.
-func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisionByTarget map[string]string) []Window {
+// Selection is deterministic: windows are sorted and the newest maxPassiveWindows are
+// kept, then returned in ascending time order.
+func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisions RevisionLookup) []Window {
+	const maxPassiveWindows = 500
 	type agg struct {
-		w         Window
-		dataPkt   int
-		retrans   int
-		upData    int
-		upRetr    int
-		revisions map[string]bool
+		w       Window
+		dataPkt int
+		retrans int
+		upData  int
+		upRetr  int
 	}
 	groups := map[string]*agg{}
 	for _, r := range rows {
-		k := fmt.Sprintf("%d|%s", r.WindowStart.Unix(), r.ISP)
+		k := fmt.Sprintf("%d|%s|%s|%d", r.WindowStart.Unix(), r.ISP, r.NodeID, r.InboundID)
 		a := groups[k]
 		if a == nil {
-			a = &agg{
-				w: Window{
-					Start:      r.WindowStart,
-					End:        r.WindowStart.Add(5 * time.Minute),
-					ASN:        r.ASN,
-					ISPFamily:  r.ISP,
-					Objective:  "speed",
-					WorkloadID: "passive-telemetry",
-					Sources:    1,
-				},
-				revisions: map[string]bool{},
+			a = &agg{w: Window{
+				Start:           r.WindowStart,
+				End:             r.WindowStart.Add(5 * time.Minute),
+				ASN:             r.ASN,
+				ISPFamily:       r.ISP,
+				ResourceKey:     fmt.Sprintf("%s|%d", r.NodeID, r.InboundID),
+				NodeID:          r.NodeID,
+				InboundID:       r.InboundID,
+				InboundCount:    1,
+				WorkloadID:      "passive-telemetry",
+				ObjectiveSource: "unknown",
+				RevisionSource:  RevisionSourceUnknown,
+				Sources:         1,
+			}}
+			if revisions != nil {
+				if rev, ok := revisions(r.NodeID, r.InboundID, r.WindowStart); ok {
+					a.w.ConfigRevision = rev
+					a.w.RevisionSource = RevisionSourceHistory
+				}
 			}
 			groups[k] = a
 		}
@@ -53,9 +113,6 @@ func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisionByTarget map[
 		a.retrans += r.RetransPkts
 		a.upData += r.UpDataPkts
 		a.upRetr += r.UpRetransPkts
-		if rev := revisionByTarget[fmt.Sprintf("%s|%d", r.NodeID, r.InboundID)]; rev != "" {
-			a.revisions[rev] = true
-		}
 	}
 	out := make([]Window, 0, len(groups))
 	for _, a := range groups {
@@ -69,19 +126,104 @@ func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisionByTarget map[
 				a.w.RetransmissionRate = up
 			}
 		}
-		switch len(a.revisions) {
-		case 1:
+		out = append(out, a.w)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Start.Equal(out[j].Start) {
+			return out[i].Start.After(out[j].Start)
+		}
+		if out[i].ISPFamily != out[j].ISPFamily {
+			return out[i].ISPFamily < out[j].ISPFamily
+		}
+		if out[i].NodeID != out[j].NodeID {
+			return out[i].NodeID < out[j].NodeID
+		}
+		return out[i].InboundID < out[j].InboundID
+	})
+	if len(out) > maxPassiveWindows {
+		out = out[:maxPassiveWindows]
+	}
+	SortWindows(out)
+	return out
+}
+
+// AggregateWindows explicitly aggregates resource-level windows per (start, ISP) for
+// composition analysis. Aggregates keep InboundCount so a composition change is never
+// mistaken for configuration drift, and they carry a revision only when every contributor
+// shares the same measurement-time revision.
+func AggregateWindows(resourceWindows []Window) []Window {
+	type agg struct {
+		w          Window
+		retransN   int
+		revisions  map[string]bool
+		objectives map[string]bool
+	}
+	groups := map[string]*agg{}
+	for _, rw := range resourceWindows {
+		k := fmt.Sprintf("%d|%s", rw.Start.Unix(), rw.ISPFamily)
+		a := groups[k]
+		if a == nil {
+			a = &agg{
+				w: Window{
+					Start: rw.Start, End: rw.End, ASN: rw.ASN, ISPFamily: rw.ISPFamily,
+					ResourceKey: "aggregate|" + rw.ISPFamily, WorkloadID: "passive-telemetry",
+					// Aggregate independence is not established; a comparison requiring
+					// independent windows must reject aggregates rather than overcount.
+					InboundCount: 0, Sources: rw.Sources, IndependentWindows: 0,
+					ObjectiveSource: "unknown", RevisionSource: RevisionSourceUnknown,
+				},
+				revisions:  map[string]bool{},
+				objectives: map[string]bool{},
+			}
+			groups[k] = a
+		}
+		a.w.InboundCount++
+		a.w.Attempts += rw.Attempts
+		a.w.Successes += rw.Successes
+		a.w.DownloadMbps += rw.DownloadMbps
+		a.w.UploadMbps += rw.UploadMbps
+		if rw.P95RTTMs > a.w.P95RTTMs {
+			a.w.P95RTTMs = rw.P95RTTMs
+		}
+		a.retransN++
+		a.w.RetransmissionRate += rw.RetransmissionRate
+		if rw.ConfigRevision != "" && rw.RevisionSource == RevisionSourceHistory {
+			a.revisions[rw.ConfigRevision] = true
+		} else {
+			a.revisions[""] = true
+		}
+		if rw.Objective != "" {
+			a.objectives[rw.Objective] = true
+		} else {
+			a.objectives[""] = true
+		}
+		if rw.Sources > a.w.Sources {
+			a.w.Sources = rw.Sources
+		}
+	}
+	out := make([]Window, 0, len(groups))
+	for _, a := range groups {
+		if a.retransN > 0 {
+			a.w.RetransmissionRate /= float64(a.retransN)
+		}
+		switch {
+		case len(a.revisions) == 1 && !a.revisions[""]:
 			for rev := range a.revisions {
 				a.w.ConfigRevision = rev
 			}
-		case 0:
+			a.w.RevisionSource = RevisionSourceHistory
+		case len(a.revisions) > 1:
+			a.w.RevisionSource = RevisionSourceMixedComposition
 		default:
-			a.w.ConfigRevision = "mixed"
+			a.w.RevisionSource = RevisionSourceUnknown
+		}
+		if len(a.objectives) == 1 && !a.objectives[""] {
+			for obj := range a.objectives {
+				a.w.Objective = obj
+			}
+			a.w.ObjectiveSource = "history"
 		}
 		out = append(out, a.w)
-		if len(out) >= 500 {
-			break
-		}
 	}
 	SortWindows(out)
 	return out

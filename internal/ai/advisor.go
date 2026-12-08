@@ -192,6 +192,12 @@ type WorkflowHealthSummary struct {
 	Published        int  `json:"published"`
 	CallbackVerified bool `json:"callback_verified"`
 	PendingOutbox    int  `json:"pending_outbox"`
+	// Actual observed execution outcomes, never only a total.
+	ExecutionsTotal     int `json:"executions_total"`
+	ExecutionsSucceeded int `json:"executions_succeeded"`
+	ExecutionsFailed    int `json:"executions_failed"`
+	ExecutionsRunning   int `json:"executions_running"`
+	OutboxDeadLetter    int `json:"outbox_dead_letter"`
 }
 
 // NodeResourcePressureDigest captures non-secret host saturation & capacity headroom.

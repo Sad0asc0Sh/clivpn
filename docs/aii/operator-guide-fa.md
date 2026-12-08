@@ -109,7 +109,7 @@ clivpn automation status
 | `dns_manager` | `enabled`, `provider`, `allowed_zones`, `managed_record_owner`, `api_token*`, `verify_timeout_seconds` | محدوده DNS و مالکیت رکورد |
 | `n8n` | `enabled`, `base_url`, `signing_secret*`, `auth_bearer_token*`, `allowed_workflows`, `callback_listen`, `callback_external_url`, `management` | هماهنگی n8n؛ تماس‌های برگشتی امضاشده الزامی است |
 | `remediation` | `auto_apply` (باید `false` بماند), `reality_targets`, `port_candidates`, `snapshot_key_path`, `lock_lease_seconds` | تغییرهای پنل با تایید انسان |
-| `optimizer` | `enabled`, `mode`, `auto_apply` (باید `false`), `policy`, `ranking` | ارزیابی آفلاین Speed/Gaming |
+| `optimizer` | `enabled`, `mode`, `auto_apply` (باید `false`), `policy`, `ranking`, `objective_overrides` | ارزیابی آفلاین Speed/Gaming؛ `objective_overrides` نگاشت صریح نام inbound به `speed` یا `gaming` است (حداکثر ۱۰۰ مورد) |
 | `benchmark` | `scheduler`, `endpoint`, `agents` | اندازه‌گیری فعال و عامل‌های میدانی |
 | `capability` | `enabled`, `discovery_mode` (همیشه `read_only`) | کشف خواندنی قابلیت‌ها |
 | `lab` | `enabled`, `mode` (همیشه `isolated`), `allow_production_access` (همیشه `false`) | آزمایشگاه ایزوله |
@@ -132,7 +132,7 @@ clivpn incidents list         # حوادث
 clivpn incidents show <ID>    # جزئیات حادثه
 clivpn incidents report <ID>  # گزارش مشورتی AI
 clivpn incidents supervise <ID>  # تشخیص ساختاریافته + ارزیابی سیاست
-clivpn inventory status|sync|drift|inbounds|graph|unmatched
+clivpn inventory status|sync|drift|inbounds|graph|unmatched|diagnose|associate|associations|unassociate
 clivpn dns discover|inventory|status|endpoints|records|verify
 clivpn automation status|mode|pause|resume|emergency-stop|protect-inbound|freeze|approve|reject|rollback
 clivpn remediate plan|apply|rollback|history|status|reconcile

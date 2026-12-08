@@ -196,19 +196,48 @@ func AnalyzeWindowSeries(windows []Window, opts TrendOptions) TrendReport {
 	}
 	SortWindows(windows)
 
-	// Split at configuration revision changes: a trend across a revision change is invalid.
+	// Split only on changes that are comparable-breaking and evidenced. A change in the
+	// set of contributing inbounds is a composition change, not configuration drift, and a
+	// mixed/unknown revision is never reported as a confirmed revision change.
 	start := 0
 	for i := 1; i < len(windows); i++ {
-		if windows[i].ConfigRevision != windows[i-1].ConfigRevision {
+		prev, cur := windows[i-1], windows[i]
+		switch {
+		case prev.ISPFamily != cur.ISPFamily || prev.Objective != cur.Objective || prev.WorkloadID != cur.WorkloadID:
+			rep.Shifts = append(rep.Shifts, InfrastructureShift{
+				Kind:        "measurement_scope_changed",
+				Before:      prev.ISPFamily + "/" + prev.Objective + "/" + prev.WorkloadID,
+				After:       cur.ISPFamily + "/" + cur.Objective + "/" + cur.WorkloadID,
+				At:          cur.Start,
+				Description: "measurement context changed; windows are not comparable",
+			})
+			start = i
+			rep.Segments++
+		case prev.InboundCount != cur.InboundCount:
+			rep.Shifts = append(rep.Shifts, InfrastructureShift{
+				Kind:        "sample_composition_changed",
+				Before:      fmt.Sprintf("%d_inbounds", prev.InboundCount),
+				After:       fmt.Sprintf("%d_inbounds", cur.InboundCount),
+				At:          cur.Start,
+				Description: "participating inbound composition changed; this is not a configuration revision change",
+			})
+			start = i
+			rep.Segments++
+		case prev.RevisionSource == RevisionSourceMixedComposition || cur.RevisionSource == RevisionSourceMixedComposition:
+			rep.Uncertainty = append(rep.Uncertainty, "mixed configuration revision present; not interpreted as confirmed drift")
+		case prev.RevisionSource == RevisionSourceHistory && cur.RevisionSource == RevisionSourceHistory &&
+			prev.ConfigRevision != "" && cur.ConfigRevision != "" && prev.ConfigRevision != cur.ConfigRevision:
 			rep.Shifts = append(rep.Shifts, InfrastructureShift{
 				Kind:        "config_revision_changed",
-				Before:      windows[i-1].ConfigRevision,
-				After:       windows[i].ConfigRevision,
-				At:          windows[i].Start,
+				Before:      prev.ConfigRevision,
+				After:       cur.ConfigRevision,
+				At:          cur.Start,
 				Description: "configuration revision changed; windows before and after are not comparable",
 			})
 			start = i
 			rep.Segments++
+		case prev.ConfigRevision != cur.ConfigRevision:
+			rep.Uncertainty = append(rep.Uncertainty, "configuration revision unresolved for part of the series; not interpreted as drift")
 		}
 	}
 	segment := windows[start:]
@@ -438,12 +467,17 @@ func DetectInfrastructureShift(windows []Window) []InfrastructureShift {
 	}
 	for i := 1; i < len(windows); i++ {
 		prev, cur := windows[i-1], windows[i]
-		if prev.ConfigRevision != cur.ConfigRevision {
-			add(InfrastructureShift{Kind: "config_revision_changed", Before: prev.ConfigRevision, After: cur.ConfigRevision, At: cur.Start, Description: "configuration revision changed; cause unknown"})
-		}
 		if prev.ISPFamily != cur.ISPFamily || prev.Objective != cur.Objective || prev.WorkloadID != cur.WorkloadID {
 			add(InfrastructureShift{Kind: "measurement_scope_changed", Before: prev.ISPFamily + "/" + prev.Objective + "/" + prev.WorkloadID, After: cur.ISPFamily + "/" + cur.Objective + "/" + cur.WorkloadID, At: cur.Start, Description: "measurement context changed; windows are not comparable"})
 			continue
+		}
+		if prev.InboundCount != cur.InboundCount {
+			add(InfrastructureShift{Kind: "sample_composition_changed", Before: fmt.Sprintf("%d_inbounds", prev.InboundCount), After: fmt.Sprintf("%d_inbounds", cur.InboundCount), At: cur.Start, Description: "participating inbound composition changed; not configuration drift"})
+			continue
+		}
+		if prev.RevisionSource == RevisionSourceHistory && cur.RevisionSource == RevisionSourceHistory &&
+			prev.ConfigRevision != "" && cur.ConfigRevision != "" && prev.ConfigRevision != cur.ConfigRevision {
+			add(InfrastructureShift{Kind: "config_revision_changed", Before: prev.ConfigRevision, After: cur.ConfigRevision, At: cur.Start, Description: "configuration revision changed; cause unknown"})
 		}
 		ps, cs := prev.SuccessRate(), cur.SuccessRate()
 		if ps >= 0 && cs >= 0 && math.Abs(cs-ps) >= 0.10 {

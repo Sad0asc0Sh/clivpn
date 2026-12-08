@@ -24,6 +24,7 @@ import (
 	"clivpn/internal/automation"
 	"clivpn/internal/benchmark"
 	"clivpn/internal/benchmark/evidence"
+	"clivpn/internal/benchmark/perf"
 	"clivpn/internal/benchmark/scheduler"
 	"clivpn/internal/capability"
 	"clivpn/internal/collector"
@@ -661,10 +662,13 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			if learnBusy.CompareAndSwap(false, true) {
 				go func() {
 					defer learnBusy.Store(false)
-					if _, lerr := learning.SyncDecisionMemory(store, cfg.Objective(), time.Now().UTC()); lerr != nil {
+					now := time.Now().UTC()
+					if _, lerr := learning.SyncDecisionMemory(store, cfg.Objective(), now); lerr != nil {
 						fmt.Fprintf(os.Stderr, "decision memory sync: %s\n", orchestration.RedactString(lerr.Error()))
 					}
 					_ = store.PruneDecisionMemory(5000)
+					recordCapacityHistory(store, now)
+					_ = store.PruneCapacityHistory(now.Add(-30 * 24 * time.Hour))
 				}()
 			}
 		case <-digestCheckTick.C:
@@ -1085,6 +1089,43 @@ func toStorageEvents(es []collector.ProbeEvent) []storage.ProbeEvent {
 
 // BuildAIInput assembles the anonymized aggregated snapshot for the AI advisor
 // using the unified automation snapshot builder and active objective setting.
+// recordCapacityHistory persists measured host capacity so learning can forecast from a
+// real management-plane baseline. Unmeasured metrics stay NULL (never zero).
+func recordCapacityHistory(store *storage.Store, now time.Time) {
+	rep, err := perf.BuildClusterPerformanceReport(store, perf.DefaultOptions(), now)
+	if err != nil {
+		return
+	}
+	var samples []storage.NodeCapacitySample
+	for _, nc := range rep.NodeCapacities {
+		sm := storage.NodeCapacitySample{NodeID: nc.NodeID, ObservedAt: now, Severity: nc.Severity}
+		if nc.CPUUtilization.State == perf.StateMeasured && nc.CPUUtilization.Value != nil {
+			v := *nc.CPUUtilization.Value
+			sm.CPUUtilPct = &v
+		}
+		if nc.MemoryPressure.State == perf.StateMeasured && nc.MemoryPressure.Value != nil {
+			v := *nc.MemoryPressure.Value
+			sm.MemoryPressurePct = &v
+		}
+		if nc.NetworkUtilization.State == perf.StateMeasured && nc.NetworkUtilization.Value != nil {
+			v := *nc.NetworkUtilization.Value
+			sm.NetUtilPct = &v
+		}
+		if nc.NetworkThroughputMbps.State == perf.StateMeasured && nc.NetworkThroughputMbps.Value != nil {
+			v := *nc.NetworkThroughputMbps.Value
+			sm.NetThroughputMbps = &v
+		}
+		if nc.AvailableCapacity.State == perf.StateMeasured && nc.AvailableCapacity.Value != nil {
+			v := *nc.AvailableCapacity.Value * 100
+			sm.AvailableCapacityPct = &v
+		}
+		if sm.CPUUtilPct != nil || sm.MemoryPressurePct != nil || sm.NetThroughputMbps != nil || sm.AvailableCapacityPct != nil {
+			samples = append(samples, sm)
+		}
+	}
+	_ = store.RecordNodeCapacitySamples(samples)
+}
+
 func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
 	obj := ""
 	if store != nil {
