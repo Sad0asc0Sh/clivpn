@@ -342,8 +342,13 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time)
 
 	// Fleet health breakdown (online/registered/stale/incompatible/upgrading/rollback/action_required).
 	if nodes, err := store.Nodes(); err == nil {
-		fh := &ai.FleetHealthSummary{Total: len(nodes)}
+		fh := &ai.FleetHealthSummary{Total: len(nodes), VersionDistribution: map[string]int{}}
 		for _, n := range nodes {
+			if ver := strings.TrimSpace(n.AgentVersion); ver == "" {
+				fh.VersionUnknown++
+			} else {
+				fh.VersionDistribution[ver]++
+			}
 			st := n.Status
 			if st == "" {
 				if n.Online && now.Sub(n.LastHeartbeat) < storage.NodeStaleThreshold {
@@ -372,6 +377,7 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time)
 				fh.Registered++
 			}
 		}
+		fh.MixedVersions = len(fh.VersionDistribution) > 1
 		in.FleetHealth = fh
 	}
 

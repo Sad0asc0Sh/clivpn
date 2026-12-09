@@ -66,6 +66,24 @@ func (s *Store) RecordNodeCapacitySamples(samples []NodeCapacitySample) error {
 		if at.IsZero() {
 			at = time.Now().UTC()
 		}
+		// Repeated readings of identical values are not independent fresh evidence.
+		// Keep the original observation timestamp and skip the duplicate.
+		var lastAt int64
+		var cpu, mem, netU, netT, avail sql.NullFloat64
+		lerr := tx.QueryRow(`SELECT observed_at,cpu_util_pct,memory_pressure_pct,net_util_pct,net_throughput_mbps,available_capacity_pct
+			FROM node_capacity_samples WHERE node_id=? ORDER BY observed_at DESC, id DESC LIMIT 1`, sm.NodeID).
+			Scan(&lastAt, &cpu, &mem, &netU, &netT, &avail)
+		if lerr != nil && lerr != sql.ErrNoRows {
+			return lerr
+		}
+		if lerr == nil &&
+			sameOptionalFloat(sm.CPUUtilPct, nullableFloat(cpu)) &&
+			sameOptionalFloat(sm.MemoryPressurePct, nullableFloat(mem)) &&
+			sameOptionalFloat(sm.NetUtilPct, nullableFloat(netU)) &&
+			sameOptionalFloat(sm.NetThroughputMbps, nullableFloat(netT)) &&
+			sameOptionalFloat(sm.AvailableCapacityPct, nullableFloat(avail)) {
+			continue
+		}
 		if _, err := stmt.Exec(sm.NodeID, at.Unix(),
 			floatPtrArg(sm.CPUUtilPct), floatPtrArg(sm.MemoryPressurePct), floatPtrArg(sm.NetUtilPct),
 			floatPtrArg(sm.NetThroughputMbps), floatPtrArg(sm.AvailableCapacityPct), sm.Severity); err != nil {
@@ -73,6 +91,13 @@ func (s *Store) RecordNodeCapacitySamples(samples []NodeCapacitySample) error {
 		}
 	}
 	return tx.Commit()
+}
+
+func sameOptionalFloat(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 func floatPtrArg(v *float64) any {

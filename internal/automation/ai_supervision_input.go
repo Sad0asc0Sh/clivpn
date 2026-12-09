@@ -93,7 +93,7 @@ func enrichAIWithSupervisionContext(store *storage.Store, cfg *config.Config, in
 			MissingEvidence: []string{"decision_memory_unreadable"},
 		}
 	case len(decisions) > 0:
-		windows, aggregateWindows, werr := passiveLearningWindows(store, now.Add(-6*time.Hour), now)
+		windows, aggregateWindows, windowCov, werr := passiveLearningWindows(store, now.Add(-6*time.Hour), now)
 		faults, ferr := faultEventsFromIncidents(store)
 		capacityState := learning.CapacityLimitUnknown
 		var capacitySeries []learning.CapacitySeries
@@ -111,6 +111,7 @@ func enrichAIWithSupervisionContext(store *storage.Store, cfg *config.Config, in
 		summ := learning.BuildSummary(decisions, learning.SummaryOptions{
 			Windows:          windows,
 			AggregateWindows: aggregateWindows,
+			WindowCoverage:   windowCov,
 			Faults:           faults,
 			CapacitySeries:   capacitySeries,
 			CapacityState:    capacityState,
@@ -134,20 +135,20 @@ func enrichAIWithSupervisionContext(store *storage.Store, cfg *config.Config, in
 
 // passiveLearningWindows aggregates persisted 5-minute passive rows into comparable
 // learning windows per ISP. It never synthesizes missing counters as zeros.
-func passiveLearningWindows(store *storage.Store, since, until time.Time) ([]learning.Window, []learning.Window, error) {
+func passiveLearningWindows(store *storage.Store, since, until time.Time) ([]learning.Window, []learning.Window, learning.WindowSamplingCoverage, error) {
 	rows, err := store.ListPassiveRouteWindows(since, until, "", 0)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, learning.WindowSamplingCoverage{}, err
 	}
 	twins, terr := store.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
 	if terr != nil {
-		return nil, nil, terr
+		return nil, nil, learning.WindowSamplingCoverage{}, terr
 	}
 	// Resolve the revision valid at measurement time; never apply the current revision
 	// backwards to historical telemetry.
 	resolver := learning.NewRevisionResolver(store, twins, 200)
-	resourceWindows := learning.WindowsFromPassive(rows, resolver)
-	return resourceWindows, learning.AggregateWindows(resourceWindows), nil
+	resourceWindows, coverage := learning.WindowsFromPassive(rows, resolver)
+	return resourceWindows, learning.AggregateWindows(resourceWindows), coverage, nil
 }
 
 func faultEventsFromIncidents(store *storage.Store) ([]learning.FaultEvent, error) {
@@ -168,27 +169,30 @@ func faultEventsFromIncidents(store *storage.Store) ([]learning.FaultEvent, erro
 
 func toAIDecisionMemory(s learning.Summary) *ai.DecisionMemorySummary {
 	dm := &ai.DecisionMemorySummary{
-		SchemaVersion:        "clivpn.decision_memory.v1",
-		TotalDecisions:       s.Stats.Total,
-		Decided:              s.Stats.Decided,
-		Pending:              s.Stats.Pending,
-		ImprovedVerified:     s.Stats.ImprovedVerified,
-		ImprovedUnverified:   s.Stats.ImprovedUnverified,
-		Regressed:            s.Stats.Regressed,
-		Ineffective:          s.Stats.Ineffective,
-		Rejected:             s.Stats.Rejected,
-		RepeatedlyRejected:   s.Stats.RepeatedlyRejected,
-		RolledBack:           s.Stats.RolledBack,
-		VerifiedRollbacks:    s.Stats.VerifiedRollbacks,
-		RollbackFrequencyPct: s.Stats.RollbackFrequencyPct,
-		CohortsTotal:         s.CohortCoverage.Total,
-		CohortsIncluded:      s.CohortCoverage.Included,
-		CohortsOmitted:       s.CohortCoverage.Omitted,
-		CohortSelection:      s.CohortCoverage.Selection,
-		IneffectiveActions:   append([]string(nil), s.Stats.IneffectiveActions...),
-		Uncertainty:          append([]string(nil), s.Uncertainty...),
-		MissingEvidence:      append([]string(nil), s.MissingEvidence...),
-		EvidenceFreshness:    s.EvidenceFreshness,
+		SchemaVersion:               "clivpn.decision_memory.v1",
+		TotalDecisions:              s.Stats.Total,
+		Decided:                     s.Stats.Decided,
+		Pending:                     s.Stats.Pending,
+		ImprovedVerified:            s.Stats.ImprovedVerified,
+		ImprovedUnverified:          s.Stats.ImprovedUnverified,
+		Regressed:                   s.Stats.Regressed,
+		Ineffective:                 s.Stats.Ineffective,
+		Rejected:                    s.Stats.Rejected,
+		RepeatedlyRejected:          s.Stats.RepeatedlyRejected,
+		RolledBack:                  s.Stats.RolledBack,
+		VerifiedRollbacks:           s.Stats.VerifiedRollbacks,
+		RollbackFrequencyPct:        s.Stats.RollbackFrequencyPct,
+		CohortsTotal:                s.CohortCoverage.Total,
+		CohortsIncluded:             s.CohortCoverage.Included,
+		CohortsOmitted:              s.CohortCoverage.Omitted,
+		CohortSelection:             s.CohortCoverage.Selection,
+		WindowsTotal:                s.WindowCoverage.Total,
+		WindowsKept:                 s.WindowCoverage.Kept,
+		WindowsOmittedBySampleLimit: s.WindowCoverage.OmittedBySampleLimit,
+		IneffectiveActions:          append([]string(nil), s.Stats.IneffectiveActions...),
+		Uncertainty:                 append([]string(nil), s.Uncertainty...),
+		MissingEvidence:             append([]string(nil), s.MissingEvidence...),
+		EvidenceFreshness:           s.EvidenceFreshness,
 	}
 	for _, c := range s.Stats.Cohorts {
 		dm.Cohorts = append(dm.Cohorts, ai.DecisionCohortSummary{

@@ -368,34 +368,37 @@ type InfrastructureShiftSummary struct {
 
 // DecisionMemorySummary is the compact Phase 8 historical context for the AI supervisor.
 type DecisionMemorySummary struct {
-	SchemaVersion        string                       `json:"schema_version"`
-	TotalDecisions       int                          `json:"total_decisions"`
-	Decided              int                          `json:"decided"`
-	Pending              int                          `json:"pending"`
-	ImprovedVerified     int                          `json:"improved_verified"`
-	ImprovedUnverified   int                          `json:"improved_unverified"`
-	Regressed            int                          `json:"regressed"`
-	Ineffective          int                          `json:"ineffective"`
-	Rejected             int                          `json:"rejected"`
-	RepeatedlyRejected   int                          `json:"repeatedly_rejected"`
-	RolledBack           int                          `json:"rolled_back"`
-	VerifiedRollbacks    int                          `json:"verified_rollbacks"`
-	RollbackFrequencyPct float64                      `json:"rollback_frequency_pct"`
-	CohortsTotal         int                          `json:"cohorts_total"`
-	CohortsIncluded      int                          `json:"cohorts_included"`
-	CohortsOmitted       int                          `json:"cohorts_omitted"`
-	CohortSelection      string                       `json:"cohort_selection,omitempty"`
-	Cohorts              []DecisionCohortSummary      `json:"cohorts,omitempty"`
-	Actions              []DecisionActionSummary      `json:"actions,omitempty"`
-	IneffectiveActions   []string                     `json:"ineffective_actions,omitempty"`
-	RepeatedRejections   []RejectionPatternSummary    `json:"repeated_rejections,omitempty"`
-	Trends               []PerformanceTrendSummary    `json:"trends,omitempty"`
-	RecurringIssues      []RecurringIssueSummary      `json:"recurring_issues,omitempty"`
-	CapacityForecasts    []CapacityForecastSummary    `json:"capacity_forecasts,omitempty"`
-	InfrastructureShifts []InfrastructureShiftSummary `json:"infrastructure_shifts,omitempty"`
-	Uncertainty          []string                     `json:"uncertainty,omitempty"`
-	MissingEvidence      []string                     `json:"missing_evidence,omitempty"`
-	EvidenceFreshness    string                       `json:"evidence_freshness,omitempty"`
+	SchemaVersion               string                       `json:"schema_version"`
+	TotalDecisions              int                          `json:"total_decisions"`
+	Decided                     int                          `json:"decided"`
+	Pending                     int                          `json:"pending"`
+	ImprovedVerified            int                          `json:"improved_verified"`
+	ImprovedUnverified          int                          `json:"improved_unverified"`
+	Regressed                   int                          `json:"regressed"`
+	Ineffective                 int                          `json:"ineffective"`
+	Rejected                    int                          `json:"rejected"`
+	RepeatedlyRejected          int                          `json:"repeatedly_rejected"`
+	RolledBack                  int                          `json:"rolled_back"`
+	VerifiedRollbacks           int                          `json:"verified_rollbacks"`
+	RollbackFrequencyPct        float64                      `json:"rollback_frequency_pct"`
+	CohortsTotal                int                          `json:"cohorts_total"`
+	CohortsIncluded             int                          `json:"cohorts_included"`
+	CohortsOmitted              int                          `json:"cohorts_omitted"`
+	CohortSelection             string                       `json:"cohort_selection,omitempty"`
+	WindowsTotal                int                          `json:"windows_total"`
+	WindowsKept                 int                          `json:"windows_kept"`
+	WindowsOmittedBySampleLimit int                          `json:"windows_omitted_by_sample_limit"`
+	Cohorts                     []DecisionCohortSummary      `json:"cohorts,omitempty"`
+	Actions                     []DecisionActionSummary      `json:"actions,omitempty"`
+	IneffectiveActions          []string                     `json:"ineffective_actions,omitempty"`
+	RepeatedRejections          []RejectionPatternSummary    `json:"repeated_rejections,omitempty"`
+	Trends                      []PerformanceTrendSummary    `json:"trends,omitempty"`
+	RecurringIssues             []RecurringIssueSummary      `json:"recurring_issues,omitempty"`
+	CapacityForecasts           []CapacityForecastSummary    `json:"capacity_forecasts,omitempty"`
+	InfrastructureShifts        []InfrastructureShiftSummary `json:"infrastructure_shifts,omitempty"`
+	Uncertainty                 []string                     `json:"uncertainty,omitempty"`
+	MissingEvidence             []string                     `json:"missing_evidence,omitempty"`
+	EvidenceFreshness           string                       `json:"evidence_freshness,omitempty"`
 }
 
 // SupervisionContext is the Phase 7 extension of Input. It carries the sanitized

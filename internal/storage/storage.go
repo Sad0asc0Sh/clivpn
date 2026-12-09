@@ -581,10 +581,10 @@ func (s *Store) UpsertNode(n Node) error {
 		}
 	}
 	hb := unixOrZero(n.LastHeartbeat)
+	// LastAgentHeartbeat is written only by the authenticated node-agent API.
+	// Synthesizing it from the local collector heartbeat conflated two independent
+	// freshness sources and produced misleading stale reasons.
 	agentHB := unixOrZero(n.LastAgentHeartbeat)
-	if agentHB == 0 && n.Online && hb > 0 {
-		agentHB = hb
-	}
 	panelSeen := unixOrZero(n.PanelSeenAt)
 	enrolled := unixOrZero(n.EnrolledAt)
 	_, err := s.db.Exec(`INSERT INTO nodes (
@@ -607,13 +607,17 @@ func (s *Store) UpsertNode(n Node) error {
 		enrolled_at=CASE WHEN excluded.enrolled_at>0 THEN excluded.enrolled_at ELSE nodes.enrolled_at END,
 		last_agent_heartbeat=CASE WHEN excluded.last_agent_heartbeat>0 THEN excluded.last_agent_heartbeat ELSE nodes.last_agent_heartbeat END,
 		panel_seen_at=CASE WHEN excluded.panel_seen_at>0 THEN excluded.panel_seen_at ELSE nodes.panel_seen_at END,
-		status=excluded.status,
+		status=CASE WHEN nodes.status IN ('action_required','rollback','upgrading') THEN nodes.status ELSE excluded.status END,
+		status_reason=CASE
+			WHEN excluded.status_reason!='' THEN excluded.status_reason
+			WHEN nodes.status IN ('action_required','rollback','upgrading') THEN nodes.status_reason
+			WHEN excluded.online=1 THEN ''
+			ELSE nodes.status_reason END,
 		min_compat_version=CASE WHEN excluded.min_compat_version!='' THEN excluded.min_compat_version ELSE nodes.min_compat_version END,
 		capabilities_json=CASE WHEN excluded.capabilities_json!='' THEN excluded.capabilities_json ELSE nodes.capabilities_json END,
 		health_json=CASE WHEN excluded.health_json!='' THEN excluded.health_json ELSE nodes.health_json END,
 		desired_version=CASE WHEN excluded.desired_version!='' THEN excluded.desired_version ELSE nodes.desired_version END,
-		upgrade_state=CASE WHEN excluded.upgrade_state!='' THEN excluded.upgrade_state ELSE nodes.upgrade_state END,
-		status_reason=CASE WHEN excluded.status_reason!='' THEN excluded.status_reason ELSE nodes.status_reason END`,
+		upgrade_state=CASE WHEN excluded.upgrade_state!='' THEN excluded.upgrade_state ELSE nodes.upgrade_state END`,
 		n.ID, n.Name, n.Addr, hb, online, n.PortsObserved, n.PPS, n.CollectorStatus, n.ScannerPacketsFiltered,
 		n.AgentVersion, n.Arch, n.OSInfo, enrolled, agentHB, panelSeen, status,
 		n.MinCompatVersion, n.CapabilitiesJSON, n.HealthJSON, n.DesiredVersion, n.UpgradeState, n.StatusReason)

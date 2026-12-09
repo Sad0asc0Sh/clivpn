@@ -172,7 +172,14 @@ func SyncXUIInventory(store *storage.Store, panelID, defaultNodeID string, panel
 	for _, inb := range inbounds {
 		twins = append(twins, BuildInboundDigitalTwin(panelID, nid, nodeNameByID[nid], inb))
 	}
-	return SyncMultiNodeXUIInventory(store, panelID, twins, true, syncedAt)
+	complete := true
+	for _, n := range panelNodes {
+		if !n.Online {
+			complete = false
+			break
+		}
+	}
+	return SyncMultiNodeXUIInventory(store, panelID, twins, complete, syncedAt)
 }
 
 // SyncMultiNodeXUIInventory reconciles an explicit batch of node-scoped inbound digital twins

@@ -55,17 +55,21 @@ func (o TrendOptions) normalized() TrendOptions {
 
 // MetricTrend is one deterministic metric trend with explicit uncertainty.
 type MetricTrend struct {
-	Metric        string  `json:"metric"`
-	Windows       int     `json:"windows"`
-	FirstValue    float64 `json:"first_value"`
-	LastValue     float64 `json:"last_value"`
-	ChangePct     float64 `json:"change_pct"`
-	SlopePerDay   float64 `json:"slope_per_day"`
-	Monotonicity  float64 `json:"monotonicity"`
-	DispersionPct float64 `json:"dispersion_pct"`
-	Direction     string  `json:"direction"`
-	Uncertainty   string  `json:"uncertainty"`
-	Causality     string  `json:"causality"`
+	Metric     string  `json:"metric"`
+	Windows    int     `json:"windows"`
+	FirstValue float64 `json:"first_value"`
+	LastValue  float64 `json:"last_value"`
+	// ChangePct is only meaningful when ChangePctDefined is true. A zero baseline
+	// yields an undefined relative change and a reported absolute change instead.
+	ChangePct        float64 `json:"change_pct"`
+	ChangePctDefined bool    `json:"change_pct_defined"`
+	AbsoluteChange   float64 `json:"absolute_change"`
+	SlopePerDay      float64 `json:"slope_per_day"`
+	Monotonicity     float64 `json:"monotonicity"`
+	DispersionPct    float64 `json:"dispersion_pct"`
+	Direction        string  `json:"direction"`
+	Uncertainty      string  `json:"uncertainty"`
+	Causality        string  `json:"causality"`
 }
 
 // InfrastructureShift records an observed step change between adjacent windows.
@@ -106,6 +110,13 @@ func theilSenSlope(points []CapacityPoint) float64 {
 	}
 	sort.Float64s(slopes)
 	return median(slopes)
+}
+
+func joinNote(existing, note string) string {
+	if existing == "" {
+		return note
+	}
+	return existing + "; " + note
 }
 
 func median(sorted []float64) float64 {
@@ -241,15 +252,18 @@ func AnalyzeWindowSeries(windows []Window, opts TrendOptions) TrendReport {
 		}
 	}
 	segment := windows[start:]
-	var sawUnresolvedAttribution bool
+	var sawRevisionHistory, sawUnresolvedAttribution bool
 	for _, w := range segment {
 		if w.RevisionSource == RevisionSourceHistory {
-			rep.Uncertainty = append(rep.Uncertainty,
-				"configuration revisions are bound from observations at or before each window; they are not proof of the live configuration at measurement time")
+			sawRevisionHistory = true
 		}
 		if w.Attribution == "unresolved_attribution" || w.Attribution == "mixed" {
 			sawUnresolvedAttribution = true
 		}
+	}
+	if sawRevisionHistory {
+		rep.Uncertainty = append(rep.Uncertainty,
+			"configuration revisions are bound from observations at or before each window; they are not proof of the live configuration at measurement time")
 	}
 	if sawUnresolvedAttribution {
 		rep.Uncertainty = append(rep.Uncertainty,
@@ -298,10 +312,24 @@ func AnalyzeWindowSeries(windows []Window, opts TrendOptions) TrendReport {
 			DispersionPct: dispersionPct(values),
 			Causality:     CausalityNotEstablished,
 		}
+		mt.AbsoluteChange = mt.LastValue - mt.FirstValue
 		if mt.FirstValue != 0 {
 			mt.ChangePct = (mt.LastValue/mt.FirstValue - 1) * 100
+			mt.ChangePctDefined = true
+		} else {
+			mt.Uncertainty = "relative change is undefined for a zero baseline; absolute change is reported"
 		}
-		effective := mt.ChangePct
+		var effective float64
+		switch {
+		case mt.ChangePctDefined:
+			effective = mt.ChangePct
+		case mt.AbsoluteChange != 0:
+			// From a zero baseline any movement is meaningful in absolute terms; use a
+			// full-scale signal so the direction gate can classify it.
+			effective = math.Copysign(100, mt.AbsoluteChange)
+		default:
+			effective = 0
+		}
 		if spec.inverse {
 			effective = -effective
 		}
@@ -312,14 +340,17 @@ func AnalyzeWindowSeries(windows []Window, opts TrendOptions) TrendReport {
 				mt.ChangePct, mt.Monotonicity, opts.MinChangePct, opts.MinMonotonicity)
 		case effective < 0:
 			mt.Direction = DirectionDeclining
-			mt.Uncertainty = "decline observed across windows; cause not established"
+			mt.Uncertainty = joinNote(mt.Uncertainty, "decline observed across windows; cause not established")
 		default:
 			mt.Direction = DirectionImproving
-			mt.Uncertainty = "improvement observed across windows; cause not established"
+			mt.Uncertainty = joinNote(mt.Uncertainty, "improvement observed across windows; cause not established")
 		}
-		if mt.DispersionPct > opts.MaxDispersionPct && mt.Direction != DirectionInconclusive {
+		// Perfect monotonicity is strong evidence even when the levels span a wide
+		// range (for example a success-rate ramp from zero).
+		if mt.DispersionPct > opts.MaxDispersionPct && mt.Direction != DirectionInconclusive && mt.Monotonicity < 0.9 {
 			mt.Direction = DirectionInconclusive
-			mt.Uncertainty = fmt.Sprintf("dispersion %.1f%% exceeds the %.1f%% stability limit", mt.DispersionPct, opts.MaxDispersionPct)
+			mt.Uncertainty = joinNote(mt.Uncertainty,
+				fmt.Sprintf("dispersion %.1f%% exceeds the %.1f%% stability limit", mt.DispersionPct, opts.MaxDispersionPct))
 		}
 		rep.Metrics = append(rep.Metrics, mt)
 	}
@@ -449,6 +480,7 @@ func ForecastCapacity(points []CapacityPoint, opts CapacityOptions) CapacityFore
 			positive = append(positive, s)
 		}
 	}
+	hasRange := false
 	if len(positive) >= 2 {
 		slow := quantile(positive, 0.25)
 		fast := quantile(positive, 0.75)
@@ -457,10 +489,44 @@ func ForecastCapacity(points []CapacityPoint, opts CapacityOptions) CapacityFore
 		if lo > hi {
 			lo, hi = hi, lo
 		}
+		// The interval must always contain the central estimate it qualifies.
+		if lo > f.DaysToThreshold {
+			lo = f.DaysToThreshold
+		}
+		if hi < f.DaysToThreshold {
+			hi = f.DaysToThreshold
+		}
 		f.RangeDays = [2]float64{lo, hi}
+		hasRange = true
 		f.Uncertainty = append(f.Uncertainty, fmt.Sprintf("projection range [%.1f, %.1f] days depends on slope dispersion", lo, hi))
 	} else {
 		f.Uncertainty = append(f.Uncertainty, "projection range unavailable: too few positive slopes")
+	}
+
+	// A forecast may not extrapolate far beyond the history it was fitted on.
+	spanDays := 0.0
+	if len(valid) > 1 {
+		spanDays = valid[len(valid)-1].At.Sub(valid[0].At).Hours() / 24
+	}
+	if spanDays < 0.25 { // less than six hours
+		f.Verdict = ForecastInconclusive
+		f.DaysToThreshold = 0
+		if hasRange {
+			f.RangeDays = [2]float64{}
+		}
+		f.Uncertainty = append(f.Uncertainty,
+			fmt.Sprintf("insufficient time coverage for a forecast (observed span %.2f days, need at least 0.25)", spanDays))
+		return f
+	}
+	if f.DaysToThreshold > 3*spanDays {
+		f.Verdict = ForecastInconclusive
+		f.Uncertainty = append(f.Uncertainty,
+			fmt.Sprintf("projected horizon %.1f days exceeds 3x the observed span %.1f days", f.DaysToThreshold, spanDays))
+		f.DaysToThreshold = 0
+		if hasRange {
+			f.RangeDays = [2]float64{}
+		}
+		return f
 	}
 	if opts.MaxHorizonDays > 0 && f.DaysToThreshold > opts.MaxHorizonDays {
 		f.Verdict = ForecastInconclusive

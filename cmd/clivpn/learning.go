@@ -83,7 +83,7 @@ func runLearningCLI(out io.Writer, args []string) error {
 		return err
 	}
 	since := now.Add(-time.Duration(*sinceHours) * time.Hour)
-	resourceWindows, aggregateWindows, err := learningWindows(st, since, now)
+	resourceWindows, aggregateWindows, windowCov, err := learningWindows(st, since, now)
 	if err != nil {
 		return err
 	}
@@ -112,6 +112,7 @@ func runLearningCLI(out io.Writer, args []string) error {
 	summary := learning.BuildSummary(records, learning.SummaryOptions{
 		Windows:          resourceWindows,
 		AggregateWindows: aggregateWindows,
+		WindowCoverage:   windowCov,
 		Faults:           learningFaults(st),
 		Capacity:         capacityPoints,
 		CapacitySeries:   capacitySeries,
@@ -127,18 +128,18 @@ func runLearningCLI(out io.Writer, args []string) error {
 	return nil
 }
 
-func learningWindows(st *storage.Store, since, until time.Time) ([]learning.Window, []learning.Window, error) {
+func learningWindows(st *storage.Store, since, until time.Time) ([]learning.Window, []learning.Window, learning.WindowSamplingCoverage, error) {
 	rows, err := st.ListPassiveRouteWindows(since, until, "", 0)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, learning.WindowSamplingCoverage{}, err
 	}
 	twins, err := st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, learning.WindowSamplingCoverage{}, err
 	}
 	resolver := learning.NewRevisionResolver(st, twins, 200)
-	resourceWindows := learning.WindowsFromPassive(rows, resolver)
-	return resourceWindows, learning.AggregateWindows(resourceWindows), nil
+	resourceWindows, coverage := learning.WindowsFromPassive(rows, resolver)
+	return resourceWindows, learning.AggregateWindows(resourceWindows), coverage, nil
 }
 
 func learningFaults(st *storage.Store) []learning.FaultEvent {
@@ -160,6 +161,11 @@ func learningFaults(st *storage.Store) []learning.FaultEvent {
 func printLearningSummary(out io.Writer, s learning.Summary) {
 	st := s.Stats
 	fmt.Fprintf(out, "Decision memory: total=%d decided=%d pending=%d\n", st.Total, st.Decided, st.Pending)
+	fmt.Fprintf(out, "Cohort coverage: total=%d included=%d omitted=%d page=%d size=%d\n",
+		s.CohortCoverage.Total, s.CohortCoverage.Included, s.CohortCoverage.Omitted,
+		s.CohortCoverage.Page, s.CohortCoverage.PageSize)
+	fmt.Fprintf(out, "Window coverage: total=%d kept=%d omitted_by_sample_limit=%d\n",
+		s.WindowCoverage.Total, s.WindowCoverage.Kept, s.WindowCoverage.OmittedBySampleLimit)
 	fmt.Fprintf(out, "Effectiveness: improved_verified=%d improved_unverified=%d regressed=%d ineffective=%d rolled_back=%d rejected=%d unverified=%d\n",
 		st.ImprovedVerified, st.ImprovedUnverified, st.Regressed, st.Ineffective, st.RolledBack, st.Rejected, st.Unverified)
 	fmt.Fprintf(out, "Rollback frequency: %.1f%% (verified rollbacks=%d)\n", st.RollbackFrequencyPct, st.VerifiedRollbacks)

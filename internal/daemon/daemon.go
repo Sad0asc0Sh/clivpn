@@ -74,6 +74,17 @@ const (
 	monitoringStale       = "stale_inventory"
 )
 
+// ResourceCoverage separates configured monitoring from actually observed traffic.
+// Observed means packets were recorded; it does not prove service ownership.
+type ResourceCoverage struct {
+	NodeID      string `json:"node_id"`
+	InboundID   int    `json:"inbound_id"`
+	Port        uint16 `json:"port"`
+	Attribution string `json:"attribution"`
+	Observed    bool   `json:"observed"`
+	Attempts    int    `json:"attempts"`
+}
+
 // MonitoringCoverage is the explicit accounting of collector metadata coverage.
 type MonitoringCoverage struct {
 	Measured      int `json:"measured"`
@@ -82,11 +93,15 @@ type MonitoringCoverage struct {
 	Stale         int `json:"stale"`
 	PortCollision int `json:"unresolved_port_collisions"`
 	Total         int `json:"total"`
+	// Observation coverage in the selected window.
+	ObservedResources int                `json:"observed_resources"`
+	ConfiguredOnly    int                `json:"configured_only"`
+	Resources         []ResourceCoverage `json:"resources,omitempty"`
 }
 
 func (c MonitoringCoverage) String() string {
-	return fmt.Sprintf("total=%d measured=%d unresolved=%d unavailable=%d stale=%d unresolved_port_collisions=%d",
-		c.Total, c.Measured, c.Unresolved, c.Unavailable, c.Stale, c.PortCollision)
+	return fmt.Sprintf("total=%d measured=%d unresolved=%d unavailable=%d stale=%d unresolved_port_collisions=%d observed=%d configured_only=%d",
+		c.Total, c.Measured, c.Unresolved, c.Unavailable, c.Stale, c.PortCollision, c.ObservedResources, c.ConfiguredOnly)
 }
 
 var (
@@ -145,10 +160,16 @@ func metasFor(inbs []storage.Inbound, nodeID string, stale map[string]bool) ([]c
 		}
 	}
 	var unresolved []storage.Inbound
+	addResource := func(i storage.Inbound, attribution string) {
+		cov.Resources = append(cov.Resources, ResourceCoverage{
+			NodeID: nodeID, InboundID: i.ID, Port: i.Port, Attribution: attribution,
+		})
+	}
 	for _, i := range inbs {
 		node := strings.TrimSpace(i.NodeID)
 		if stale[fmt.Sprintf("%s|%d", node, i.ID)] {
 			cov.Stale++
+			addResource(i, monitoringStale)
 			continue
 		}
 		switch {
@@ -158,8 +179,10 @@ func metasFor(inbs []storage.Inbound, nodeID string, stale map[string]bool) ([]c
 			cov.Measured++
 			usedPorts[i.Port] = true
 			out = append(out, meta(i, monitoringMeasured))
+			addResource(i, monitoringMeasured)
 		default:
 			cov.Unavailable++
+			addResource(i, monitoringUnavailable)
 		}
 	}
 	sort.Slice(unresolved, func(a, b int) bool { return unresolved[a].ID < unresolved[b].ID })
@@ -167,12 +190,52 @@ func metasFor(inbs []storage.Inbound, nodeID string, stale map[string]bool) ([]c
 		cov.Unresolved++
 		if usedPorts[i.Port] {
 			cov.PortCollision++
+			addResource(i, "unresolved_port_collision")
 			continue
 		}
 		usedPorts[i.Port] = true
 		out = append(out, meta(i, monitoringUnresolved))
+		addResource(i, monitoringUnresolved)
 	}
 	return out, cov
+}
+
+// observedInboundSet returns attempts per node|inbound for the selected window.
+func observedInboundSet(store *storage.Store, since time.Time) (map[string]int, error) {
+	cells, err := store.Cells(since)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int{}
+	for _, c := range cells {
+		out[fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)] += c.Attempts
+	}
+	return out, nil
+}
+
+// BuildCollectorInbounds assembles collector metadata and its coverage accounting for
+// one node and observation window. It is shared by the daemon and the read-only CLI.
+func BuildCollectorInbounds(store *storage.Store, nodeID string, since time.Time) ([]collector.InboundMeta, MonitoringCoverage, error) {
+	inbs, err := store.Inbounds()
+	if err != nil {
+		return nil, MonitoringCoverage{}, err
+	}
+	metas, cov := metasFor(inbs, nodeID, staleInboundSet(store))
+	observed, err := observedInboundSet(store, since)
+	if err != nil {
+		return metas, cov, err
+	}
+	for i := range cov.Resources {
+		r := &cov.Resources[i]
+		if attempts, ok := observed[fmt.Sprintf("%s|%d", r.NodeID, r.InboundID)]; ok && attempts > 0 {
+			r.Observed = true
+			r.Attempts = attempts
+			cov.ObservedResources++
+		} else {
+			cov.ConfiguredOnly++
+		}
+	}
+	return metas, cov, nil
 }
 
 // loadTokens returns the token -> nodeID map used by PanelAPI authentication.
@@ -275,12 +338,14 @@ func refreshCollectorInbounds(col *collector.Collector, store *storage.Store, no
 	if col == nil || store == nil {
 		return
 	}
-	inbs, err := store.Inbounds()
+	metas, cov, err := BuildCollectorInbounds(store, nodeID, time.Now().UTC().Add(-15*time.Minute))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "monitoring coverage (%s): inbound inventory unreadable: %v\n", where, err)
+		fmt.Fprintf(os.Stderr, "monitoring coverage (%s): %v\n", where, err)
+		if len(metas) > 0 {
+			col.UpdateInbounds(metas)
+		}
 		return
 	}
-	metas, cov := metasFor(inbs, nodeID, staleInboundSet(store))
 	logMonitoringCoverage(cov, where)
 	col.UpdateInbounds(metas)
 }
@@ -787,7 +852,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 						fmt.Fprintf(os.Stderr, "decision memory sync: %s\n", orchestration.RedactString(lerr.Error()))
 					}
 					_ = store.PruneDecisionMemory(5000)
-					if diag := recordCapacityHistory(store, now); diag.HasProblems() {
+					if diag := recordCapacityHistory(store, now, nodeID); diag.HasProblems() {
 						fmt.Fprintf(os.Stderr, "capacity history: %s\n", diag.String())
 					}
 				}()
@@ -1209,14 +1274,20 @@ func toStorageEvents(es []collector.ProbeEvent) []storage.ProbeEvent {
 // CapacityCollectionDiagnostic reports what capacity collection could and could not do.
 // Missing metrics, stale history and database failures are distinct states.
 type CapacityCollectionDiagnostic struct {
-	Nodes          int    `json:"nodes"`
-	Samples        int    `json:"samples"`
-	MissingMetrics int    `json:"missing_metrics"`
-	Stale          bool   `json:"stale"`
-	ReportError    string `json:"report_error,omitempty"`
-	PersistError   string `json:"persist_error,omitempty"`
-	PruneError     string `json:"prune_error,omitempty"`
-	Pruned         int64  `json:"pruned"`
+	Nodes          int  `json:"nodes"`
+	Samples        int  `json:"samples"`
+	MissingMetrics int  `json:"missing_metrics"`
+	Stale          bool `json:"stale"`
+	// Per node+metric history accounting after collection.
+	SeriesTotal        int    `json:"series_total"`
+	SeriesFresh        int    `json:"series_fresh"`
+	SeriesStale        int    `json:"series_stale"`
+	SeriesInsufficient int    `json:"series_insufficient"`
+	LocalHostMetrics   int    `json:"local_host_metrics"`
+	ReportError        string `json:"report_error,omitempty"`
+	PersistError       string `json:"persist_error,omitempty"`
+	PruneError         string `json:"prune_error,omitempty"`
+	Pruned             int64  `json:"pruned"`
 }
 
 // HasProblems reports whether the diagnostic needs operator visibility.
@@ -1225,14 +1296,59 @@ func (d CapacityCollectionDiagnostic) HasProblems() bool {
 }
 
 func (d CapacityCollectionDiagnostic) String() string {
-	return fmt.Sprintf("nodes=%d samples=%d missing_metrics=%d stale=%v pruned=%d report_error=%q persist_error=%q prune_error=%q",
-		d.Nodes, d.Samples, d.MissingMetrics, d.Stale, d.Pruned, d.ReportError, d.PersistError, d.PruneError)
+	return fmt.Sprintf("nodes=%d samples=%d missing_metrics=%d stale=%v pruned=%d series=%d fresh=%d stale_series=%d insufficient=%d local_host=%d report_error=%q persist_error=%q prune_error=%q",
+		d.Nodes, d.Samples, d.MissingMetrics, d.Stale, d.Pruned, d.SeriesTotal, d.SeriesFresh, d.SeriesStale,
+		d.SeriesInsufficient, d.LocalHostMetrics, d.ReportError, d.PersistError, d.PruneError)
+}
+
+// panelHostSampler is stateful across ticks so CPU/network deltas are real rates
+// instead of one-shot nil values.
+var panelHostSampler = xuisync.NewHostSampler("")
+
+// localHostSnapshot is injectable for tests; production reads the real host sampler.
+var localHostSnapshot = func(now time.Time) xuisync.HostMetricsSnapshot {
+	return panelHostSampler.Sample(now)
+}
+
+func firstMetricTimestamp(fallback time.Time, envs ...perf.MetricEnvelope) time.Time {
+	for _, env := range envs {
+		if env.State == perf.StateMeasured && !env.Timestamp.IsZero() {
+			return env.Timestamp
+		}
+	}
+	return fallback
+}
+
+func localHostHeadroomPct(snap xuisync.HostMetricsSnapshot) *float64 {
+	var avail []float64
+	if snap.CPUPercent != nil {
+		avail = append(avail, 100-*snap.CPUPercent)
+	}
+	if snap.MemoryPercent != nil {
+		avail = append(avail, 100-*snap.MemoryPercent)
+	}
+	if snap.NetUtilPercent != nil {
+		avail = append(avail, 100-*snap.NetUtilPercent)
+	}
+	if snap.FDUsageRatio != nil {
+		avail = append(avail, (1-*snap.FDUsageRatio)*100)
+	}
+	if len(avail) == 0 {
+		return nil
+	}
+	min := avail[0]
+	for _, v := range avail[1:] {
+		if v < min {
+			min = v
+		}
+	}
+	return &min
 }
 
 // recordCapacityHistory persists measured host capacity so learning can forecast from a
 // real management-plane baseline. Unmeasured metrics stay NULL (never zero). Every
 // failure mode is returned instead of being silently discarded.
-func recordCapacityHistory(store *storage.Store, now time.Time) CapacityCollectionDiagnostic {
+func recordCapacityHistory(store *storage.Store, now time.Time, nodeID string) CapacityCollectionDiagnostic {
 	diag := CapacityCollectionDiagnostic{}
 	if latest, err := store.LatestNodeCapacitySampleAt(); err == nil {
 		diag.Stale = !latest.IsZero() && now.Sub(latest) > 24*time.Hour
@@ -1248,7 +1364,9 @@ func recordCapacityHistory(store *storage.Store, now time.Time) CapacityCollecti
 	}
 	var samples []storage.NodeCapacitySample
 	for _, nc := range rep.NodeCapacities {
-		sm := storage.NodeCapacitySample{NodeID: nc.NodeID, ObservedAt: now, Severity: nc.Severity}
+		// Preserve the upstream observation time instead of stamping every read with now.
+		observedAt := firstMetricTimestamp(now, nc.CPUUtilization, nc.MemoryPressure, nc.NetworkUtilization, nc.NetworkThroughputMbps, nc.AvailableCapacity)
+		sm := storage.NodeCapacitySample{NodeID: nc.NodeID, ObservedAt: observedAt, Severity: nc.Severity}
 		if nc.CPUUtilization.State == perf.StateMeasured && nc.CPUUtilization.Value != nil {
 			v := *nc.CPUUtilization.Value
 			sm.CPUUtilPct = &v
@@ -1273,6 +1391,21 @@ func recordCapacityHistory(store *storage.Store, now time.Time) CapacityCollecti
 			samples = append(samples, sm)
 		}
 	}
+	// The panel host does not report its own health over the agent HTTP API, so sample it
+	// locally. This is the missing Master capacity history.
+	if nodeID != "" {
+		snap := localHostSnapshot(now)
+		sm := storage.NodeCapacitySample{
+			NodeID: nodeID, ObservedAt: snap.CollectedAt,
+			CPUUtilPct: snap.CPUPercent, MemoryPressurePct: snap.MemoryPercent,
+			NetUtilPct: snap.NetUtilPercent, NetThroughputMbps: snap.NetTotalMbps,
+			AvailableCapacityPct: localHostHeadroomPct(snap),
+		}
+		if sm.CPUUtilPct != nil || sm.MemoryPressurePct != nil || sm.NetUtilPct != nil || sm.NetThroughputMbps != nil || sm.AvailableCapacityPct != nil {
+			samples = append(samples, sm)
+			diag.LocalHostMetrics = 1
+		}
+	}
 	diag.Samples = len(samples)
 	if len(samples) > 0 {
 		if err := store.RecordNodeCapacitySamples(samples); err != nil {
@@ -1283,6 +1416,26 @@ func recordCapacityHistory(store *storage.Store, now time.Time) CapacityCollecti
 		diag.PruneError = err.Error()
 	} else {
 		diag.Pruned = n
+	}
+	// Report per node+metric series independently (fresh, stale, insufficient).
+	if all, serr := store.ListNodeCapacitySamples(now.Add(-30*24*time.Hour), "", 5000); serr != nil {
+		if diag.PersistError == "" {
+			diag.PersistError = "read capacity series: " + serr.Error()
+		}
+	} else {
+		series := learning.CapacitySeriesFromSamples(all)
+		diag.SeriesTotal = len(series)
+		for _, s := range series {
+			latest := s.Points[len(s.Points)-1].At
+			switch {
+			case now.Sub(latest) > 24*time.Hour:
+				diag.SeriesStale++
+			case len(s.Points) < 3:
+				diag.SeriesInsufficient++
+			default:
+				diag.SeriesFresh++
+			}
+		}
 	}
 	return diag
 }

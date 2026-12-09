@@ -93,6 +93,9 @@ func TestInboundSnapshotCompletenessFollowsPanelObservation(t *testing.T) {
 	if inbs, _ := st.Inbounds(); len(inbs) != 1 {
 		t.Fatalf("partial observation must not retire rows: %+v", inbs)
 	}
+	if tws, _ := st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true}); len(tws) != 1 || !tws[0].PresentUpstream || tws[0].Stale {
+		t.Fatalf("partial observation must not mark twins missing upstream: %+v", tws)
+	}
 
 	// Node back online with a complete (empty) list: the claim is retired.
 	now = now.Add(5 * time.Minute)
@@ -104,6 +107,9 @@ func TestInboundSnapshotCompletenessFollowsPanelObservation(t *testing.T) {
 	}
 	if inbs, _ := st.Inbounds(); len(inbs) != 0 {
 		t.Fatalf("complete observation must retire absent rows: %+v", inbs)
+	}
+	if tws, _ := st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true}); len(tws) != 1 || tws[0].PresentUpstream {
+		t.Fatalf("a complete observation must mark the removed inbound stale: %+v", tws)
 	}
 }
 

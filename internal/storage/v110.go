@@ -384,8 +384,10 @@ func (s *Store) SweepStaleNodes(now time.Time, staleAfter time.Duration, minComp
 			continue
 		}
 		hb := n.LastAgentHeartbeat
+		hbSource := "agent"
 		if hb.IsZero() {
 			hb = n.LastHeartbeat
+			hbSource = "collector"
 		}
 		if hb.IsZero() {
 			continue
@@ -394,12 +396,20 @@ func (s *Store) SweepStaleNodes(now time.Time, staleAfter time.Duration, minComp
 		if age > staleAfter {
 			if n.Online || n.Status != NodeStatusStale {
 				if _, uerr := s.db.Exec(`UPDATE nodes SET online=0, status=?, status_reason=? WHERE id=?`,
-					NodeStatusStale, fmt.Sprintf("heartbeat stale (%ds > %ds)", int(age.Seconds()), int(staleAfter.Seconds())), n.ID); uerr != nil {
+					NodeStatusStale, fmt.Sprintf("%s heartbeat stale (%ds > %ds)", hbSource, int(age.Seconds()), int(staleAfter.Seconds())), n.ID); uerr != nil {
 					return updated, uerr
 				}
 				updated++
 			}
 			continue
+		}
+		// Fresh evidence recovers a stale lifecycle state instead of leaving an
+		// obsolete stale reason attached to an online node.
+		if n.Status == NodeStatusStale {
+			if _, uerr := s.db.Exec(`UPDATE nodes SET online=1, status=?, status_reason='' WHERE id=?`, NodeStatusOnline, n.ID); uerr != nil {
+				return updated, uerr
+			}
+			updated++
 		}
 		if minCompatVersion != "" && n.AgentVersion != "" && CompareSemver(n.AgentVersion, minCompatVersion) < 0 {
 			if n.Status != NodeStatusIncompatible {

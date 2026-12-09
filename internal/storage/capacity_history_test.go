@@ -55,15 +55,44 @@ func TestCapacityHistoryPreservesMissingVersusMeasuredZero(t *testing.T) {
 	}
 
 	// A bounded query keeps the newest evidence and still returns it oldest-first.
-	third := 3.0
+	third, fourth := 3.0, 4.0
 	if err := st2.RecordNodeCapacitySamples([]NodeCapacitySample{
 		{NodeID: "node-2", ObservedAt: at.Add(10 * time.Minute), CPUUtilPct: &third},
-		{NodeID: "node-2", ObservedAt: at.Add(11 * time.Minute), CPUUtilPct: &third},
+		{NodeID: "node-2", ObservedAt: at.Add(11 * time.Minute), CPUUtilPct: &fourth},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	list, _ = st2.ListNodeCapacitySamples(at.Add(-time.Hour), "node-2", 1)
 	if len(list) != 1 || !list[0].ObservedAt.Equal(at.Add(11*time.Minute)) {
 		t.Fatalf("bounded query must keep the newest sample, got %+v", list)
+	}
+}
+
+func TestRepeatedCapacityReadingsAreNotIndependentEvidence(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "dedupe.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	at := time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC)
+	v := 10.0
+	if err := st.RecordNodeCapacitySamples([]NodeCapacitySample{{NodeID: "n", ObservedAt: at, CPUUtilPct: &v}}); err != nil {
+		t.Fatal(err)
+	}
+	// Same values read again: not a new independent observation, timestamp unchanged.
+	if err := st.RecordNodeCapacitySamples([]NodeCapacitySample{{NodeID: "n", ObservedAt: at.Add(10 * time.Minute), CPUUtilPct: &v}}); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := st.ListNodeCapacitySamples(at.Add(-time.Hour), "n", 10)
+	if len(list) != 1 || !list[0].ObservedAt.Equal(at) {
+		t.Fatalf("duplicate reading became fresh evidence: %+v", list)
+	}
+	// A changed value is a new observation.
+	v2 := 11.0
+	if err := st.RecordNodeCapacitySamples([]NodeCapacitySample{{NodeID: "n", ObservedAt: at.Add(20 * time.Minute), CPUUtilPct: &v2}}); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := st.ListNodeCapacitySamples(at.Add(-time.Hour), "n", 10); len(list) != 2 {
+		t.Fatalf("changed reading was not stored: %+v", list)
 	}
 }

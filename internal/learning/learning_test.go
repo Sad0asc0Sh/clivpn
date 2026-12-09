@@ -36,7 +36,10 @@ func TestPassiveWindowsKeepInboundIdentitiesSeparate(t *testing.T) {
 		{WindowStart: start, NodeID: "node-1", InboundID: 1, ISP: "MCI", ASN: 44244, Attempts: 10, OK: 9, GoodputKBps: 100},
 		{WindowStart: start, NodeID: "node-1", InboundID: 2, ISP: "MCI", ASN: 44244, Attempts: 20, OK: 18, GoodputKBps: 200},
 	}
-	ws := WindowsFromPassive(rows, nil)
+	ws, winCov := WindowsFromPassive(rows, nil)
+	if winCov.Kept != 2 || winCov.OmittedBySampleLimit != 0 {
+		t.Fatalf("unexpected window coverage: %+v", winCov)
+	}
 	if len(ws) != 2 {
 		t.Fatalf("distinct inbound identities must stay separate, got %+v", ws)
 	}
@@ -464,5 +467,141 @@ func TestAnalyzeDecisionMemoryEffectiveness(t *testing.T) {
 	}
 	if len(st.Cohorts) == 0 || len(st.Actions) == 0 {
 		t.Fatalf("expected cohort and action aggregation: %+v", st)
+	}
+}
+
+func TestForecastRejectsInsufficientTimeCoverage(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	var pts []CapacityPoint
+	for i := 0; i < 5; i++ {
+		pts = append(pts, CapacityPoint{At: start.Add(time.Duration(i) * time.Minute), Observed: 10 + float64(i)*5, Capacity: 100})
+	}
+	f := ForecastCapacity(pts, CapacityOptions{})
+	if f.Verdict != ForecastInconclusive || f.DaysToThreshold != 0 {
+		t.Fatalf("short history must not yield a forecast: %+v", f)
+	}
+}
+
+func TestForecastRangeContainsCentralEstimate(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	values := []float64{20, 23, 31, 34, 45, 52}
+	var pts []CapacityPoint
+	for i, v := range values {
+		pts = append(pts, CapacityPoint{At: start.AddDate(0, 0, i), Observed: v, Capacity: 100})
+	}
+	f := ForecastCapacity(pts, CapacityOptions{})
+	if f.Verdict != ForecastGrowing {
+		t.Fatalf("expected a growing forecast: %+v", f)
+	}
+	if f.RangeDays[0] > f.DaysToThreshold || f.RangeDays[1] < f.DaysToThreshold {
+		t.Fatalf("range does not contain the central estimate: %+v", f)
+	}
+}
+
+func TestObservedDemandNeverBecomesCapacityForecast(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	var pts []CapacityPoint
+	for i := 0; i < 5; i++ {
+		pts = append(pts, CapacityPoint{At: start.AddDate(0, 0, i), Observed: 100 + float64(i)*10})
+	}
+	f := ForecastCapacity(pts, CapacityOptions{Metric: MetricObservedDemandMbps})
+	if f.Verdict != ForecastInconclusive {
+		t.Fatalf("observed demand must not become a capacity forecast: %+v", f)
+	}
+	var marked bool
+	for _, m := range f.MissingEvidence {
+		if m == "capacity_limit_unknown" {
+			marked = true
+		}
+	}
+	if !marked {
+		t.Fatalf("expected capacity_limit_unknown, got %+v", f.MissingEvidence)
+	}
+}
+
+func TestAggregateSeriesAreSeparatedByISP(t *testing.T) {
+	start := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	var agg []Window
+	for _, isp := range []string{"MCI", "Irancell"} {
+		for i := 0; i < 5; i++ {
+			w := testWindow(start.Add(time.Duration(i)*10*time.Minute), 100, 100, 50, 0.01)
+			w.ISPFamily = isp
+			w.ResourceKey = "aggregate|" + isp
+			w.InboundCount = 1
+			agg = append(agg, w)
+		}
+	}
+	sum := BuildSummary(nil, SummaryOptions{AggregateWindows: agg, Now: start.Add(time.Hour)})
+	seen := map[string]bool{}
+	for _, tr := range sum.Trends {
+		if !strings.HasPrefix(tr.ResourceKey, "aggregate|") {
+			t.Fatalf("unexpected aggregate identity: %s", tr.ResourceKey)
+		}
+		seen[tr.ResourceKey] = true
+	}
+	if len(seen) != 2 {
+		t.Fatalf("ISP aggregate series were combined: %+v", seen)
+	}
+}
+
+func TestZeroBaselineReportsUndefinedRelativeChange(t *testing.T) {
+	start := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	successes := []int{0, 0, 0, 90, 100}
+	var ws []Window
+	for i, ok := range successes {
+		ws = append(ws, testWindow(start.Add(time.Duration(i)*10*time.Minute), ok, 100, 50, 0.01))
+	}
+	rep := AnalyzeWindowSeries(ws, TrendOptions{})
+	var found bool
+	for _, m := range rep.Metrics {
+		if m.Metric != "success_rate" {
+			continue
+		}
+		found = true
+		if m.ChangePctDefined {
+			t.Fatalf("relative change from a zero baseline must be undefined: %+v", m)
+		}
+		if m.AbsoluteChange != 1.0 {
+			t.Fatalf("absolute change must be reported: %+v", m)
+		}
+		if m.Direction != DirectionImproving {
+			t.Fatalf("zero-baseline movement must still classify direction: %+v", m)
+		}
+		if !strings.Contains(m.Uncertainty, "zero baseline") {
+			t.Fatalf("undefined relative change must be explicit: %+v", m)
+		}
+	}
+	if !found {
+		t.Fatalf("success-rate trend missing: %+v", rep.Metrics)
+	}
+}
+
+func TestCapacityEvidenceStatesRemainDistinct(t *testing.T) {
+	cases := []struct{ state, want string }{
+		{CapacityUnreadable, "capacity_history_unreadable"},
+		{CapacityLimitUnknown, "capacity_limit_unknown"},
+		{CapacityHistoryMissing, "capacity_history_empty"},
+	}
+	contains := func(xs []string, want string) bool {
+		for _, x := range xs {
+			if x == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, tc := range cases {
+		sum := BuildSummary(nil, SummaryOptions{CapacityState: tc.state})
+		if !contains(sum.MissingEvidence, tc.want) {
+			t.Fatalf("state %s not reported distinctly: %+v", tc.state, sum.MissingEvidence)
+		}
+	}
+	at := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	sum := BuildSummary(nil, SummaryOptions{CapacitySeries: []CapacitySeries{{
+		NodeID: "n", Metric: MetricHostCPUUtilization,
+		Points: []CapacityPoint{{At: at, Observed: 10, Capacity: 100}, {At: at.Add(time.Minute), Observed: 20, Capacity: 100}},
+	}}})
+	if !contains(sum.MissingEvidence, "capacity_series_insufficient") {
+		t.Fatalf("insufficient series must be distinct from missing history: %+v", sum.MissingEvidence)
 	}
 }

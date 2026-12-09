@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"path/filepath"
 	"testing"
+	"time"
 
 	"clivpn/internal/storage"
 )
@@ -37,6 +39,52 @@ func TestMetasForPreservesUnresolvedCoverageWithoutGuessing(t *testing.T) {
 	}
 	if _, ok := byPort[1005]; ok {
 		t.Fatalf("stale inbound must be excluded: %+v", byPort)
+	}
+}
+
+func TestBuildCollectorInboundsSeparatesConfiguredFromObserved(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "coverage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC)
+	if err := st.UpsertInbounds([]storage.Inbound{
+		{ID: 1, NodeID: "master", Port: 1001, Protocol: "vless"},
+		{ID: 2, NodeID: storage.NodeUnresolved, Port: 1002, Protocol: "vless"},
+		{ID: 3, NodeID: storage.NodeUnresolved, Port: 1003, Protocol: "vless"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Real traffic exists for inbound 1 (measured) and inbound 2 (unresolved), not 3.
+	for _, id := range []int{1, 2} {
+		if err := st.MergeBuckets([]storage.Bucket{{
+			NodeID: "master", InboundID: id, Port: uint16(1000 + id), Protocol: "vless", Transport: "tcp",
+			ASN: 44244, ISP: "MCI", Province: "Tehran", WindowStart: now.Add(-time.Minute),
+			Attempts: 7, OK: 7,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	metas, cov, err := BuildCollectorInbounds(st, "master", now.Add(-15*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(metas) != 3 {
+		t.Fatalf("expected three monitored resources, got %+v", metas)
+	}
+	if cov.Measured != 1 || cov.Unresolved != 2 || cov.ObservedResources != 2 || cov.ConfiguredOnly != 1 {
+		t.Fatalf("unexpected coverage: %+v", cov)
+	}
+	observed := map[int]bool{}
+	for _, r := range cov.Resources {
+		observed[r.InboundID] = r.Observed
+		if r.InboundID == 2 && r.Attribution != monitoringUnresolved {
+			t.Fatalf("unresolved attribution was not preserved: %+v", r)
+		}
+	}
+	if !observed[1] || !observed[2] || observed[3] {
+		t.Fatalf("configured coverage and actual observations were conflated: %+v", observed)
 	}
 }
 

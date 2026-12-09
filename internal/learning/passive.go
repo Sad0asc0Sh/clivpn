@@ -83,13 +83,23 @@ func mergeAttribution(existing, observed string) string {
 	return existing
 }
 
+// WindowSamplingCoverage accounts for global sampling limits separately from cohort
+// pagination and from genuinely missing measurements.
+type WindowSamplingCoverage struct {
+	Total                int    `json:"total"`
+	Kept                 int    `json:"kept"`
+	OmittedBySampleLimit int    `json:"omitted_by_sample_limit"`
+	Selection            string `json:"selection"`
+}
+
 // WindowsFromPassive builds resource-level windows: one per (window start, ISP, node,
 // inbound). It never combines distinct inbound identities and never attaches a current
 // configuration revision to historical telemetry. Missing counters stay missing.
 //
 // Selection is deterministic: windows are sorted and the newest maxPassiveWindows are
-// kept, then returned in ascending time order.
-func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisions RevisionLookup) []Window {
+// kept, then returned in ascending time order. Omitted windows are reported as sampling
+// coverage, never as missing evidence.
+func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisions RevisionLookup) ([]Window, WindowSamplingCoverage) {
 	const maxPassiveWindows = 500
 	type agg struct {
 		w       Window
@@ -164,11 +174,16 @@ func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisions RevisionLoo
 		}
 		return out[i].InboundID < out[j].InboundID
 	})
+	coverage := WindowSamplingCoverage{
+		Total: len(out), Selection: "newest resource windows first, then returned ascending; cap applies to the whole query",
+	}
 	if len(out) > maxPassiveWindows {
 		out = out[:maxPassiveWindows]
 	}
+	coverage.Kept = len(out)
+	coverage.OmittedBySampleLimit = coverage.Total - coverage.Kept
 	SortWindows(out)
-	return out
+	return out, coverage
 }
 
 // AggregateWindows explicitly aggregates resource-level windows per (start, ISP) for

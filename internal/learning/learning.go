@@ -120,17 +120,21 @@ type CompareOptions struct {
 
 // Comparison is the deterministic result of comparing two measurement windows.
 type Comparison struct {
-	Verdict               string           `json:"verdict"`
-	Optimizer             optimizer.Result `json:"optimizer"`
-	DownloadChangePct     float64          `json:"download_change_pct"`
-	UploadChangePct       float64          `json:"upload_change_pct"`
-	SuccessRateDelta      float64          `json:"success_rate_delta"`
-	ReliabilityRegression bool             `json:"reliability_regression"`
-	NoiseCoV              float64          `json:"noise_coefficient_of_variation"`
-	Reasons               []string         `json:"reasons,omitempty"`
-	Uncertainty           []string         `json:"uncertainty,omitempty"`
-	MissingEvidence       []string         `json:"missing_evidence,omitempty"`
-	Causality             string           `json:"causality"`
+	Verdict                string           `json:"verdict"`
+	Optimizer              optimizer.Result `json:"optimizer"`
+	DownloadChangePct      float64          `json:"download_change_pct"`
+	DownloadChangeDefined  bool             `json:"download_change_defined"`
+	DownloadAbsoluteChange float64          `json:"download_absolute_change_mbps"`
+	UploadChangePct        float64          `json:"upload_change_pct"`
+	UploadChangeDefined    bool             `json:"upload_change_defined"`
+	UploadAbsoluteChange   float64          `json:"upload_absolute_change_mbps"`
+	SuccessRateDelta       float64          `json:"success_rate_delta"`
+	ReliabilityRegression  bool             `json:"reliability_regression"`
+	NoiseCoV               float64          `json:"noise_coefficient_of_variation"`
+	Reasons                []string         `json:"reasons,omitempty"`
+	Uncertainty            []string         `json:"uncertainty,omitempty"`
+	MissingEvidence        []string         `json:"missing_evidence,omitempty"`
+	Causality              string           `json:"causality"`
 }
 
 func measurementFromWindow(w Window, sc Scope) optimizer.Measurement {
@@ -176,11 +180,9 @@ func measurementFromWindow(w Window, sc Scope) optimizer.Measurement {
 // evaluation, reliability checks, and regression detection. It adds a deterministic
 // noise assessment and always reports explicit uncertainty.
 func CompareWindows(baseline, candidate Window, opts CompareOptions) Comparison {
-	out := Comparison{
-		Causality:         CausalityNotEstablished,
-		DownloadChangePct: relativePct(baseline.DownloadMbps, candidate.DownloadMbps),
-		UploadChangePct:   relativePct(baseline.UploadMbps, candidate.UploadMbps),
-	}
+	out := Comparison{Causality: CausalityNotEstablished}
+	out.DownloadChangePct, out.DownloadChangeDefined, out.DownloadAbsoluteChange = relativeChange(baseline.DownloadMbps, candidate.DownloadMbps)
+	out.UploadChangePct, out.UploadChangeDefined, out.UploadAbsoluteChange = relativeChange(baseline.UploadMbps, candidate.UploadMbps)
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -287,10 +289,24 @@ func CompareWindows(baseline, candidate Window, opts CompareOptions) Comparison 
 }
 
 func relativePct(baseline, candidate float64) float64 {
-	if baseline <= 0 || math.IsNaN(baseline) || math.IsNaN(candidate) || math.IsInf(baseline, 0) || math.IsInf(candidate, 0) {
+	pct, defined, _ := relativeChange(baseline, candidate)
+	if !defined {
 		return 0
 	}
-	return (candidate/baseline - 1) * 100
+	return pct
+}
+
+// relativeChange reports the relative change only when the baseline is a usable
+// positive value, plus the absolute change that remains meaningful at a zero baseline.
+func relativeChange(baseline, candidate float64) (pct float64, defined bool, absolute float64) {
+	if math.IsNaN(baseline) || math.IsNaN(candidate) || math.IsInf(baseline, 0) || math.IsInf(candidate, 0) {
+		return 0, false, 0
+	}
+	absolute = candidate - baseline
+	if baseline <= 0 {
+		return 0, false, absolute
+	}
+	return (candidate/baseline - 1) * 100, true, absolute
 }
 
 // windowNoiseCoV is the mean coefficient of variation of download/upload across

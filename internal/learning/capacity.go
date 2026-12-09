@@ -12,8 +12,11 @@ const (
 	MetricHostCPUUtilization     = "host_cpu_utilization_pct"
 	MetricHostMemoryPressure     = "host_memory_pressure_pct"
 	MetricHostNetworkUtilization = "host_network_utilization_pct"
-	MetricHostAvailableHeadroom  = "host_available_headroom_pct"
-	MetricObservedDemandMbps     = "observed_network_throughput_mbps"
+	// MetricHostConsumedCapacity is the used share of measured host capacity. The
+	// underlying field is available headroom, so it is inverted here and labeled as
+	// consumed capacity to avoid forecasting the wrong direction.
+	MetricHostConsumedCapacity = "host_consumed_capacity_pct"
+	MetricObservedDemandMbps   = "observed_network_throughput_mbps"
 )
 
 // CapacitySeries is one node-and-metric history. Different nodes and different metrics
@@ -52,7 +55,7 @@ func CapacitySeriesFromSamples(samples []storage.NodeCapacitySample) []CapacityS
 			add(sm.NodeID, MetricHostNetworkUtilization, CapacityPoint{At: sm.ObservedAt, Observed: *sm.NetUtilPct, Capacity: 100})
 		}
 		if sm.AvailableCapacityPct != nil {
-			add(sm.NodeID, MetricHostAvailableHeadroom, CapacityPoint{At: sm.ObservedAt, Observed: 100 - *sm.AvailableCapacityPct, Capacity: 100})
+			add(sm.NodeID, MetricHostConsumedCapacity, CapacityPoint{At: sm.ObservedAt, Observed: 100 - *sm.AvailableCapacityPct, Capacity: 100})
 		}
 		if sm.NetThroughputMbps != nil {
 			// Observed demand has no verified maximum here; Capacity stays 0 so a forecast

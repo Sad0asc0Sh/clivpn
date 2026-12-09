@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"clivpn/internal/automation"
+	"clivpn/internal/daemon"
 	"clivpn/internal/storage"
 )
 
@@ -25,6 +26,7 @@ Subcommands:
   graph                             Inspect infrastructure dependency edges (Zone -> DNS -> Endpoint -> Inbound -> Listener -> Node)
   unmatched                         Inspect unmatched DNS records, unmatched inbounds, and ambiguous associations
   diagnose                          Explain why each record/inbound remains unmatched or uncertain
+  coverage                          Per-resource monitoring coverage vs actual observations
   associate --record KEY --twin KEY  Record an operator-reviewed explicit record-to-inbound association
   associations                      List operator-reviewed associations
   unassociate --id ID               Remove one operator-reviewed association
@@ -40,23 +42,24 @@ Examples:
 `
 
 var inventoryValueFlags = map[string]bool{
-	"config":      true,
-	"node":        true,
-	"panel":       true,
-	"id":          true,
-	"inbound":     true,
-	"objective":   true,
-	"zone":        true,
-	"state":       true,
-	"history":     true,
-	"scope":       true,
-	"entity-type": true,
-	"limit":       true,
-	"record":      true,
-	"twin":        true,
-	"service":     true,
-	"reviewed-by": true,
-	"reason":      true,
+	"config":        true,
+	"node":          true,
+	"panel":         true,
+	"id":            true,
+	"inbound":       true,
+	"objective":     true,
+	"zone":          true,
+	"state":         true,
+	"history":       true,
+	"scope":         true,
+	"entity-type":   true,
+	"limit":         true,
+	"record":        true,
+	"twin":          true,
+	"service":       true,
+	"reviewed-by":   true,
+	"reason":        true,
+	"since-minutes": true,
 }
 
 func runInventoryCLI(out io.Writer, args []string) error {
@@ -83,6 +86,8 @@ func runInventoryCLI(out io.Writer, args []string) error {
 		return runInventoryUnmatchedCLI(out, rest)
 	case "diagnose":
 		return runInventoryDiagnoseCLI(out, rest)
+	case "coverage":
+		return runInventoryCoverageCLI(out, rest)
 	case "associate":
 		return runInventoryAssociateCLI(out, rest)
 	case "associations":
@@ -524,6 +529,53 @@ func runInventoryUnmatchedCLI(out io.Writer, args []string) error {
 	for _, e := range ambiguous {
 		fmt.Fprintf(out, "  [%s] %s -> %s evidence=%s reason=%s status=%s\n",
 			e.EdgeKind, e.SourceLabel, e.TargetLabel, e.EvidenceSource, e.MatchReason, e.VerificationStatus)
+	}
+	return nil
+}
+
+func runInventoryCoverageCLI(out io.Writer, args []string) error {
+	fs := flag.NewFlagSet("inventory coverage", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	cfgPath := fs.String("config", "", "config path")
+	nodeID := fs.String("node", "", "collector node ID (default panel.node_id)")
+	minutes := fs.Int("since-minutes", 15, "observation window in minutes")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	usageText := "Usage: clivpn inventory coverage [--node NODE] [--since-minutes N] [--config PATH] [--json]\n"
+	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, inventoryValueFlags), out, usageText); err != nil {
+		return err
+	} else if shown {
+		return nil
+	}
+	cfg, store, err := loadAIOConfigAndStore(*cfgPath)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	local := strings.TrimSpace(*nodeID)
+	if local == "" {
+		local = strings.TrimSpace(cfg.Panel.NodeID)
+	}
+	if local == "" {
+		local = "master"
+	}
+	if *minutes <= 0 {
+		*minutes = 15
+	}
+	_, cov, err := daemon.BuildCollectorInbounds(store, local, time.Now().UTC().Add(-time.Duration(*minutes)*time.Minute))
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		return writeJSONOut(out, cov)
+	}
+	fmt.Fprintf(out, "Monitoring coverage (node=%s, window=%dm)\n", local, *minutes)
+	fmt.Fprintf(out, "  configured: total=%d measured=%d unresolved=%d unavailable=%d stale=%d port_collisions=%d\n",
+		cov.Total, cov.Measured, cov.Unresolved, cov.Unavailable, cov.Stale, cov.PortCollision)
+	fmt.Fprintf(out, "  observed:   resources=%d configured_only=%d\n", cov.ObservedResources, cov.ConfiguredOnly)
+	fmt.Fprintln(out, "  Note: observed traffic proves activity on a port, not service ownership.")
+	for _, r := range cov.Resources {
+		fmt.Fprintf(out, "  - node=%s inbound=%d port=%d attribution=%s observed=%v attempts=%d\n",
+			r.NodeID, r.InboundID, r.Port, invOrDash(r.Attribution), r.Observed, r.Attempts)
 	}
 	return nil
 }

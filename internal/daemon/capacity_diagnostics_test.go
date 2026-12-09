@@ -7,10 +7,17 @@ import (
 
 	"clivpn/internal/benchmark/perf"
 	"clivpn/internal/storage"
+	xuisync "clivpn/internal/sync"
 )
 
 func TestRecordCapacityHistoryReportsFailuresAndPrunes(t *testing.T) {
 	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	origSnapshot := localHostSnapshot
+	localHostSnapshot = func(at time.Time) xuisync.HostMetricsSnapshot {
+		cpu, mem := 10.0, 20.0
+		return xuisync.HostMetricsSnapshot{CollectedAt: at, CPUPercent: &cpu, MemoryPercent: &mem, Source: "test"}
+	}
+	defer func() { localHostSnapshot = origSnapshot }()
 	st, err := storage.Open(filepath.Join(t.TempDir(), "capacity.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -23,7 +30,7 @@ func TestRecordCapacityHistoryReportsFailuresAndPrunes(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	diag := recordCapacityHistory(st, now)
+	diag := recordCapacityHistory(st, now, "master")
 	if !diag.Stale {
 		t.Fatalf("old capacity history must be reported stale: %+v", diag)
 	}
@@ -33,15 +40,15 @@ func TestRecordCapacityHistoryReportsFailuresAndPrunes(t *testing.T) {
 	if diag.Pruned != 1 {
 		t.Fatalf("old history must be pruned, got %+v", diag)
 	}
-	if latest, _ := st.LatestNodeCapacitySampleAt(); !latest.IsZero() {
-		t.Fatalf("old sample survived pruning: %v", latest)
+	if latest, _ := st.LatestNodeCapacitySampleAt(); latest.IsZero() || now.Sub(latest) > time.Minute {
+		t.Fatalf("expected a fresh local sample after pruning old history, got %v", latest)
 	}
 
 	// A closed database surfaces report/persist/prune failures instead of silence.
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	broken := recordCapacityHistory(st, now)
+	broken := recordCapacityHistory(st, now, "master")
 	if !broken.HasProblems() {
 		t.Fatalf("closed database must produce a problem diagnostic: %+v", broken)
 	}

@@ -729,7 +729,9 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 	for _, n := range nodes {
 		_ = s.store.UpsertPanelDiscoveredNode(n.ID, n.Name, n.Addr, n.Online, now)
 	}
-	persistedTwins, err := s.store.ReconcileInboundTwinsSnapshot(panelID, true, twins, now)
+	// The same evidence-derived completeness governs twin staleness: an offline node
+	// must not make its inbounds look missing upstream.
+	persistedTwins, err := s.store.ReconcileInboundTwinsSnapshot(panelID, snapshotComplete, twins, now)
 	if err != nil {
 		return SyncTargetOutcome{TargetKey: targetKey, Status: storage.InfraSyncStatusError, Error: redactErr(err)}, nil, err
 	}

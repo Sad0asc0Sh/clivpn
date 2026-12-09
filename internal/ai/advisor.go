@@ -169,15 +169,19 @@ type RecoveryOutcomeSummary struct {
 
 // FleetHealthSummary summarizes anonymized fleet counts and issues without IPs or secrets.
 type FleetHealthSummary struct {
-	Total          int      `json:"total"`
-	Online         int      `json:"online"`
-	Registered     int      `json:"registered"`
-	Stale          int      `json:"stale"`
-	Incompatible   int      `json:"incompatible"`
-	ActionRequired int      `json:"action_required"`
-	Upgrading      int      `json:"upgrading"`
-	Rollback       int      `json:"rollback"`
-	Alerts         []string `json:"alerts,omitempty"`
+	Total          int `json:"total"`
+	Online         int `json:"online"`
+	Registered     int `json:"registered"`
+	Stale          int `json:"stale"`
+	Incompatible   int `json:"incompatible"`
+	ActionRequired int `json:"action_required"`
+	Upgrading      int `json:"upgrading"`
+	Rollback       int `json:"rollback"`
+	// VersionUnknown counts registered agents whose version metadata is absent.
+	VersionUnknown      int            `json:"version_unknown,omitempty"`
+	MixedVersions       bool           `json:"mixed_versions,omitempty"`
+	VersionDistribution map[string]int `json:"version_distribution,omitempty"`
+	Alerts              []string       `json:"alerts,omitempty"`
 }
 
 // ComponentHealthItem captures a single platform subsystem health state.

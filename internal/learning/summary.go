@@ -1,6 +1,7 @@
 package learning
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -39,8 +40,10 @@ type SummaryOptions struct {
 	// AggregateWindows are explicitly aggregated per ISP; composition changes are
 	// reported separately from configuration revisions.
 	AggregateWindows []Window
-	Faults           []FaultEvent
-	Capacity         []CapacityPoint
+	// WindowCoverage accounts for windows omitted by the global sampling cap.
+	WindowCoverage WindowSamplingCoverage
+	Faults         []FaultEvent
+	Capacity       []CapacityPoint
 	// CapacitySeries are per-node, per-metric histories. When present they replace the
 	// legacy single Capacity slice so unrelated nodes are never one time series.
 	CapacitySeries []CapacitySeries
@@ -54,16 +57,17 @@ type SummaryOptions struct {
 // performance trends, recurring problems, capacity forecasts, observed infrastructure
 // shifts, and explicit uncertainty/missing evidence.
 type Summary struct {
-	GeneratedAt       time.Time             `json:"generated_at"`
-	Stats             DecisionStats         `json:"stats"`
-	CohortCoverage    CohortCoverage        `json:"cohort_coverage"`
-	Trends            []TrendReport         `json:"trends,omitempty"`
-	Recurring         []RecurringIssue      `json:"recurring_issues,omitempty"`
-	Forecasts         []CapacityForecast    `json:"capacity_forecasts,omitempty"`
-	Shifts            []InfrastructureShift `json:"infrastructure_shifts,omitempty"`
-	Uncertainty       []string              `json:"uncertainty,omitempty"`
-	MissingEvidence   []string              `json:"missing_evidence,omitempty"`
-	EvidenceFreshness string                `json:"evidence_freshness"`
+	GeneratedAt       time.Time              `json:"generated_at"`
+	Stats             DecisionStats          `json:"stats"`
+	CohortCoverage    CohortCoverage         `json:"cohort_coverage"`
+	WindowCoverage    WindowSamplingCoverage `json:"window_coverage"`
+	Trends            []TrendReport          `json:"trends,omitempty"`
+	Recurring         []RecurringIssue       `json:"recurring_issues,omitempty"`
+	Forecasts         []CapacityForecast     `json:"capacity_forecasts,omitempty"`
+	Shifts            []InfrastructureShift  `json:"infrastructure_shifts,omitempty"`
+	Uncertainty       []string               `json:"uncertainty,omitempty"`
+	MissingEvidence   []string               `json:"missing_evidence,omitempty"`
+	EvidenceFreshness string                 `json:"evidence_freshness"`
 }
 
 // BuildSummary evaluates decision memory and optional measurement series. Every result is
@@ -74,8 +78,14 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 		now = time.Now().UTC()
 	}
 	sum := Summary{
-		GeneratedAt: now,
-		Stats:       AnalyzeDecisionMemory(records),
+		GeneratedAt:    now,
+		Stats:          AnalyzeDecisionMemory(records),
+		WindowCoverage: opts.WindowCoverage,
+	}
+	if opts.WindowCoverage.OmittedBySampleLimit > 0 {
+		sum.Uncertainty = append(sum.Uncertainty,
+			fmt.Sprintf("%d measurement window(s) omitted by the global sampling limit; this is not missing evidence",
+				opts.WindowCoverage.OmittedBySampleLimit))
 	}
 	if len(records) == 0 {
 		sum.MissingEvidence = append(sum.MissingEvidence, "decision_memory_empty")
@@ -155,16 +165,28 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 		}
 	}
 	if len(opts.AggregateWindows) > 0 {
-		rep := AnalyzeWindowSeries(opts.AggregateWindows, TrendOptions{Now: now})
-		rep.ResourceKey = "aggregate"
-		sum.Trends = append(sum.Trends, rep)
-		for _, sh := range rep.Shifts {
-			key := sh.Kind + "|" + sh.Before + "|" + sh.After + "|" + sh.At.String()
-			if seenShift[key] || len(sum.Shifts) >= 12 {
-				continue
+		aggGroups := map[string][]Window{}
+		for _, w := range opts.AggregateWindows {
+			k := strings.ToUpper(strings.TrimSpace(w.ISPFamily)) + "|" + strings.TrimSpace(w.WorkloadID)
+			aggGroups[k] = append(aggGroups[k], w)
+		}
+		aggKeys := make([]string, 0, len(aggGroups))
+		for k := range aggGroups {
+			aggKeys = append(aggKeys, k)
+		}
+		sort.Strings(aggKeys)
+		for _, k := range aggKeys {
+			rep := AnalyzeWindowSeries(aggGroups[k], TrendOptions{Now: now})
+			rep.ResourceKey = "aggregate|" + k
+			sum.Trends = append(sum.Trends, rep)
+			for _, sh := range rep.Shifts {
+				key := sh.Kind + "|" + sh.Before + "|" + sh.After + "|" + sh.At.String()
+				if seenShift[key] || len(sum.Shifts) >= 12 {
+					continue
+				}
+				seenShift[key] = true
+				sum.Shifts = append(sum.Shifts, sh)
 			}
-			seenShift[key] = true
-			sum.Shifts = append(sum.Shifts, sh)
 		}
 	}
 	if len(opts.Windows) == 0 && len(opts.AggregateWindows) == 0 {
@@ -231,6 +253,7 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 		sum.Uncertainty = append(sum.Uncertainty, "capacity projection is inconclusive and must not be used as a provisioning trigger")
 	}
 	sum.MissingEvidence = dedupe(sum.MissingEvidence)
+	sum.Uncertainty = dedupe(sum.Uncertainty)
 	return sum
 }
 
