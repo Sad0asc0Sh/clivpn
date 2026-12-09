@@ -60,6 +60,29 @@ func NewRevisionResolver(store *storage.Store, twins []storage.InboundDigitalTwi
 	}
 }
 
+// mergeAttribution keeps the most conservative attribution state across contributors.
+func mergeAttribution(existing, observed string) string {
+	rank := func(v string) int {
+		switch v {
+		case "unresolved_attribution":
+			return 3
+		case "mixed":
+			return 2
+		case "measured_local":
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(observed) > rank(existing) {
+		return observed
+	}
+	if existing == "" {
+		return observed
+	}
+	return existing
+}
+
 // WindowsFromPassive builds resource-level windows: one per (window start, ISP, node,
 // inbound). It never combines distinct inbound identities and never attaches a current
 // configuration revision to historical telemetry. Missing counters stay missing.
@@ -102,6 +125,7 @@ func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisions RevisionLoo
 			}
 			groups[k] = a
 		}
+		a.w.Attribution = mergeAttribution(a.w.Attribution, r.Attribution)
 		a.w.Attempts += r.Attempts
 		a.w.Successes += r.OK
 		a.w.DownloadMbps += r.GoodputKBps * 8 / 1000
@@ -178,6 +202,7 @@ func AggregateWindows(resourceWindows []Window) []Window {
 			groups[k] = a
 		}
 		a.w.InboundCount++
+		a.w.Attribution = mergeAttribution(a.w.Attribution, rw.Attribution)
 		a.w.Attempts += rw.Attempts
 		a.w.Successes += rw.Successes
 		a.w.DownloadMbps += rw.DownloadMbps

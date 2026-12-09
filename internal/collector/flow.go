@@ -65,9 +65,12 @@ type RouteKey struct {
 	Protocol  string `json:"protocol"`
 	Transport string `json:"transport"`
 	Security  string `json:"security"`
-	ASN       uint   `json:"asn"`
-	ISP       string `json:"isp"`
-	Province  string `json:"province"`
+	// Attribution carries the inbound-attribution state from the collector metadata
+	// into storage so an unresolved observation is never read as verified ownership.
+	Attribution string `json:"attribution,omitempty"`
+	ASN         uint   `json:"asn"`
+	ISP         string `json:"isp"`
+	Province    string `json:"province"`
 }
 
 // BucketSnapshot is one flushed 1-minute route bucket.
@@ -376,6 +379,7 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 	route := RouteKey{
 		NodeID: meta.NodeID, InboundID: meta.InboundID, Port: meta.Port,
 		Protocol: meta.Protocol, Transport: meta.Transport, Security: meta.Security,
+		Attribution: meta.Attribution,
 	}
 	gi := ft.resolve(clientPrefix)
 	route.ASN, route.ISP, route.Province = gi.ASN, gi.ISP, gi.Province

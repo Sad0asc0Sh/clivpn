@@ -74,7 +74,10 @@ type Window struct {
 	ConfigRevision  string `json:"config_revision,omitempty"`
 	// RevisionSource is "history" only when the revision was resolved from evidence
 	// valid at measurement time; otherwise "unknown" or "mixed_composition".
-	RevisionSource     string  `json:"revision_source,omitempty"`
+	RevisionSource string `json:"revision_source,omitempty"`
+	// Attribution is the inbound-attribution evidence state (measured_local,
+	// unresolved_attribution, mixed, ...), never a verified ownership claim.
+	Attribution        string  `json:"attribution,omitempty"`
 	Attempts           int     `json:"attempts"`
 	Successes          int     `json:"successes"`
 	DownloadMbps       float64 `json:"download_mbps"`

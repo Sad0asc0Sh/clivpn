@@ -11,16 +11,18 @@ import (
 // distribution slices so upstream performance analyzers never coerce missing slices
 // into measured zeros.
 type PassiveRouteWindow struct {
-	WindowStart         time.Time
-	NodeID              string
-	InboundID           int
-	Port                uint16
-	Protocol            string
-	Transport           string
-	Security            string
-	ASN                 uint
-	ISP                 string
-	Province            string
+	WindowStart time.Time
+	NodeID      string
+	InboundID   int
+	Port        uint16
+	Protocol    string
+	Transport   string
+	Security    string
+	ASN         uint
+	ISP         string
+	Province    string
+	// Attribution is the inbound-attribution evidence state, never an ownership claim.
+	Attribution         string
 	Attempts            int
 	OK                  int
 	HandshakeFail       int
@@ -223,7 +225,7 @@ func (s *Store) ListServiceProbeSamples(since time.Time, serviceID string, limit
 // by node and/or inbound ID over [since, until). If until is zero, no upper bound applies.
 func (s *Store) ListPassiveRouteWindows(since, until time.Time, nodeID string, inboundID int) ([]PassiveRouteWindow, error) {
 	q := `SELECT window_start, node_id, inbound_id, port, protocol, transport, COALESCE(security,''),
-		asn, isp, province, attempts, handshake_ok, handshake_fail, early_drops,
+		COALESCE(attribution,''), asn, isp, province, attempts, handshake_ok, handshake_fail, early_drops,
 		COALESCE(rtt_samples,''), COALESCE(rtt_p50,0), COALESCE(rtt_p95,0),
 		COALESCE(handshake_samples,''), COALESCE(handshake_p50,0), COALESCE(handshake_p95,0),
 		COALESCE(session_durations,''), COALESCE(peak_concurrent_conns,-1),
@@ -256,7 +258,7 @@ func (s *Store) ListPassiveRouteWindows(since, until time.Time, nodeID string, i
 		var rttJSON, hsJSON, durJSON string
 		if err := rows.Scan(
 			&ws, &w.NodeID, &w.InboundID, &w.Port, &w.Protocol, &w.Transport, &w.Security,
-			&w.ASN, &w.ISP, &w.Province, &w.Attempts, &w.OK, &w.HandshakeFail, &w.EarlyDrops,
+			&w.Attribution, &w.ASN, &w.ISP, &w.Province, &w.Attempts, &w.OK, &w.HandshakeFail, &w.EarlyDrops,
 			&rttJSON, &w.P50, &w.P95,
 			&hsJSON, &w.HandshakeP50, &w.HandshakeP95,
 			&durJSON, &w.PeakConcurrentConns,

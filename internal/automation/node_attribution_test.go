@@ -62,6 +62,51 @@ func TestNodeAttributionUnresolvedWhenOnlyFleetNodesExist(t *testing.T) {
 	}
 }
 
+func TestInboundSnapshotCompletenessFollowsPanelObservation(t *testing.T) {
+	now := time.Date(2026, 12, 8, 21, 0, 0, 0, time.UTC)
+	panelState := &phase3MockPanelState{
+		nodes: []map[string]any{
+			{"id": "node-2", "name": "Node Two", "address": "198.51.100.20", "online": true},
+		},
+		inbounds: []map[string]any{
+			{"id": 1, "port": 443, "listen": "0.0.0.0", "protocol": "vless", "remark": "Fast", "enable": true, "nodeId": "node-2"},
+		},
+	}
+	st, _, build := attributionFixture(t, panelState, &now)
+	defer st.Close()
+	if _, err := build(st).SyncAll(context.Background(), SyncOptions{Trigger: "startup"}); err != nil {
+		t.Fatalf("startup sync: %v", err)
+	}
+	if inbs, _ := st.Inbounds(); len(inbs) != 1 {
+		t.Fatalf("expected one inbound, got %+v", inbs)
+	}
+
+	// Node goes offline and the inbound disappears from the list: partial observation.
+	now = now.Add(5 * time.Minute)
+	panelState.mu.Lock()
+	panelState.nodes[0]["online"] = false
+	panelState.inbounds = nil
+	panelState.mu.Unlock()
+	if _, err := build(st).SyncAll(context.Background(), SyncOptions{Trigger: "periodic"}); err != nil {
+		t.Fatalf("partial sync: %v", err)
+	}
+	if inbs, _ := st.Inbounds(); len(inbs) != 1 {
+		t.Fatalf("partial observation must not retire rows: %+v", inbs)
+	}
+
+	// Node back online with a complete (empty) list: the claim is retired.
+	now = now.Add(5 * time.Minute)
+	panelState.mu.Lock()
+	panelState.nodes[0]["online"] = true
+	panelState.mu.Unlock()
+	if _, err := build(st).SyncAll(context.Background(), SyncOptions{Trigger: "periodic"}); err != nil {
+		t.Fatalf("complete sync: %v", err)
+	}
+	if inbs, _ := st.Inbounds(); len(inbs) != 0 {
+		t.Fatalf("complete observation must retire absent rows: %+v", inbs)
+	}
+}
+
 func TestOperatorAssociationResolvesNodeWithoutGuessing(t *testing.T) {
 	now := time.Date(2026, 12, 8, 20, 50, 0, 0, time.UTC)
 	panelState := &phase3MockPanelState{

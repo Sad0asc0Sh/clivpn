@@ -241,12 +241,19 @@ func AnalyzeWindowSeries(windows []Window, opts TrendOptions) TrendReport {
 		}
 	}
 	segment := windows[start:]
+	var sawUnresolvedAttribution bool
 	for _, w := range segment {
 		if w.RevisionSource == RevisionSourceHistory {
 			rep.Uncertainty = append(rep.Uncertainty,
 				"configuration revisions are bound from observations at or before each window; they are not proof of the live configuration at measurement time")
-			break
 		}
+		if w.Attribution == "unresolved_attribution" || w.Attribution == "mixed" {
+			sawUnresolvedAttribution = true
+		}
+	}
+	if sawUnresolvedAttribution {
+		rep.Uncertainty = append(rep.Uncertainty,
+			"route attribution is unresolved for part of the series; node identity is a local observation, not verified resource ownership")
 	}
 	if len(segment) < opts.MinWindows {
 		rep.MissingEvidence = append(rep.MissingEvidence, fmt.Sprintf("insufficient_windows:%d<%d", len(segment), opts.MinWindows))

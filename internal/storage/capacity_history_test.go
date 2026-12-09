@@ -47,8 +47,8 @@ func TestCapacityHistoryPreservesMissingVersusMeasuredZero(t *testing.T) {
 		t.Fatalf("measured metric lost: %+v", list[1])
 	}
 
-	if err := st2.PruneCapacityHistory(at.Add(30 * time.Second)); err != nil {
-		t.Fatal(err)
+	if n, err := st2.PruneCapacityHistory(at.Add(30 * time.Second)); err != nil || n != 1 {
+		t.Fatalf("prune: n=%d err=%v", n, err)
 	}
 	if list, _ := st2.ListNodeCapacitySamples(at.Add(-time.Hour), "", 10); len(list) != 1 {
 		t.Fatalf("expected one retained sample, got %+v", list)

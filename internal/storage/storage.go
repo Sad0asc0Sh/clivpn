@@ -20,12 +20,15 @@ import (
 // Bucket is the storage-side 1-minute bucket received from a collector
 // (local or remote). Route fields contain geo attributes only.
 type Bucket struct {
-	NodeID              string    `json:"node_id"`
-	InboundID           int       `json:"inbound_id"`
-	Port                uint16    `json:"port"`
-	Protocol            string    `json:"protocol"`
-	Transport           string    `json:"transport"`
-	Security            string    `json:"security,omitempty"`
+	NodeID    string `json:"node_id"`
+	InboundID int    `json:"inbound_id"`
+	Port      uint16 `json:"port"`
+	Protocol  string `json:"protocol"`
+	Transport string `json:"transport"`
+	Security  string `json:"security,omitempty"`
+	// Attribution is the inbound-attribution evidence state (measured_local,
+	// unresolved_attribution, mixed, ...). It is never an ownership claim.
+	Attribution         string    `json:"attribution,omitempty"`
 	ASN                 uint      `json:"asn"`
 	ISP                 string    `json:"isp"`
 	Province            string    `json:"province"`
@@ -135,6 +138,7 @@ CREATE TABLE IF NOT EXISTS route_metrics_5m (
 	up_retrans_pkts INTEGER NOT NULL DEFAULT 0,
 	up_throttled_flows INTEGER NOT NULL DEFAULT 0,
 	up_goodput_kbps REAL NOT NULL DEFAULT 0,
+	attribution TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (window_start, node_id, inbound_id, port, protocol, transport, asn, isp, province)
 );
 CREATE TABLE IF NOT EXISTS probe_events (
@@ -242,6 +246,11 @@ func migrate(db *sql.DB) error {
 	}); err != nil {
 		return err
 	}
+	if err := ensureColumns(db, "route_metrics_5m", []colDef{
+		{name: "attribution", ddl: "TEXT NOT NULL DEFAULT ''"},
+	}); err != nil {
+		return err
+	}
 	if err := migrateRemediation(db); err != nil {
 		return err
 	}
@@ -279,6 +288,9 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	if err := migrateInventoryAssociations(db); err != nil {
+		return err
+	}
+	if err := migrateInboundClaims(db); err != nil {
 		return err
 	}
 	if err := migrateCapacityHistory(db); err != nil {
@@ -404,7 +416,7 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 	for _, b := range buckets {
 		w := b.WindowStart.Truncate(5 * time.Minute).Unix()
 		var existing, existingHS, existingDur sql.NullString
-		var oldSec string
+		var oldSec, oldAttribution string
 		var a, ok, f, e, oldData, oldRetrans, oldActive, oldThrottled int
 		var oldUpData, oldUpRetrans, oldUpThrottled int
 		var oldPeak int = -1
@@ -414,13 +426,13 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			COALESCE(security,''), COALESCE(data_pkts,0), COALESCE(retrans_pkts,0),
 			COALESCE(active_flows,0), COALESCE(throttled_flows,0), COALESCE(goodput_kbps,0),
 			COALESCE(up_data_pkts,0), COALESCE(up_retrans_pkts,0),
-			COALESCE(up_throttled_flows,0), COALESCE(up_goodput_kbps,0)
+			COALESCE(up_throttled_flows,0), COALESCE(up_goodput_kbps,0), COALESCE(attribution,'')
 			FROM route_metrics_5m WHERE window_start=? AND node_id=? AND inbound_id=? AND port=?
 			AND protocol=? AND transport=? AND asn=? AND isp=? AND province=?`,
 			w, b.NodeID, b.InboundID, b.Port, b.Protocol, b.Transport, b.ASN, b.ISP, b.Province).
 			Scan(&a, &ok, &f, &e, &existing, &existingHS, &existingDur, &oldPeak,
 				&oldSec, &oldData, &oldRetrans, &oldActive, &oldThrottled, &oldGoodput,
-				&oldUpData, &oldUpRetrans, &oldUpThrottled, &oldUpGoodput)
+				&oldUpData, &oldUpRetrans, &oldUpThrottled, &oldUpGoodput, &oldAttribution)
 		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
@@ -486,8 +498,8 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			 attempts,handshake_ok,handshake_fail,early_drops,rtt_samples,rtt_p50,rtt_p95,
 			 handshake_samples,handshake_p50,handshake_p95,session_durations,peak_concurrent_conns,
 			 security,data_pkts,retrans_pkts,active_flows,throttled_flows,goodput_kbps,
-			 up_data_pkts,up_retrans_pkts,up_throttled_flows,up_goodput_kbps)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			 up_data_pkts,up_retrans_pkts,up_throttled_flows,up_goodput_kbps,attribution)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT DO UPDATE SET
 			 attempts=excluded.attempts, handshake_ok=excluded.handshake_ok,
 			 handshake_fail=excluded.handshake_fail, early_drops=excluded.early_drops,
@@ -498,7 +510,8 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			 retrans_pkts=excluded.retrans_pkts, active_flows=excluded.active_flows,
 			 throttled_flows=excluded.throttled_flows, goodput_kbps=excluded.goodput_kbps,
 			 up_data_pkts=excluded.up_data_pkts, up_retrans_pkts=excluded.up_retrans_pkts,
-			 up_throttled_flows=excluded.up_throttled_flows, up_goodput_kbps=excluded.up_goodput_kbps`,
+			 up_throttled_flows=excluded.up_throttled_flows, up_goodput_kbps=excluded.up_goodput_kbps,
+			 attribution=excluded.attribution`,
 			w, b.NodeID, b.InboundID, b.Port, b.Protocol, b.Transport, b.ASN, b.ISP, b.Province,
 			a+b.Attempts, ok+b.OK, f+b.Fail, e+b.EarlyDrops, string(sb),
 			stats.Percentile(samples, 50), stats.Percentile(samples, 95),
@@ -507,12 +520,36 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			sec, oldData+b.DataPkts, oldRetrans+b.RetransPkts,
 			oldActive+b.ActiveFlows, oldThrottled+b.ThrottledFlows, goodput,
 			oldUpData+b.UpDataPkts, oldUpRetrans+b.UpRetransPkts,
-			oldUpThrottled+b.UpThrottledFlows, upGoodput)
+			oldUpThrottled+b.UpThrottledFlows, upGoodput, mergeAttribution(oldAttribution, b.Attribution))
 		if err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// mergeAttribution keeps the most conservative evidence state: an unresolved
+// observation can never be upgraded to measured ownership by a later merge.
+func mergeAttribution(existing, observed string) string {
+	rank := func(v string) int {
+		switch v {
+		case "unresolved_attribution":
+			return 3
+		case "mixed":
+			return 2
+		case "measured_local":
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(observed) > rank(existing) {
+		return observed
+	}
+	if existing == "" {
+		return observed
+	}
+	return existing
 }
 
 func (s *Store) InsertProbeEvents(events []ProbeEvent) error {
@@ -627,42 +664,104 @@ func (s *Store) ReconcileInbounds(scope InboundReconcileScope, inbs []Inbound) e
 	}
 	defer tx.Rollback()
 
-	keepByID := map[int]map[string]bool{}
+	observed := map[int]map[string]bool{}
 	for _, i := range inbs {
-		if keepByID[i.ID] == nil {
-			keepByID[i.ID] = map[string]bool{}
+		if observed[i.ID] == nil {
+			observed[i.ID] = map[string]bool{}
 		}
-		keepByID[i.ID][i.NodeID] = true
+		observed[i.ID][i.NodeID] = true
 	}
-	if scope.Complete && len(keepByID) > 0 {
-		ids := make([]any, 0, len(keepByID))
-		placeholders := make([]string, 0, len(keepByID))
-		for id := range keepByID {
-			ids = append(ids, id)
-			placeholders = append(placeholders, "?")
-		}
+	nowUnix := unixOrZero(time.Now().UTC())
+	if scope.Complete {
 		if scope.AdoptLegacy {
 			var otherSources int
 			if err := tx.QueryRow(`SELECT COUNT(DISTINCT source_key) FROM inbounds WHERE source_key <> ''`).Scan(&otherSources); err != nil {
 				return err
 			}
 			if otherSources == 0 {
-				args := append([]any{source}, ids...)
-				if _, err := tx.Exec(`UPDATE inbounds SET source_key=? WHERE source_key='' AND id IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+				rows, err := tx.Query(`SELECT id,node_id FROM inbounds WHERE source_key=''`)
+				if err != nil {
+					return err
+				}
+				type pair struct {
+					id   int
+					node string
+				}
+				var legacy []pair
+				for rows.Next() {
+					var p pair
+					if err := rows.Scan(&p.id, &p.node); err != nil {
+						_ = rows.Close()
+						return err
+					}
+					if observed[p.id] != nil {
+						legacy = append(legacy, p)
+					}
+				}
+				if err := rows.Err(); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				_ = rows.Close()
+				for _, p := range legacy {
+					if _, err := tx.Exec(`UPDATE inbounds SET source_key=? WHERE id=? AND node_id=? AND source_key=''`, source, p.id, p.node); err != nil {
+						return err
+					}
+					if _, err := tx.Exec(`INSERT INTO inbound_claims (source_key,id,node_id,observed_at) VALUES (?,?,?,?)
+						ON CONFLICT(source_key,id,node_id) DO UPDATE SET observed_at=excluded.observed_at`,
+						source, p.id, p.node, nowUnix); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		// Retire only this source's claims that a complete snapshot no longer contains.
+		// A shared (id,node) row survives while any other source still claims it.
+		rows, err := tx.Query(`SELECT id,node_id FROM inbound_claims WHERE source_key=?`, source)
+		if err != nil {
+			return err
+		}
+		type pair struct {
+			id   int
+			node string
+		}
+		var retired []pair
+		for rows.Next() {
+			var p pair
+			if err := rows.Scan(&p.id, &p.node); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if observed[p.id][p.node] {
+				continue
+			}
+			retired = append(retired, p)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		for _, p := range retired {
+			if _, err := tx.Exec(`DELETE FROM inbound_claims WHERE source_key=? AND id=? AND node_id=?`, source, p.id, p.node); err != nil {
+				return err
+			}
+			var remaining int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM inbound_claims WHERE id=? AND node_id=?`, p.id, p.node).Scan(&remaining); err != nil {
+				return err
+			}
+			if remaining == 0 {
+				if _, err := tx.Exec(`DELETE FROM inbounds WHERE id=? AND node_id=?`, p.id, p.node); err != nil {
 					return err
 				}
 			}
 		}
-		for id, keep := range keepByID {
-			nodePlaceholders := make([]string, 0, len(keep))
-			args := []any{source, id}
-			for node := range keep {
-				nodePlaceholders = append(nodePlaceholders, "?")
-				args = append(args, node)
-			}
-			if _, err := tx.Exec(`DELETE FROM inbounds WHERE source_key=? AND id=? AND node_id NOT IN (`+strings.Join(nodePlaceholders, ",")+`)`, args...); err != nil {
-				return err
-			}
+	}
+	for _, i := range inbs {
+		if _, err := tx.Exec(`INSERT INTO inbound_claims (source_key,id,node_id,observed_at) VALUES (?,?,?,?)
+			ON CONFLICT(source_key,id,node_id) DO UPDATE SET observed_at=excluded.observed_at`,
+			source, i.ID, i.NodeID, nowUnix); err != nil {
+			return err
 		}
 	}
 	for _, i := range inbs {
@@ -672,6 +771,20 @@ func (s *Store) ReconcileInbounds(scope InboundReconcileScope, inbs []Inbound) e
 		}
 	}
 	return tx.Commit()
+}
+
+func migrateInboundClaims(db *sql.DB) error {
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS inbound_claims (
+		source_key TEXT NOT NULL,
+		id INTEGER NOT NULL,
+		node_id TEXT NOT NULL,
+		observed_at INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (source_key, id, node_id)
+	)`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_inbound_claims_pair ON inbound_claims (id, node_id)`)
+	return err
 }
 
 func (s *Store) Nodes() ([]Node, error) {
@@ -719,6 +832,7 @@ type Cell struct {
 	Protocol         string
 	Transport        string
 	Security         string
+	Attribution      string
 	Attempts         int
 	OK               int
 	EarlyDrops       int
@@ -765,7 +879,7 @@ func (s *Store) CellsRange(from, to time.Time) ([]Cell, error) {
 }
 
 func (s *Store) cellsRange(fromUnix, toUnix int64) ([]Cell, error) {
-	q := `SELECT asn,isp,province,node_id,inbound_id,protocol,transport,COALESCE(security,''),
+	q := `SELECT asn,isp,province,node_id,inbound_id,protocol,transport,COALESCE(security,''),COALESCE(attribution,''),
 		attempts,handshake_ok,early_drops,rtt_samples,
 		COALESCE(data_pkts,0),COALESCE(retrans_pkts,0),COALESCE(active_flows,0),COALESCE(throttled_flows,0),COALESCE(goodput_kbps,0),
 		COALESCE(up_data_pkts,0),COALESCE(up_retrans_pkts,0),COALESCE(up_throttled_flows,0),COALESCE(up_goodput_kbps,0)
@@ -791,7 +905,7 @@ func (s *Store) cellsRange(fromUnix, toUnix int64) ([]Cell, error) {
 	for rows.Next() {
 		var c Cell
 		var samplesJSON string
-		if err := rows.Scan(&c.ASN, &c.ISP, &c.Province, &c.NodeID, &c.InboundID, &c.Protocol, &c.Transport, &c.Security,
+		if err := rows.Scan(&c.ASN, &c.ISP, &c.Province, &c.NodeID, &c.InboundID, &c.Protocol, &c.Transport, &c.Security, &c.Attribution,
 			&c.Attempts, &c.OK, &c.EarlyDrops, &samplesJSON,
 			&c.DataPkts, &c.RetransPkts, &c.ActiveFlows, &c.ThrottledFlows, &c.GoodputKBps,
 			&c.UpDataPkts, &c.UpRetransPkts, &c.UpThrottledFlows, &c.UpGoodputKBps); err != nil {
@@ -813,6 +927,7 @@ func (s *Store) cellsRange(fromUnix, toUnix int64) ([]Cell, error) {
 		if a.cell.Security == "" && c.Security != "" {
 			a.cell.Security = c.Security
 		}
+		a.cell.Attribution = mergeAttribution(a.cell.Attribution, c.Attribution)
 		a.cell.Attempts += c.Attempts
 		a.cell.OK += c.OK
 		a.cell.EarlyDrops += c.EarlyDrops

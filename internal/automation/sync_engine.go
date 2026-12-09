@@ -710,9 +710,18 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 		})
 		twins = append(twins, BuildInboundDigitalTwinWithAttribution(panelID, nodeID, nodeNames[nodeID], inb, attribution, source, objectiveOverrides))
 	}
+	// A snapshot is complete only when every panel node is online: an offline node may
+	// hide inbounds, so its absence must never retire another observation's rows.
+	snapshotComplete := true
+	for _, n := range nodes {
+		if !n.Online {
+			snapshotComplete = false
+			break
+		}
+	}
 	if err := s.store.ReconcileInbounds(storage.InboundReconcileScope{
 		SourceKey:   "panel:" + panelID,
-		Complete:    true,
+		Complete:    snapshotComplete,
 		AdoptLegacy: true,
 	}, sinbs); err != nil {
 		return SyncTargetOutcome{TargetKey: targetKey, Status: storage.InfraSyncStatusError, Error: redactErr(err)}, nil, err

@@ -61,6 +61,31 @@ func TestReconcileInboundsIsScopedAndCompletenessAware(t *testing.T) {
 	}
 }
 
+func TestReconcileInboundsSharedPairSurvivesWhileAnotherSourceClaimsIt(t *testing.T) {
+	st := openScopeStore(t)
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:a", Complete: true}, []Inbound{{ID: 1, NodeID: "shared", Port: 1001}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:b", Complete: true}, []Inbound{{ID: 1, NodeID: "shared", Port: 1001}}); err != nil {
+		t.Fatal(err)
+	}
+	// Source A drops the shared (id,node): source B still claims it, so the row stays.
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:a", Complete: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := st.Inbounds()
+	if len(list) != 1 || list[0].NodeID != "shared" {
+		t.Fatalf("shared row was deleted while another source still claims it: %+v", list)
+	}
+	// Once the last claim disappears, the row is removed.
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:b", Complete: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := st.Inbounds(); len(list) != 0 {
+		t.Fatalf("unclaimed row survived: %+v", list)
+	}
+}
+
 func TestReconcileInboundsLegacyAdoptionRequiresSingleSource(t *testing.T) {
 	st := openScopeStore(t)
 	// Legacy row written before source-scoped reconciliation.

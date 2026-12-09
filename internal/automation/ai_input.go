@@ -85,6 +85,7 @@ func BuildAIInputWithPolicy(store *storage.Store, cfg *config.Config, since time
 			Protocol:      c.Protocol,
 			Transport:     c.Transport,
 			Security:      sec,
+			Attribution:   c.Attribution,
 			Success:       success,
 			P50:           c.P50,
 			P95:           c.P95,

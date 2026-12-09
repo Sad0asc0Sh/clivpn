@@ -787,8 +787,9 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 						fmt.Fprintf(os.Stderr, "decision memory sync: %s\n", orchestration.RedactString(lerr.Error()))
 					}
 					_ = store.PruneDecisionMemory(5000)
-					recordCapacityHistory(store, now)
-					_ = store.PruneCapacityHistory(now.Add(-30 * 24 * time.Hour))
+					if diag := recordCapacityHistory(store, now); diag.HasProblems() {
+						fmt.Fprintf(os.Stderr, "capacity history: %s\n", diag.String())
+					}
 				}()
 			}
 		case <-digestCheckTick.C:
@@ -1179,7 +1180,8 @@ func toStorageBuckets(bs []collector.BucketSnapshot) []storage.Bucket {
 		out = append(out, storage.Bucket{
 			NodeID: b.Route.NodeID, InboundID: b.Route.InboundID, Port: b.Route.Port,
 			Protocol: b.Route.Protocol, Transport: b.Route.Transport, Security: b.Route.Security,
-			ASN: b.Route.ASN, ISP: b.Route.ISP, Province: b.Route.Province,
+			Attribution: b.Route.Attribution,
+			ASN:         b.Route.ASN, ISP: b.Route.ISP, Province: b.Route.Province,
 			WindowStart: b.WindowStart, Attempts: b.Attempts, OK: b.HandshakeOK,
 			Fail: b.HandshakeFail, EarlyDrops: b.EarlyDrops, Samples: b.Samples,
 			HandshakeSamples: b.HandshakeSamples, SessionDurations: b.SessionDurations,
@@ -1204,14 +1206,45 @@ func toStorageEvents(es []collector.ProbeEvent) []storage.ProbeEvent {
 	return out
 }
 
-// BuildAIInput assembles the anonymized aggregated snapshot for the AI advisor
-// using the unified automation snapshot builder and active objective setting.
+// CapacityCollectionDiagnostic reports what capacity collection could and could not do.
+// Missing metrics, stale history and database failures are distinct states.
+type CapacityCollectionDiagnostic struct {
+	Nodes          int    `json:"nodes"`
+	Samples        int    `json:"samples"`
+	MissingMetrics int    `json:"missing_metrics"`
+	Stale          bool   `json:"stale"`
+	ReportError    string `json:"report_error,omitempty"`
+	PersistError   string `json:"persist_error,omitempty"`
+	PruneError     string `json:"prune_error,omitempty"`
+	Pruned         int64  `json:"pruned"`
+}
+
+// HasProblems reports whether the diagnostic needs operator visibility.
+func (d CapacityCollectionDiagnostic) HasProblems() bool {
+	return d.ReportError != "" || d.PersistError != "" || d.PruneError != "" || d.Stale
+}
+
+func (d CapacityCollectionDiagnostic) String() string {
+	return fmt.Sprintf("nodes=%d samples=%d missing_metrics=%d stale=%v pruned=%d report_error=%q persist_error=%q prune_error=%q",
+		d.Nodes, d.Samples, d.MissingMetrics, d.Stale, d.Pruned, d.ReportError, d.PersistError, d.PruneError)
+}
+
 // recordCapacityHistory persists measured host capacity so learning can forecast from a
-// real management-plane baseline. Unmeasured metrics stay NULL (never zero).
-func recordCapacityHistory(store *storage.Store, now time.Time) {
+// real management-plane baseline. Unmeasured metrics stay NULL (never zero). Every
+// failure mode is returned instead of being silently discarded.
+func recordCapacityHistory(store *storage.Store, now time.Time) CapacityCollectionDiagnostic {
+	diag := CapacityCollectionDiagnostic{}
+	if latest, err := store.LatestNodeCapacitySampleAt(); err == nil {
+		diag.Stale = !latest.IsZero() && now.Sub(latest) > 24*time.Hour
+	} else {
+		diag.PersistError = "read capacity history: " + err.Error()
+	}
 	rep, err := perf.BuildClusterPerformanceReport(store, perf.DefaultOptions(), now)
 	if err != nil {
-		return
+		diag.ReportError = err.Error()
+	} else {
+		diag.Nodes = len(rep.NodeCapacities)
+		diag.MissingMetrics = countIncompleteCapacity(rep.NodeCapacities)
 	}
 	var samples []storage.NodeCapacitySample
 	for _, nc := range rep.NodeCapacities {
@@ -1240,7 +1273,30 @@ func recordCapacityHistory(store *storage.Store, now time.Time) {
 			samples = append(samples, sm)
 		}
 	}
-	_ = store.RecordNodeCapacitySamples(samples)
+	diag.Samples = len(samples)
+	if len(samples) > 0 {
+		if err := store.RecordNodeCapacitySamples(samples); err != nil {
+			diag.PersistError = err.Error()
+		}
+	}
+	if n, err := store.PruneCapacityHistory(now.Add(-30 * 24 * time.Hour)); err != nil {
+		diag.PruneError = err.Error()
+	} else {
+		diag.Pruned = n
+	}
+	return diag
+}
+
+// countIncompleteCapacity counts nodes with at least one unmeasured capacity metric.
+func countIncompleteCapacity(nodes []perf.NodeCapacityView) int {
+	n := 0
+	for _, nc := range nodes {
+		if nc.CPUUtilization.State != perf.StateMeasured || nc.MemoryPressure.State != perf.StateMeasured ||
+			nc.NetworkUtilization.State != perf.StateMeasured || nc.AvailableCapacity.State != perf.StateMeasured {
+			n++
+		}
+	}
+	return n
 }
 
 func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {

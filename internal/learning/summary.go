@@ -17,8 +17,23 @@ const (
 	CapacityUnreadable     = "unreadable"
 )
 
+// CohortCoverage accounts for bounded cohort analysis. Omitted cohorts were not
+// analyzed on this page; they are never reported as missing measurements.
+type CohortCoverage struct {
+	Total     int    `json:"total"`
+	Included  int    `json:"included"`
+	Omitted   int    `json:"omitted"`
+	Page      int    `json:"page"`
+	PageSize  int    `json:"page_size"`
+	Selection string `json:"selection"`
+}
+
 // SummaryOptions supplies the non-persisted series used to enrich decision memory.
 type SummaryOptions struct {
+	// CohortPage and CohortPageSize select a deterministic page of resource series.
+	// The default page size keeps AI payloads bounded.
+	CohortPage     int
+	CohortPageSize int
 	// Windows are resource-level observations (one inbound identity per window).
 	Windows []Window
 	// AggregateWindows are explicitly aggregated per ISP; composition changes are
@@ -41,6 +56,7 @@ type SummaryOptions struct {
 type Summary struct {
 	GeneratedAt       time.Time             `json:"generated_at"`
 	Stats             DecisionStats         `json:"stats"`
+	CohortCoverage    CohortCoverage        `json:"cohort_coverage"`
 	Trends            []TrendReport         `json:"trends,omitempty"`
 	Recurring         []RecurringIssue      `json:"recurring_issues,omitempty"`
 	Forecasts         []CapacityForecast    `json:"capacity_forecasts,omitempty"`
@@ -98,11 +114,34 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+
+	pageSize := opts.CohortPageSize
+	if pageSize <= 0 {
+		pageSize = 8
+	}
+	if pageSize > 32 {
+		pageSize = 32
+	}
+	page := opts.CohortPage
+	if page < 0 {
+		page = 0
+	}
+	startIdx := page * pageSize
+	if startIdx > len(keys) {
+		startIdx = len(keys)
+	}
+	endIdx := startIdx + pageSize
+	if endIdx > len(keys) {
+		endIdx = len(keys)
+	}
+	included := keys[startIdx:endIdx]
+	sum.CohortCoverage = CohortCoverage{
+		Total: len(keys), Included: len(included), Omitted: len(keys) - len(included),
+		Page: page, PageSize: pageSize,
+		Selection: "resource series sorted ascending by resource|ISP|objective|workload; page = index * page_size",
+	}
 	seenShift := map[string]bool{}
-	for _, k := range keys {
-		if len(sum.Trends) >= 8 {
-			break
-		}
+	for _, k := range included {
 		rep := AnalyzeWindowSeries(groups[k], TrendOptions{Now: now})
 		rep.ResourceKey = k
 		sum.Trends = append(sum.Trends, rep)

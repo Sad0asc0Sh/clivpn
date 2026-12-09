@@ -381,6 +381,10 @@ type DecisionMemorySummary struct {
 	RolledBack           int                          `json:"rolled_back"`
 	VerifiedRollbacks    int                          `json:"verified_rollbacks"`
 	RollbackFrequencyPct float64                      `json:"rollback_frequency_pct"`
+	CohortsTotal         int                          `json:"cohorts_total"`
+	CohortsIncluded      int                          `json:"cohorts_included"`
+	CohortsOmitted       int                          `json:"cohorts_omitted"`
+	CohortSelection      string                       `json:"cohort_selection,omitempty"`
 	Cohorts              []DecisionCohortSummary      `json:"cohorts,omitempty"`
 	Actions              []DecisionActionSummary      `json:"actions,omitempty"`
 	IneffectiveActions   []string                     `json:"ineffective_actions,omitempty"`
@@ -1411,6 +1415,7 @@ func sanitizeDecisionMemory(dm *DecisionMemorySummary) *DecisionMemorySummary {
 	out := *dm
 	out.SchemaVersion = redact(out.SchemaVersion)
 	out.EvidenceFreshness = redact(out.EvidenceFreshness)
+	out.CohortSelection = redact(out.CohortSelection)
 	out.Uncertainty = sanitizeSlice(out.Uncertainty)
 	out.MissingEvidence = sanitizeSlice(out.MissingEvidence)
 	out.IneffectiveActions = sanitizeSlice(out.IneffectiveActions)

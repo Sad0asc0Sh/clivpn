@@ -136,8 +136,25 @@ func (s *Store) ListNodeCapacitySamples(since time.Time, nodeID string, limit in
 	return out, nil
 }
 
-// PruneCapacityHistory removes capacity samples older than the cutoff.
-func (s *Store) PruneCapacityHistory(before time.Time) error {
-	_, err := s.db.Exec(`DELETE FROM node_capacity_samples WHERE observed_at < ?`, before.Unix())
-	return err
+// PruneCapacityHistory removes capacity samples older than the cutoff and reports how
+// many rows were removed.
+func (s *Store) PruneCapacityHistory(before time.Time) (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM node_capacity_samples WHERE observed_at < ?`, before.Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// LatestNodeCapacitySampleAt returns the newest sample timestamp, or the zero time when
+// no capacity history exists.
+func (s *Store) LatestNodeCapacitySampleAt() (time.Time, error) {
+	var at sql.NullInt64
+	if err := s.db.QueryRow(`SELECT MAX(observed_at) FROM node_capacity_samples`).Scan(&at); err != nil {
+		return time.Time{}, err
+	}
+	if !at.Valid {
+		return time.Time{}, nil
+	}
+	return timeFromUnix(at.Int64), nil
 }

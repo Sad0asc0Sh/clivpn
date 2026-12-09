@@ -76,7 +76,8 @@ func TestPhase2CLIInventoryCommands(t *testing.T) {
 	if err := runInventoryCLI(&out, []string{"status", "--config", cfgPath}); err != nil {
 		t.Fatalf("inventory status: %v", err)
 	}
-	if !strings.Contains(out.String(), "Inbound Twins:    total=2") || !strings.Contains(out.String(), "speed=0 gaming=1 unknown=1") {
+	if !strings.Contains(out.String(), "Inbound Twins:        total=2") || !strings.Contains(out.String(), "speed=0 gaming=1 unknown=1") ||
+		!strings.Contains(out.String(), "Graph Association:") || !strings.Contains(out.String(), "Registry Reconciliation:") {
 		t.Fatalf("unexpected inventory status text:\n%s", out.String())
 	}
 

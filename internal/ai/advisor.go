@@ -38,13 +38,15 @@ type Config struct {
 // RouteSummary is one anonymized aggregated route row. It deliberately has no
 // field capable of carrying a raw IP, UUID, key, or credential.
 type RouteSummary struct {
-	ISP           string  `json:"isp"`
-	Province      string  `json:"province,omitempty"`
-	NodeID        string  `json:"node"`
-	InboundID     int     `json:"inbound"`
-	Protocol      string  `json:"protocol"`
-	Transport     string  `json:"transport"`
-	Security      string  `json:"security,omitempty"`
+	ISP       string `json:"isp"`
+	Province  string `json:"province,omitempty"`
+	NodeID    string `json:"node"`
+	InboundID int    `json:"inbound"`
+	Protocol  string `json:"protocol"`
+	Transport string `json:"transport"`
+	Security  string `json:"security,omitempty"`
+	// Attribution is the inbound-attribution evidence state. It is not ownership.
+	Attribution   string  `json:"attribution,omitempty"`
 	Success       float64 `json:"success_pct"`
 	P50           float64 `json:"p50_rtt_ms"`
 	P95           float64 `json:"p95_rtt_ms,omitempty"`
@@ -443,6 +445,7 @@ func Sanitize(in Input) Input {
 		r.Protocol = redact(r.Protocol)
 		r.Transport = redact(r.Transport)
 		r.Security = redact(r.Security)
+		r.Attribution = redact(r.Attribution)
 		out.Routes[i] = r
 	}
 	if len(in.BenchmarkEvidence) > 0 {

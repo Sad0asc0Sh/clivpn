@@ -139,13 +139,41 @@ func runInventoryStatusCLI(out io.Writer, args []string) error {
 		fmt.Fprintln(out, "  State: discovery and inbound twin sync have not persisted records yet")
 		return nil
 	}
-	fmt.Fprintf(out, "  Panels/Nodes:     panels=%d nodes=%d\n", rep.PanelCount, rep.NodeCount)
-	fmt.Fprintf(out, "  Inbound Twins:    total=%d enabled=%d disabled=%d stale=%d protected=%d frozen=%d\n",
+	eps, err := store.ListServiceEndpoints()
+	if err != nil {
+		return err
+	}
+	managedRecs, err := store.ListManagedDNSRecords()
+	if err != nil {
+		return err
+	}
+	var zoneUnmatched, zoneAmbiguous, zoneMissing int
+	for _, z := range dnsZones {
+		zoneUnmatched += z.UnmatchedCount
+		zoneAmbiguous += z.AmbiguousCount
+		zoneMissing += z.MissingUpstreamCount
+	}
+	authorized, ownershipVerified := 0, 0
+	for _, ep := range eps {
+		if ep.Authorized {
+			authorized++
+		}
+		if ep.OwnershipVerified {
+			ownershipVerified++
+		}
+	}
+	fmt.Fprintf(out, "  Panels/Nodes:         panels=%d nodes=%d\n", rep.PanelCount, rep.NodeCount)
+	fmt.Fprintf(out, "  Inbound Twins:        total=%d enabled=%d disabled=%d stale=%d protected=%d frozen=%d\n",
 		rep.InboundCount, rep.EnabledCount, rep.DisabledCount, rep.StaleInbounds, rep.ProtectedInbounds, rep.FrozenInbounds)
-	fmt.Fprintf(out, "  Objective Split:  speed=%d gaming=%d unknown=%d\n", rep.SpeedInbounds, rep.GamingInbounds, rep.UnknownObjectiveCnt)
-	fmt.Fprintf(out, "  DNS Inventory:    zones=%d records=%d unmatched_dns=%d\n", len(dnsZones), len(dnsRecs), rep.UnmatchedDNSCount)
-	fmt.Fprintf(out, "  Dependency Graph: edges=%d verified=%d ambiguous=%d unmatched_inbounds=%d\n",
-		rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount, rep.UnmatchedInboundCnt)
+	fmt.Fprintf(out, "  Objective Split:      speed=%d gaming=%d unknown=%d\n", rep.SpeedInbounds, rep.GamingInbounds, rep.UnknownObjectiveCnt)
+	fmt.Fprintf(out, "  DNS Discovery:        zones=%d records=%d record_level_unmatched=%d ambiguous=%d missing_upstream=%d\n",
+		len(dnsZones), len(dnsRecs), zoneUnmatched, zoneAmbiguous, zoneMissing)
+	fmt.Fprintf(out, "  Registry Reconciliation: endpoints=%d authorized=%d ownership_verified=%d managed_records=%d\n",
+		len(eps), authorized, ownershipVerified, len(managedRecs))
+	fmt.Fprintf(out, "  Graph Association:    edges=%d graph_verified=%d ambiguous=%d unmatched_dns=%d unmatched_inbounds=%d\n",
+		rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount, rep.UnmatchedDNSCount, rep.UnmatchedInboundCnt)
+	fmt.Fprintf(out, "  Authorized Resources: protected_inbounds=%d frozen_services=%d\n", rep.ProtectedInbounds, rep.FrozenInbounds)
+	fmt.Fprintln(out, "  Note: graph_verified counts evidence-backed dependency edges, not verified service ownership; authorization is reported under Registry Reconciliation.")
 	for _, z := range dnsZones {
 		fmt.Fprintf(out, "    DNS Zone %-14s status=%s complete=%v records=%d matched=%d unmatched=%d ambiguous=%d last_success=%s\n",
 			z.Zone, z.Status, z.Complete, z.TotalRecords, z.MatchedCount, z.UnmatchedCount, z.AmbiguousCount, formatTimeOrNever(z.LastSuccessAt))

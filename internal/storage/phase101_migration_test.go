@@ -80,13 +80,22 @@ func TestV1111LegacyInboundFixtureReconcilesAttribution(t *testing.T) {
 		t.Fatalf("genuine duplicate IDs must survive, got %d: %+v", got, inbs)
 	}
 
-	// A later batch touching another ID must not delete inbound 5.
-	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:test", Complete: true}, []Inbound{{ID: 1, NodeID: "node-c", Port: 443}}); err != nil {
+	// A later partial batch touching another ID must not delete inbound 5.
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:test", Complete: false}, []Inbound{{ID: 1, NodeID: "node-c", Port: 443}}); err != nil {
 		t.Fatal(err)
 	}
 	inbs, _ = st.Inbounds()
 	if got := countInboundID(inbs, 5); got != 2 {
-		t.Fatalf("unobserved duplicate rows were deleted: %d %+v", got, inbs)
+		t.Fatalf("unobserved duplicate rows were deleted by a partial snapshot: %d %+v", got, inbs)
+	}
+
+	// A complete snapshot is authoritative for its source, so absent rows are retired.
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:test", Complete: true}, []Inbound{{ID: 1, NodeID: "node-c", Port: 443}}); err != nil {
+		t.Fatal(err)
+	}
+	inbs, _ = st.Inbounds()
+	if got := countInboundID(inbs, 5); got != 0 {
+		t.Fatalf("complete snapshot did not retire absent claims: %d %+v", got, inbs)
 	}
 }
 

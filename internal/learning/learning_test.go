@@ -1,6 +1,7 @@
 package learning
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -238,6 +239,52 @@ func TestRecurringIssuesSeparateNoiseFromPatterns(t *testing.T) {
 	got = DetectRecurringIssues(spread, RecurrenceOptions{})
 	if len(got) != 1 || !got[0].Recurring || got[0].DistinctDays != 3 {
 		t.Fatalf("a multi-day pattern must be recurring: %+v", got)
+	}
+}
+
+func TestCohortPaginationIsDeterministicAndAccountsForOmissions(t *testing.T) {
+	start := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	var ws []Window
+	for i := 0; i < 10; i++ {
+		for j := 0; j < 5; j++ {
+			w := testWindow(start.Add(time.Duration(j)*10*time.Minute), 100, 100, 50, 0.01)
+			w.ISPFamily = fmt.Sprintf("ISP%02d", i)
+			w.ResourceKey = fmt.Sprintf("node-%02d|1", i)
+			ws = append(ws, w)
+		}
+	}
+	now := start.Add(time.Hour)
+	page0 := BuildSummary(nil, SummaryOptions{Windows: ws, Now: now})
+	if page0.CohortCoverage.Total != 10 || page0.CohortCoverage.Included != 8 || page0.CohortCoverage.Omitted != 2 {
+		t.Fatalf("unexpected page 0 coverage: %+v", page0.CohortCoverage)
+	}
+	if len(page0.Trends) != 8 {
+		t.Fatalf("expected the bounded page size, got %d trends", len(page0.Trends))
+	}
+	for _, m := range page0.MissingEvidence {
+		if m == "measurement_windows_empty" {
+			t.Fatalf("omitted cohorts must not be reported as missing measurements: %+v", page0.MissingEvidence)
+		}
+	}
+	page1 := BuildSummary(nil, SummaryOptions{Windows: ws, CohortPage: 1, Now: now})
+	if page1.CohortCoverage.Included != 2 || page1.CohortCoverage.Omitted != 8 {
+		t.Fatalf("unexpected page 1 coverage: %+v", page1.CohortCoverage)
+	}
+	again := BuildSummary(nil, SummaryOptions{Windows: ws, Now: now})
+	seen := map[string]bool{}
+	for i := range page0.Trends {
+		if page0.Trends[i].ResourceKey != again.Trends[i].ResourceKey {
+			t.Fatalf("pagination must be deterministic: %s != %s", page0.Trends[i].ResourceKey, again.Trends[i].ResourceKey)
+		}
+	}
+	for _, tr := range append(append([]TrendReport(nil), page0.Trends...), page1.Trends...) {
+		if seen[tr.ResourceKey] {
+			t.Fatalf("pages overlap: %s", tr.ResourceKey)
+		}
+		seen[tr.ResourceKey] = true
+	}
+	if len(seen) != 10 {
+		t.Fatalf("pages must cover every cohort exactly once, got %d", len(seen))
 	}
 }
 
