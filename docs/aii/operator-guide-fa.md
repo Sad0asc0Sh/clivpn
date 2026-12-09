@@ -115,6 +115,7 @@ clivpn automation status
 | `lab` | `enabled`, `mode` (همیشه `isolated`), `allow_production_access` (همیشه `false`) | آزمایشگاه ایزوله |
 | `telegram_bot` / `alerts.telegram` | `enabled`, `admin_chat_ids`, `language` | رابط مدیریت تلگرام |
 | `sub_proxy` | `listen_addr` | پروکسی اشتراک؛ بازنویسی لینک ممنوع |
+| `update` | `repo`, `proxy_url`, `auto_check`, `token_env`/`token_file`/`token` | به‌روزرسانی خودکار؛ توکن GitHub را برای عبور از محدودیت نرخ از env یا فایل بدهید |
 
 نکته امنیتی: کلیدها را در فایل با دسترسی `0600` یا در متغیر محیطی نگه دارید. `api_key` درون فایل پیکربندی کم‌ترین اولویت را دارد.
 
@@ -244,6 +245,7 @@ clivpn status --json
 | Emergency stop آزاد نمی‌شود | نیاز به تایید صریح | دستور release با acknowledgment را ببینید (`--help`) |
 | گواهی TLS منقضی شده | تمدید نشده | گواهی را تمدید و سرویس را ری‌استارت کنید |
 | ربات تلگرام پاسخ نمی‌دهد | توکن/chat id/فعال بودن | `telegram_bot.enabled` و `admin_chat_ids` را بررسی کنید |
+| `clivpn update`: HTTP 403 از GitHub API | محدودیت نرخ GitHub (۶۰ درخواست/ساعت برای IP مشترک) یا فیلتر خروجی | با `curl -s https://api.github.com/rate_limit` مقدار remaining را ببینید؛ `update.token_env: GITHUB_TOKEN` را تنظیم کنید یا تا زمان reset صبر کنید |
 
 ---
 

@@ -382,16 +382,26 @@ func TestPanelNodeAssociationMetadataParsed(t *testing.T) {
 			{"id": 1, "port": 443, "protocol": "vless", "nodeId": 2, "streamSettings": map[string]any{"network": "tcp", "security": "reality"}},
 			{"id": 2, "port": 443, "protocol": "vless", "node": map[string]any{"id": "node-3"}, "streamSettings": map[string]any{"network": "tcp", "security": "reality"}},
 			{"id": 3, "port": 443, "protocol": "vless", "streamSettings": map[string]any{"network": "tcp", "security": "reality"}},
+			{"id": 4, "port": 443, "protocol": "vless", "nodeId": nil, "streamSettings": map[string]any{"network": "tcp", "security": "reality"}},
 		}})
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	c, _ := NewClient(srv.URL, "tok", "", "")
 	inbs, err := c.ListInbounds()
-	if err != nil || len(inbs) != 3 {
+	if err != nil || len(inbs) != 4 {
 		t.Fatalf("inbounds: %+v err=%v", inbs, err)
 	}
 	if inbs[0].PanelNodeID != "2" || inbs[1].PanelNodeID != "node-3" || inbs[2].PanelNodeID != "" {
 		t.Fatalf("unexpected node metadata: %q %q %q", inbs[0].PanelNodeID, inbs[1].PanelNodeID, inbs[2].PanelNodeID)
+	}
+	if inbs[0].NodeAssociation != NodeAssociationValue || inbs[1].NodeAssociation != NodeAssociationValue {
+		t.Fatalf("expected explicit node values: %+v", inbs)
+	}
+	if inbs[2].NodeAssociation != NodeAssociationMissing {
+		t.Fatalf("absent metadata must be reported as missing: %+v", inbs[2])
+	}
+	if inbs[3].NodeAssociation != NodeAssociationNull {
+		t.Fatalf("explicit null must be distinct from missing: %+v", inbs[3])
 	}
 }

@@ -274,16 +274,16 @@ func (b *Bot) autoInventoryView(_ context.Context) (string, *InlineKeyboardMarku
 	if isEN {
 		fmt.Fprintf(&sb, "• <b>Inbounds:</b> <b>%d</b> (matched=<b>%d</b>, unmatched=<b>%d</b>, enabled=%d, stale=%d, protected=%d, frozen=%d)\n",
 			rep.InboundCount, matchedInbounds, rep.UnmatchedInboundCnt, rep.EnabledCount, rep.StaleInbounds, rep.ProtectedInbounds, rep.FrozenInbounds)
-		fmt.Fprintf(&sb, "• <b>Objectives &amp; Graph:</b> Speed=%d | Gaming=%d | Edges=<b>%d</b> (verified=%d, ambiguous=<b>%d</b>)\n",
-			rep.SpeedInbounds, rep.GamingInbounds, rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount)
+		fmt.Fprintf(&sb, "• <b>Objectives &amp; Graph:</b> Speed=%d | Gaming=%d | Unknown=%d | Edges=<b>%d</b> (verified=%d, ambiguous=<b>%d</b>)\n",
+			rep.SpeedInbounds, rep.GamingInbounds, rep.UnknownObjectiveCnt, rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount)
 		fmt.Fprintf(&sb, "• <b>Drift Events (24h):</b> <b>%d</b>\n", driftCount)
 		fmt.Fprintf(&sb, "• <b>Diagnostics:</b> %d (details: <code>clivpn inventory diagnose</code>)\n", len(rep.Diagnostics))
 		sb.WriteString("• <b>Provider &amp; Panel Connectivity:</b>\n")
 	} else {
 		fmt.Fprintf(&sb, "• <b>اینباندها:</b> <b>%d</b> (تطبیق‌یافته=<b>%d</b>، بدون‌نگاشت=<b>%d</b>، فعال=%d، کهنه=%d، قفل=%d، فریز=%d)\n",
 			rep.InboundCount, matchedInbounds, rep.UnmatchedInboundCnt, rep.EnabledCount, rep.StaleInbounds, rep.ProtectedInbounds, rep.FrozenInbounds)
-		fmt.Fprintf(&sb, "• <b>اهداف و گراف:</b> Speed=%d | Gaming=%d | یال=<b>%d</b> (تایید=%d، مبهم=<b>%d</b>)\n",
-			rep.SpeedInbounds, rep.GamingInbounds, rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount)
+		fmt.Fprintf(&sb, "• <b>اهداف و گراف:</b> Speed=%d | Gaming=%d | نامشخص=%d | یال=<b>%d</b> (تایید=%d، مبهم=<b>%d</b>)\n",
+			rep.SpeedInbounds, rep.GamingInbounds, rep.UnknownObjectiveCnt, rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount)
 		fmt.Fprintf(&sb, "• <b>تغییرات پیکربندی (۲۴ساعت):</b> <b>%d</b>\n", driftCount)
 		fmt.Fprintf(&sb, "• <b>تشخیص‌ها:</b> %d مورد (جزئیات: <code>clivpn inventory diagnose</code>)\n", len(rep.Diagnostics))
 		sb.WriteString("• <b>اتصال پنل و ارائه‌دهنده:</b>\n")

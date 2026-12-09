@@ -38,6 +38,29 @@ type Config struct {
 	Repo      string `yaml:"repo"`
 	ProxyURL  string `yaml:"proxy_url,omitempty"`
 	AutoCheck bool   `yaml:"auto_check"`
+	// Token authenticates GitHub API requests so a shared or busy host does not hit
+	// the anonymous 60 requests/hour limit. Prefer TokenEnv or TokenFile; inline Token
+	// is the lowest-precedence fallback.
+	Token     string `yaml:"token,omitempty" json:"-"`
+	TokenEnv  string `yaml:"token_env,omitempty"`
+	TokenFile string `yaml:"token_file,omitempty"`
+}
+
+// ResolveToken resolves the GitHub API token using env > file > inline precedence.
+func (c Config) ResolveToken() string {
+	if envName := strings.TrimSpace(c.TokenEnv); envName != "" {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			return v
+		}
+	}
+	if filePath := strings.TrimSpace(c.TokenFile); filePath != "" {
+		if raw, err := os.ReadFile(filePath); err == nil {
+			if v := strings.TrimSpace(string(raw)); v != "" {
+				return v
+			}
+		}
+	}
+	return strings.TrimSpace(c.Token)
 }
 
 // Asset is one GitHub release asset.
@@ -258,6 +281,11 @@ func (u *Updater) getJSON(ctx context.Context, path string, out any) error {
 		return err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "clivpn-updater")
+	if tok := u.cfg.ResolveToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 	resp, err := u.hc.Do(req)
 	if err != nil {
 		return err
@@ -268,9 +296,38 @@ func (u *Updater) getJSON(ctx context.Context, path string, out any) error {
 		return err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("github api %s: HTTP %d", path, resp.StatusCode)
+		return githubAPIError(path, resp, body)
 	}
 	return json.Unmarshal(body, out)
+}
+
+// githubAPIError turns GitHub's status into an actionable, secret-free error. Only the
+// structured message and rate-limit headers are used; the raw body is never echoed.
+func githubAPIError(path string, resp *http.Response, body []byte) error {
+	var apiErr struct {
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(body, &apiErr)
+	detail := ""
+	if msg := strings.TrimSpace(apiErr.Message); msg != "" {
+		detail = ": " + msg
+	}
+	limitInfo := ""
+	if remaining := resp.Header.Get("X-RateLimit-Remaining"); remaining != "" {
+		limitInfo = " (rate limit remaining=" + remaining
+		if reset := resp.Header.Get("X-RateLimit-Reset"); reset != "" {
+			if sec, err := strconv.ParseInt(reset, 10, 64); err == nil {
+				limitInfo += ", resets=" + time.Unix(sec, 0).UTC().Format(time.RFC3339)
+			}
+		}
+		limitInfo += ")"
+	}
+	hint := ""
+	switch resp.StatusCode {
+	case http.StatusForbidden, http.StatusTooManyRequests:
+		hint = "; set update.token_env (for example GITHUB_TOKEN) or update.token_file to raise the GitHub API limit"
+	}
+	return fmt.Errorf("github api %s: HTTP %d%s%s%s", path, resp.StatusCode, detail, limitInfo, hint)
 }
 
 // LatestRelease fetches releases/latest.

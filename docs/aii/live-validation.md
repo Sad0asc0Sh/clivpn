@@ -131,7 +131,24 @@ Then verify, against the operator's own expected inventory (not values baked int
 - [ ] n8n execution counts show succeeded/failed/running separately.
 - [ ] Emergency stop and inbound protections are still visible and effective.
 
-## 6. Safety Statement
+## 6. Phase 10.2 Regression Corrections
+
+| Area | Confirmed issue | Correction |
+| :--- | :--- | :--- |
+| Telemetry continuity | `metasFor` filtered by exact node ID, so unresolved attribution would silently drop collector metadata for previously monitored ports | Coverage is modeled as `measured_local`, `unresolved_attribution`, `unavailable_locally`, `stale_inventory`; unresolved ports stay monitored under the local collector identity and are labeled, measured metadata wins port collisions, and every coverage change is logged |
+| Collector identity vs inventory | Collector observations and inventory ownership were conflated | `InboundMeta.NodeID` is the independently verified local collector node; inventory attribution is a separate labeled state |
+| Node configuration delivery | Unresolved inbounds could be withheld from the local node, or sent to a remote node by fallback | Local node receives measured + unresolved assignments; remote nodes never receive unresolved rows; the legacy fallback is preserved for resolved rows |
+| Legacy inbound reconciliation | Unscoped deletion could remove another source's valid rows when independent snapshots arrived separately | `inbounds.source_key` + `ReconcileInbounds(scope, snapshot)`; deletion only for the same source and only when the snapshot is complete; partial observations never delete; legacy adoption only while a single source exists |
+| Node association semantics | Missing, explicit null, and explicit node values were indistinguishable | `xui.NodeAssociation` (`missing`/`null`/`value`); null resolves to local only when exactly one node identity can exist; otherwise it stays explicitly unresolved |
+| Operator node attribution | No reviewed path to resolve an unresolved twin | `inventory associate --node NODE` stores an operator-reviewed node attribution applied before identity-preserving reconciliation |
+| Objective summary | Unknown objectives were counted as Speed | Separate `unknown_objective_inbounds` in the inventory report, AI summary, CLI, and Telegram |
+| DNS diagnostics | Unmatched records lacked a neutral classification | Diagnostics classify `vpn_unbound`, `non_inbound`, `ambiguous`, `stale`, `unresolved`; TXT/MX/NS/SRV are explicitly non-inbound rather than failed VPN mappings |
+
+Upstream limitations: 3x-ui may not expose inbound-to-node association at all, and the semantics of an explicit `null` node association are not documented in this environment. Both cases remain explicitly unresolved instead of guessed.
+
+Verification for this phase: Windows suite shows only the known POSIX-only failures; full `go test -race ./...` on Linux passed; the real n8n integration gate (`-race`) passed; the real Xray/sing-box lab runtime passed.
+
+## 7. Safety Statement
 
 - No deployment, live mutation, autonomous production change, or release publication was performed in this phase.
 - Automation stays in `shadow`; production `auto_apply` stays disabled.

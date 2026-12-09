@@ -13,14 +13,17 @@ import (
 // record and an inbound digital twin (optionally through a service endpoint). It is
 // inventory evidence only: it never marks a record or service authorized for mutation.
 type InventoryAssociation struct {
-	AssociationID string    `json:"association_id"`
-	DNSRecordKey  string    `json:"dns_record_key"`
-	TwinKey       string    `json:"twin_key"`
-	ServiceID     string    `json:"service_id,omitempty"`
-	Reason        string    `json:"reason,omitempty"`
-	ReviewedBy    string    `json:"reviewed_by,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	AssociationID string `json:"association_id"`
+	DNSRecordKey  string `json:"dns_record_key"`
+	TwinKey       string `json:"twin_key"`
+	ServiceID     string `json:"service_id,omitempty"`
+	// NodeID is an optional operator-reviewed node attribution for the associated twin.
+	// It never authorizes a mutation; it only resolves inventory identity.
+	NodeID     string    `json:"node_id,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+	ReviewedBy string    `json:"reviewed_by,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 func migrateInventoryAssociations(db *sql.DB) error {
@@ -30,6 +33,7 @@ func migrateInventoryAssociations(db *sql.DB) error {
 			dns_record_key TEXT NOT NULL,
 			twin_key TEXT NOT NULL,
 			service_id TEXT NOT NULL DEFAULT '',
+			node_id TEXT NOT NULL DEFAULT '',
 			reason TEXT NOT NULL DEFAULT '',
 			reviewed_by TEXT NOT NULL DEFAULT '',
 			created_at INTEGER NOT NULL DEFAULT 0,
@@ -43,6 +47,11 @@ func migrateInventoryAssociations(db *sql.DB) error {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
 		}
+	}
+	if err := ensureColumns(db, "inventory_associations", []colDef{
+		{name: "node_id", ddl: "TEXT NOT NULL DEFAULT ''"},
+	}); err != nil {
+		return err
 	}
 	return nil
 }
@@ -63,14 +72,15 @@ func (s *Store) UpsertInventoryAssociation(a InventoryAssociation) (InventoryAss
 	}
 	a.UpdatedAt = now
 	_, err := s.db.Exec(`INSERT INTO inventory_associations
-		(association_id,dns_record_key,twin_key,service_id,reason,reviewed_by,created_at,updated_at)
-		VALUES (?,?,?,?,?,?,?,?)
+		(association_id,dns_record_key,twin_key,service_id,node_id,reason,reviewed_by,created_at,updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(association_id) DO UPDATE SET
 			service_id=excluded.service_id,
+			node_id=excluded.node_id,
 			reason=excluded.reason,
 			reviewed_by=excluded.reviewed_by,
 			updated_at=excluded.updated_at`,
-		a.AssociationID, a.DNSRecordKey, a.TwinKey, a.ServiceID, a.Reason, a.ReviewedBy,
+		a.AssociationID, a.DNSRecordKey, a.TwinKey, a.ServiceID, a.NodeID, a.Reason, a.ReviewedBy,
 		unixOrZero(a.CreatedAt), unixOrZero(a.UpdatedAt))
 	return a, err
 }
@@ -88,7 +98,7 @@ func shortHash(s string) string {
 
 // ListInventoryAssociations returns every operator-reviewed association.
 func (s *Store) ListInventoryAssociations() ([]InventoryAssociation, error) {
-	rows, err := s.db.Query(`SELECT association_id,dns_record_key,twin_key,service_id,reason,reviewed_by,created_at,updated_at
+	rows, err := s.db.Query(`SELECT association_id,dns_record_key,twin_key,service_id,COALESCE(node_id,''),reason,reviewed_by,created_at,updated_at
 		FROM inventory_associations ORDER BY association_id`)
 	if err != nil {
 		return nil, err
@@ -98,7 +108,7 @@ func (s *Store) ListInventoryAssociations() ([]InventoryAssociation, error) {
 	for rows.Next() {
 		var a InventoryAssociation
 		var created, updated int64
-		if err := rows.Scan(&a.AssociationID, &a.DNSRecordKey, &a.TwinKey, &a.ServiceID, &a.Reason, &a.ReviewedBy, &created, &updated); err != nil {
+		if err := rows.Scan(&a.AssociationID, &a.DNSRecordKey, &a.TwinKey, &a.ServiceID, &a.NodeID, &a.Reason, &a.ReviewedBy, &created, &updated); err != nil {
 			return nil, err
 		}
 		a.CreatedAt = timeFromUnix(created)

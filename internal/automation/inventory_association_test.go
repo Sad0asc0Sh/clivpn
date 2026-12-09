@@ -28,13 +28,21 @@ func TestOperatorReviewedAssociationIsInventoryEvidenceOnly(t *testing.T) {
 	}
 	if err := st.SaveZoneDiscoverySnapshot(storage.DNSZoneDiscoveryStatusRecord{
 		ZoneKey: "mock|example.com", Provider: "mock", Zone: "example.com", Status: storage.DNSZoneDiscoveryOK,
-		Complete: true, ProviderAvailable: true, TotalRecords: 1, ACount: 1, LastSuccessAt: now, UpdatedAt: now,
-	}, []storage.DiscoveredDNSRecord{{
-		InventoryKey: "inv-1", Provider: "mock", Zone: "example.com", ProviderRecordID: "rec-1",
-		Name: "edge.example.com", RecordType: "A", RecordClass: "A", Content: "192.0.2.10",
-		RevisionHash: "h-1", DiscoveredAt: now, LastSeenAt: now, InventoryState: storage.DNSInventoryUnmatched,
-		UpdatedAt: now,
-	}}); err != nil {
+		Complete: true, ProviderAvailable: true, TotalRecords: 2, ACount: 1, OtherCount: 1, LastSuccessAt: now, UpdatedAt: now,
+	}, []storage.DiscoveredDNSRecord{
+		{
+			InventoryKey: "inv-1", Provider: "mock", Zone: "example.com", ProviderRecordID: "rec-1",
+			Name: "edge.example.com", RecordType: "A", RecordClass: "A", Content: "192.0.2.10",
+			RevisionHash: "h-1", DiscoveredAt: now, LastSeenAt: now, InventoryState: storage.DNSInventoryUnmatched,
+			UpdatedAt: now,
+		},
+		{
+			InventoryKey: "inv-txt", Provider: "mock", Zone: "example.com", ProviderRecordID: "rec-txt",
+			Name: "_verification.example.com", RecordType: "TXT", RecordClass: "OTHER", Content: "v=verify",
+			RevisionHash: "h-txt", DiscoveredAt: now, LastSeenAt: now, InventoryState: storage.DNSInventoryUnmatched,
+			UpdatedAt: now,
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	ep := storage.ServiceEndpointRecord{
@@ -93,6 +101,14 @@ func TestOperatorReviewedAssociationIsInventoryEvidenceOnly(t *testing.T) {
 	}
 	if !sawNoPublic {
 		t.Fatalf("expected a no_explicit_public_endpoint diagnostic, got %+v", rep.Diagnostics)
+	}
+	if rep.DiagnosticCounts["non_inbound"] < 1 {
+		t.Fatalf("a TXT record must be classified as non-inbound, not a failed VPN mapping: %+v", rep.DiagnosticCounts)
+	}
+	for _, d := range rep.Diagnostics {
+		if d.EntityRef == "_verification.example.com TXT" && d.Classification != "non_inbound" {
+			t.Fatalf("TXT record misclassified: %+v", d)
+		}
 	}
 
 	// The association is not authorization: policy still refuses the unauthorized endpoint.

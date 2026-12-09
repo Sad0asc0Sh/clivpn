@@ -30,12 +30,14 @@ type InfraInventoryReport struct {
 	FrozenInbounds      int                                 `json:"frozen_inbounds"`
 	SpeedInbounds       int                                 `json:"speed_inbounds"`
 	GamingInbounds      int                                 `json:"gaming_inbounds"`
+	UnknownObjectiveCnt int                                 `json:"unknown_objective_inbounds"`
 	EdgeCount           int                                 `json:"edge_count"`
 	VerifiedEdges       int                                 `json:"verified_edges"`
 	UnmatchedDNSCount   int                                 `json:"unmatched_dns_count"`
 	UnmatchedInboundCnt int                                 `json:"unmatched_inbound_count"`
 	AmbiguousCount      int                                 `json:"ambiguous_count"`
 	Diagnostics         []InventoryDiagnostic               `json:"diagnostics,omitempty"`
+	DiagnosticCounts    map[string]int                      `json:"diagnostic_counts,omitempty"`
 	Inbounds            []storage.InboundDigitalTwinRecord  `json:"inbounds"`
 	Edges               []storage.InfraDependencyEdgeRecord `json:"edges"`
 	UnmatchedDNSRecords []storage.DiscoveredDNSRecord       `json:"unmatched_dns_records"`
@@ -49,8 +51,12 @@ type InventoryDiagnostic struct {
 	EntityType string `json:"entity_type"` // dns_record | inbound | endpoint | zone
 	EntityRef  string `json:"entity_ref"`
 	Reason     string `json:"reason"`
-	Detail     string `json:"detail,omitempty"`
-	Confidence string `json:"confidence,omitempty"`
+	// Classification separates a genuine VPN mapping gap from a legitimate non-inbound
+	// record or an unresolved identity: vpn_unbound | non_inbound | ambiguous | stale |
+	// unresolved.
+	Classification string `json:"classification,omitempty"`
+	Detail         string `json:"detail,omitempty"`
+	Confidence     string `json:"confidence,omitempty"`
 }
 
 // BuildInboundDigitalTwin constructs one sanitized digital twin from normalized 3x-ui
@@ -1070,10 +1076,14 @@ func BuildInfraInventoryReport(store *storage.Store, now time.Time) (InfraInvent
 		if tw.Frozen {
 			rep.FrozenInbounds++
 		}
-		if strings.EqualFold(tw.ObjectiveClass, "gaming") {
+		switch strings.ToLower(strings.TrimSpace(tw.ObjectiveClass)) {
+		case "gaming":
 			rep.GamingInbounds++
-		} else {
+		case "speed":
 			rep.SpeedInbounds++
+		default:
+			// Unknown is explicit: it is never reported as Speed.
+			rep.UnknownObjectiveCnt++
 		}
 	}
 	rep.PanelCount = len(panelSet)
@@ -1107,13 +1117,18 @@ func BuildInfraInventoryReport(store *storage.Store, now time.Time) (InfraInvent
 	rep.UnmatchedDNSCount = len(rep.UnmatchedDNSRecords)
 	rep.UnmatchedInboundCnt = len(rep.UnmatchedInbounds)
 	rep.AmbiguousCount = len(rep.AmbiguousEdges)
-	rep.Diagnostics = buildInventoryDiagnostics(twins, edges)
+	rep.Diagnostics = buildInventoryDiagnostics(twins, edges, dnsRecs)
+	rep.DiagnosticCounts = map[string]int{}
+	for _, d := range rep.Diagnostics {
+		rep.DiagnosticCounts[d.Classification]++
+	}
 	return rep, nil
 }
 
 // buildInventoryDiagnostics explains each unresolved or uncertain association. It is
-// bounded and deterministic.
-func buildInventoryDiagnostics(twins []storage.InboundDigitalTwinRecord, edges []storage.InfraDependencyEdgeRecord) []InventoryDiagnostic {
+// bounded and deterministic and never treats a legitimate non-inbound DNS record as a
+// failed VPN mapping.
+func buildInventoryDiagnostics(twins []storage.InboundDigitalTwinRecord, edges []storage.InfraDependencyEdgeRecord, dnsRecs []storage.DiscoveredDNSRecord) []InventoryDiagnostic {
 	const limit = 128
 	var out []InventoryDiagnostic
 	add := func(d InventoryDiagnostic) {
@@ -1125,32 +1140,50 @@ func buildInventoryDiagnostics(twins []storage.InboundDigitalTwinRecord, edges [
 		switch e.EdgeKind {
 		case "unmatched_dns":
 			add(InventoryDiagnostic{EntityType: "dns_record", EntityRef: e.SourceLabel, Reason: e.MatchReason,
-				Detail: "DNS record has no explicit endpoint or inbound binding", Confidence: e.Confidence})
+				Classification: "vpn_unbound",
+				Detail:         "DNS record has no explicit endpoint or inbound binding; it may be a legitimate non-VPN record",
+				Confidence:     e.Confidence})
 		case "unmatched_inbound":
 			add(InventoryDiagnostic{EntityType: "inbound", EntityRef: e.SourceLabel, Reason: e.MatchReason,
-				Detail: "inbound has no public endpoint or DNS binding", Confidence: e.Confidence})
+				Classification: "vpn_unbound",
+				Detail:         "inbound has no public endpoint or DNS binding", Confidence: e.Confidence})
 		case "ambiguous_association":
 			add(InventoryDiagnostic{EntityType: e.SourceType, EntityRef: e.SourceLabel, Reason: e.MatchReason,
-				Detail: "multiple candidates; an operator-reviewed association is required", Confidence: e.Confidence})
+				Classification: "ambiguous",
+				Detail:         "multiple candidates; an operator-reviewed association is required", Confidence: e.Confidence})
 		}
 		if e.Stale {
 			add(InventoryDiagnostic{EntityType: e.SourceType, EntityRef: e.SourceLabel, Reason: "stale_evidence",
-				Detail: "upstream observation is stale", Confidence: e.Confidence})
+				Classification: "stale", Detail: "upstream observation is stale", Confidence: e.Confidence})
+		}
+	}
+	// Record types that can never be an inbound mapping are reported separately rather
+	// than as unmatched VPN failures.
+	for _, r := range dnsRecs {
+		switch strings.ToUpper(strings.TrimSpace(r.RecordType)) {
+		case "A", "AAAA", "CNAME":
+		default:
+			add(InventoryDiagnostic{EntityType: "dns_record", EntityRef: r.Name + " " + r.RecordType,
+				Reason: "non_inbound_record_type", Classification: "non_inbound",
+				Detail: "record type is not an inbound mapping candidate (e.g. TXT/MX/NS/SRV)", Confidence: "high"})
 		}
 	}
 	for _, tw := range twins {
 		ref := fmt.Sprintf("%s/%d", tw.NodeID, tw.InboundID)
 		if tw.MetadataIncomplete {
 			add(InventoryDiagnostic{EntityType: "inbound", EntityRef: ref, Reason: "metadata_incomplete",
-				Detail: "public endpoint, certificate, or transport metadata unavailable"})
+				Classification: "unresolved",
+				Detail:         "public endpoint, certificate, or transport metadata unavailable"})
 		}
 		if len(tw.PublicHostnames) == 0 && len(tw.ExternalEndpoints) == 0 && tw.AdvertisedPort == 0 {
 			add(InventoryDiagnostic{EntityType: "inbound", EntityRef: ref, Reason: "no_explicit_public_endpoint",
-				Detail: "listener address/port known, but no public endpoint configured"})
+				Classification: "unresolved",
+				Detail:         "listener address/port known, but no public endpoint configured"})
 		}
 		if tw.NodeAttribution == storage.NodeAttributionUnresolved {
 			add(InventoryDiagnostic{EntityType: "inbound", EntityRef: ref, Reason: "node_attribution_unresolved",
-				Detail: "panel metadata does not identify the owning node; identity is preserved but attribution is explicit"})
+				Classification: "unresolved",
+				Detail:         "panel metadata does not identify the owning node; identity is preserved but attribution is explicit"})
 		}
 	}
 	return out

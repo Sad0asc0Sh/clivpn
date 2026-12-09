@@ -41,6 +41,12 @@ clivpn doctor
 clivpn status --json
 ```
 
+If the updater reports `HTTP 403` from the GitHub API, the host has exhausted the anonymous
+rate limit (60 requests/hour per IP, shared on cloud hosts) or egress is filtered. Check
+`curl -s https://api.github.com/rate_limit`, then configure `update.token_env: GITHUB_TOKEN`
+(or `update.token_file`) and retry. The error now includes GitHub's message, the remaining
+limit, and the reset time; it never includes the token.
+
 If installing a manually verified binary:
 
 ```bash

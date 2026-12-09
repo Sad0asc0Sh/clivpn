@@ -5,6 +5,7 @@ package storage
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -91,6 +92,20 @@ type Inbound struct {
 	Security  string `json:"security"`
 	Tag       string `json:"tag"`
 	Direct    bool   `json:"direct"`
+	// SourceKey identifies the authoritative snapshot that observed this row. Empty on
+	// legacy rows written before source-scoped reconciliation.
+	SourceKey string `json:"source_key,omitempty"`
+}
+
+// InboundReconcileScope bounds reconciliation to one authoritative source and to a
+// snapshot the caller can prove is complete.
+type InboundReconcileScope struct {
+	SourceKey string
+	// Complete must be true only when the source returned the full inbound list.
+	Complete bool
+	// AdoptLegacy allows pre-source rows for observed IDs to be assigned to this source.
+	// It is only honored while no other source exists.
+	AdoptLegacy bool
 }
 
 const schema = `
@@ -102,7 +117,7 @@ CREATE TABLE IF NOT EXISTS nodes (
 );
 CREATE TABLE IF NOT EXISTS inbounds (
 	id INTEGER, node_id TEXT, port INTEGER, protocol TEXT, transport TEXT,
-	security TEXT, tag TEXT, direct INTEGER,
+	security TEXT, tag TEXT, direct INTEGER, source_key TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (id, node_id)
 );
 CREATE TABLE IF NOT EXISTS route_metrics_5m (
@@ -219,6 +234,11 @@ func migrate(db *sql.DB) error {
 	}
 	if err := ensureColumns(db, "nodes", []colDef{
 		{name: "scanner_packets_filtered", ddl: "INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		return err
+	}
+	if err := ensureColumns(db, "inbounds", []colDef{
+		{name: "source_key", ddl: "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
 	}
@@ -563,16 +583,50 @@ func (s *Store) UpsertNode(n Node) error {
 	return err
 }
 
+func upsertInboundTx(tx *sql.Tx, i Inbound) error {
+	d := 0
+	if i.Direct {
+		d = 1
+	}
+	_, err := tx.Exec(`INSERT INTO inbounds (id,node_id,port,protocol,transport,security,tag,direct,source_key)
+		VALUES (?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id,node_id) DO UPDATE SET port=excluded.port, protocol=excluded.protocol,
+		transport=excluded.transport, security=excluded.security, tag=excluded.tag, direct=excluded.direct,
+		source_key=CASE WHEN excluded.source_key!='' THEN excluded.source_key ELSE inbounds.source_key END`,
+		i.ID, i.NodeID, i.Port, i.Protocol, i.Transport, i.Security, i.Tag, d, i.SourceKey)
+	return err
+}
+
+// UpsertInbounds writes a batch without deleting anything. Use ReconcileInbounds when the
+// batch is a complete snapshot of one authoritative source.
 func (s *Store) UpsertInbounds(inbs []Inbound) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	// The primary key is (id, node_id), so a node-attribution change would otherwise leave
-	// the old attribution row behind forever. Reconcile only the inbound IDs present in
-	// this batch: rows for IDs not observed here (another panel or an offline node) are
-	// preserved, while genuinely duplicated IDs observed together stay duplicated.
+	for _, i := range inbs {
+		if err := upsertInboundTx(tx, i); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ReconcileInbounds upserts one source's snapshot and, only when the snapshot is complete,
+// removes that source's obsolete rows for observed inbound IDs. Rows belonging to another
+// source are never deleted because they are absent from this observation.
+func (s *Store) ReconcileInbounds(scope InboundReconcileScope, inbs []Inbound) error {
+	source := strings.TrimSpace(scope.SourceKey)
+	if source == "" {
+		return errors.New("inbound reconcile source key is required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
 	keepByID := map[int]map[string]bool{}
 	for _, i := range inbs {
 		if keepByID[i.ID] == nil {
@@ -580,27 +634,40 @@ func (s *Store) UpsertInbounds(inbs []Inbound) error {
 		}
 		keepByID[i.ID][i.NodeID] = true
 	}
-	for id, keep := range keepByID {
-		placeholders := make([]string, 0, len(keep))
-		args := []any{id}
-		for node := range keep {
+	if scope.Complete && len(keepByID) > 0 {
+		ids := make([]any, 0, len(keepByID))
+		placeholders := make([]string, 0, len(keepByID))
+		for id := range keepByID {
+			ids = append(ids, id)
 			placeholders = append(placeholders, "?")
-			args = append(args, node)
 		}
-		if _, err := tx.Exec(`DELETE FROM inbounds WHERE id=? AND node_id NOT IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
-			return err
+		if scope.AdoptLegacy {
+			var otherSources int
+			if err := tx.QueryRow(`SELECT COUNT(DISTINCT source_key) FROM inbounds WHERE source_key <> ''`).Scan(&otherSources); err != nil {
+				return err
+			}
+			if otherSources == 0 {
+				args := append([]any{source}, ids...)
+				if _, err := tx.Exec(`UPDATE inbounds SET source_key=? WHERE source_key='' AND id IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+					return err
+				}
+			}
+		}
+		for id, keep := range keepByID {
+			nodePlaceholders := make([]string, 0, len(keep))
+			args := []any{source, id}
+			for node := range keep {
+				nodePlaceholders = append(nodePlaceholders, "?")
+				args = append(args, node)
+			}
+			if _, err := tx.Exec(`DELETE FROM inbounds WHERE source_key=? AND id=? AND node_id NOT IN (`+strings.Join(nodePlaceholders, ",")+`)`, args...); err != nil {
+				return err
+			}
 		}
 	}
 	for _, i := range inbs {
-		d := 0
-		if i.Direct {
-			d = 1
-		}
-		if _, err := tx.Exec(`INSERT INTO inbounds (id,node_id,port,protocol,transport,security,tag,direct)
-			VALUES (?,?,?,?,?,?,?,?)
-			ON CONFLICT(id,node_id) DO UPDATE SET port=excluded.port, protocol=excluded.protocol,
-			transport=excluded.transport, security=excluded.security, tag=excluded.tag, direct=excluded.direct`,
-			i.ID, i.NodeID, i.Port, i.Protocol, i.Transport, i.Security, i.Tag, d); err != nil {
+		i.SourceKey = source
+		if err := upsertInboundTx(tx, i); err != nil {
 			return err
 		}
 	}
@@ -625,7 +692,7 @@ func (s *Store) Nodes() ([]Node, error) {
 }
 
 func (s *Store) Inbounds() ([]Inbound, error) {
-	rows, err := s.db.Query(`SELECT id,node_id,port,protocol,transport,security,tag,direct FROM inbounds ORDER BY node_id,id`)
+	rows, err := s.db.Query(`SELECT id,node_id,port,protocol,transport,security,tag,direct,COALESCE(source_key,'') FROM inbounds ORDER BY node_id,id`)
 	if err != nil {
 		return nil, err
 	}
@@ -634,7 +701,7 @@ func (s *Store) Inbounds() ([]Inbound, error) {
 	for rows.Next() {
 		var i Inbound
 		var d int
-		if err := rows.Scan(&i.ID, &i.NodeID, &i.Port, &i.Protocol, &i.Transport, &i.Security, &i.Tag, &d); err != nil {
+		if err := rows.Scan(&i.ID, &i.NodeID, &i.Port, &i.Protocol, &i.Transport, &i.Security, &i.Tag, &d, &i.SourceKey); err != nil {
 			return nil, err
 		}
 		i.Direct = d == 1

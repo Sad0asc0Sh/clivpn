@@ -142,7 +142,7 @@ func runInventoryStatusCLI(out io.Writer, args []string) error {
 	fmt.Fprintf(out, "  Panels/Nodes:     panels=%d nodes=%d\n", rep.PanelCount, rep.NodeCount)
 	fmt.Fprintf(out, "  Inbound Twins:    total=%d enabled=%d disabled=%d stale=%d protected=%d frozen=%d\n",
 		rep.InboundCount, rep.EnabledCount, rep.DisabledCount, rep.StaleInbounds, rep.ProtectedInbounds, rep.FrozenInbounds)
-	fmt.Fprintf(out, "  Objective Split:  speed=%d gaming=%d\n", rep.SpeedInbounds, rep.GamingInbounds)
+	fmt.Fprintf(out, "  Objective Split:  speed=%d gaming=%d unknown=%d\n", rep.SpeedInbounds, rep.GamingInbounds, rep.UnknownObjectiveCnt)
 	fmt.Fprintf(out, "  DNS Inventory:    zones=%d records=%d unmatched_dns=%d\n", len(dnsZones), len(dnsRecs), rep.UnmatchedDNSCount)
 	fmt.Fprintf(out, "  Dependency Graph: edges=%d verified=%d ambiguous=%d unmatched_inbounds=%d\n",
 		rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount, rep.UnmatchedInboundCnt)
@@ -547,9 +547,10 @@ func runInventoryDiagnoseCLI(out io.Writer, args []string) error {
 	}
 	fmt.Fprintf(out, "Inventory Diagnostics (%d):\n", len(diags))
 	for _, d := range diags {
-		fmt.Fprintf(out, "  [%s] %s reason=%s confidence=%s %s\n",
-			d.EntityType, d.EntityRef, invOrDash(d.Reason), invOrDash(d.Confidence), d.Detail)
+		fmt.Fprintf(out, "  [%s] %s reason=%s classification=%s confidence=%s %s\n",
+			d.EntityType, d.EntityRef, invOrDash(d.Reason), invOrDash(d.Classification), invOrDash(d.Confidence), d.Detail)
 	}
+	fmt.Fprintln(out, "Note: DNS discovery 'unmatched' is record-level before graph association; the dependency graph can further classify a record as ambiguous. The two counts describe different stages.")
 	fmt.Fprintln(out, "Reason counts:")
 	reasons := make([]string, 0, len(counts))
 	for reason := range counts {
@@ -569,10 +570,11 @@ func runInventoryAssociateCLI(out io.Writer, args []string) error {
 	record := fs.String("record", "", "discovered DNS record inventory key")
 	twin := fs.String("twin", "", "inbound twin key")
 	service := fs.String("service", "", "optional service endpoint ID")
+	nodeOverride := fs.String("node", "", "optional operator-reviewed node attribution for the twin")
 	reviewedBy := fs.String("reviewed-by", "", "operator who reviewed the association")
 	reason := fs.String("reason", "", "review reason")
 	jsonOut := fs.Bool("json", false, "output JSON")
-	usageText := "Usage: clivpn inventory associate --record KEY --twin KEY [--service ID] [--reviewed-by NAME] [--reason R] [--config PATH] [--json]\n"
+	usageText := "Usage: clivpn inventory associate --record KEY --twin KEY [--service ID] [--node NODE] [--reviewed-by NAME] [--reason R] [--config PATH] [--json]\n"
 	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, inventoryValueFlags), out, usageText); err != nil {
 		return err
 	} else if shown {
@@ -584,7 +586,7 @@ func runInventoryAssociateCLI(out io.Writer, args []string) error {
 	}
 	defer store.Close()
 	assoc, err := store.UpsertInventoryAssociation(storage.InventoryAssociation{
-		DNSRecordKey: *record, TwinKey: *twin, ServiceID: *service,
+		DNSRecordKey: *record, TwinKey: *twin, ServiceID: *service, NodeID: *nodeOverride,
 		Reason: *reason, ReviewedBy: *reviewedBy,
 	})
 	if err != nil {
@@ -593,8 +595,8 @@ func runInventoryAssociateCLI(out io.Writer, args []string) error {
 	if *jsonOut {
 		return writeJSONOut(out, assoc)
 	}
-	fmt.Fprintf(out, "association saved: %s (record=%s twin=%s service=%s)\n",
-		assoc.AssociationID, assoc.DNSRecordKey, assoc.TwinKey, invOrDash(assoc.ServiceID))
+	fmt.Fprintf(out, "association saved: %s (record=%s twin=%s service=%s node=%s)\n",
+		assoc.AssociationID, assoc.DNSRecordKey, assoc.TwinKey, invOrDash(assoc.ServiceID), invOrDash(assoc.NodeID))
 	return nil
 }
 
@@ -626,8 +628,8 @@ func runInventoryAssociationsCLI(out io.Writer, args []string) error {
 		return nil
 	}
 	for _, a := range list {
-		fmt.Fprintf(out, "%s | record=%s | twin=%s | service=%s | reviewed_by=%s | %s\n",
-			a.AssociationID, a.DNSRecordKey, a.TwinKey, invOrDash(a.ServiceID), invOrDash(a.ReviewedBy), a.Reason)
+		fmt.Fprintf(out, "%s | record=%s | twin=%s | service=%s | node=%s | reviewed_by=%s | %s\n",
+			a.AssociationID, a.DNSRecordKey, a.TwinKey, invOrDash(a.ServiceID), invOrDash(a.NodeID), invOrDash(a.ReviewedBy), a.Reason)
 	}
 	return nil
 }

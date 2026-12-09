@@ -251,3 +251,53 @@ func TestCacheRoundTrip(t *testing.T) {
 		t.Errorf("absent cache should be zero: %+v", z)
 	}
 }
+
+func TestUpdaterTokenResolutionPrecedence(t *testing.T) {
+	t.Setenv("CLIVPN_TEST_GH_TOKEN", "env-token")
+	cfg := Config{Token: "inline", TokenEnv: "CLIVPN_TEST_GH_TOKEN"}
+	if got := cfg.ResolveToken(); got != "env-token" {
+		t.Fatalf("env must win: %q", got)
+	}
+	cfg.TokenEnv = ""
+	if got := cfg.ResolveToken(); got != "inline" {
+		t.Fatalf("inline fallback: %q", got)
+	}
+	file := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(file, []byte("file-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.TokenFile = file
+	if got := cfg.ResolveToken(); got != "file-token" {
+		t.Fatalf("file must beat inline: %q", got)
+	}
+}
+
+func TestGitHubAPIErrorIsActionableAndSecretFree(t *testing.T) {
+	const token = "ghp_supersecrettoken123"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer "+token {
+			t.Errorf("Authorization = %q", got)
+		}
+		if r.Header.Get("User-Agent") == "" || r.Header.Get("X-GitHub-Api-Version") == "" {
+			t.Error("missing explicit GitHub headers")
+		}
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", "1893456000")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded for 203.0.113.9","documentation_url":"https://docs.github.com"}`))
+	}))
+	defer srv.Close()
+	u := New(Config{Repo: "o/r", Token: token}, Options{APIBase: srv.URL, HTTPClient: srv.Client()})
+	_, err := u.LatestRelease(context.Background())
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "HTTP 403") || !strings.Contains(msg, "rate limit") ||
+		!strings.Contains(msg, "remaining=0") || !strings.Contains(msg, "GITHUB_TOKEN") {
+		t.Fatalf("error is not actionable: %s", msg)
+	}
+	if strings.Contains(msg, token) {
+		t.Fatalf("error leaked the token: %s", msg)
+	}
+}

@@ -18,6 +18,7 @@ func attributionFixture(t *testing.T, panelState *phase3MockPanelState, now *tim
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	pSrv := newPhase3MockPanel(t, panelState)
 	t.Cleanup(pSrv.Close)
 	mp := dnsmanager.NewMockProvider([]string{"dgkkala.ir"})
@@ -61,6 +62,61 @@ func TestNodeAttributionUnresolvedWhenOnlyFleetNodesExist(t *testing.T) {
 	}
 }
 
+func TestOperatorAssociationResolvesNodeWithoutGuessing(t *testing.T) {
+	now := time.Date(2026, 12, 8, 20, 50, 0, 0, time.UTC)
+	panelState := &phase3MockPanelState{
+		nodes: []map[string]any{
+			{"id": "node-2", "name": "Node Two", "address": "198.51.100.20", "online": true},
+		},
+		inbounds: []map[string]any{
+			{"id": 1, "port": 443, "listen": "0.0.0.0", "protocol": "vless", "remark": "Fast", "enable": true},
+		},
+	}
+	st, _, build := attributionFixture(t, panelState, &now)
+	defer st.Close()
+	if _, err := build(st).SyncAll(context.Background(), SyncOptions{Trigger: "startup"}); err != nil {
+		t.Fatalf("startup sync: %v", err)
+	}
+	twins, _ := st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
+	if len(twins) != 1 || twins[0].NodeAttribution != storage.NodeAttributionUnresolved {
+		t.Fatalf("expected unresolved attribution first: %+v", twins)
+	}
+	twinKey := twins[0].TwinKey
+	if _, err := st.UpsertInventoryAssociation(storage.InventoryAssociation{
+		DNSRecordKey: "inv-review", TwinKey: twinKey, NodeID: "node-2", ReviewedBy: "admin", Reason: "manual review",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := build(st).SyncAll(context.Background(), SyncOptions{Trigger: "periodic"}); err != nil {
+		t.Fatalf("assisted sync: %v", err)
+	}
+	twins, _ = st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
+	if len(twins) != 1 || twins[0].NodeID != "node-2" || twins[0].NodeAttributionSource != "operator_association" {
+		t.Fatalf("operator association must resolve attribution explicitly: %+v", twins)
+	}
+	if twins[0].TwinKey != twinKey {
+		t.Fatalf("identity must be preserved: %s -> %s", twinKey, twins[0].TwinKey)
+	}
+}
+
+func TestNodeAttributionNullIsLocalOnlyWhenIdentityIsSingular(t *testing.T) {
+	now := time.Date(2026, 12, 8, 20, 45, 0, 0, time.UTC)
+	panelState := &phase3MockPanelState{
+		inbounds: []map[string]any{
+			{"id": 1, "port": 443, "listen": "0.0.0.0", "protocol": "vless", "remark": "Fast", "enable": true, "nodeId": nil},
+		},
+	}
+	st, _, build := attributionFixture(t, panelState, &now)
+	defer st.Close()
+	if _, err := build(st).SyncAll(context.Background(), SyncOptions{Trigger: "startup"}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	twins, _ := st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
+	if len(twins) != 1 || twins[0].NodeID != "master" || twins[0].NodeAttributionSource != "panel_metadata_null_single_node" {
+		t.Fatalf("null with a single possible identity resolves to the local node: %+v", twins)
+	}
+}
+
 func TestNodeAttributionMultiNodeUnresolvedReassignmentAndRestart(t *testing.T) {
 	now := time.Date(2026, 12, 8, 20, 0, 0, 0, time.UTC)
 	panelState := &phase3MockPanelState{
@@ -72,6 +128,7 @@ func TestNodeAttributionMultiNodeUnresolvedReassignmentAndRestart(t *testing.T) 
 			{"id": 1, "port": 443, "listen": "0.0.0.0", "protocol": "vless", "remark": "Fast One", "enable": true, "nodeId": "node-2"},
 			{"id": 2, "port": 443, "listen": "0.0.0.0", "protocol": "vless", "remark": "Fast Two", "enable": true, "nodeId": "node-3"},
 			{"id": 3, "port": 443, "listen": "0.0.0.0", "protocol": "vless", "remark": "Fast Three", "enable": true},
+			{"id": 4, "port": 443, "listen": "0.0.0.0", "protocol": "vless", "remark": "Fast Four", "enable": true, "nodeId": nil},
 		},
 	}
 	st, dbPath, build := attributionFixture(t, panelState, &now)
@@ -83,14 +140,17 @@ func TestNodeAttributionMultiNodeUnresolvedReassignmentAndRestart(t *testing.T) 
 	for _, tw := range twins {
 		byID[tw.InboundID] = tw
 	}
-	if got := byID[1]; got.NodeID != "node-2" || got.NodeAttribution != storage.NodeAttributionResolved || got.NodeAttributionSource != "panel_metadata" {
+	if got := byID[1]; got.NodeID != "node-2" || got.NodeAttribution != storage.NodeAttributionResolved || got.NodeAttributionSource != "panel_metadata_remote" {
 		t.Fatalf("inbound 1 attribution: %+v", got)
 	}
 	if got := byID[2]; got.NodeID != "node-3" || got.NodeAttribution != storage.NodeAttributionResolved {
 		t.Fatalf("inbound 2 attribution: %+v", got)
 	}
-	if got := byID[3]; got.NodeID != storage.NodeUnresolved || got.NodeAttribution != storage.NodeAttributionUnresolved || got.NodeAttributionSource != "no_panel_node_metadata" {
+	if got := byID[3]; got.NodeID != storage.NodeUnresolved || got.NodeAttribution != storage.NodeAttributionUnresolved || got.NodeAttributionSource != "panel_metadata_missing" {
 		t.Fatalf("missing metadata must be explicitly unresolved: %+v", got)
+	}
+	if got := byID[4]; got.NodeID != storage.NodeUnresolved || got.NodeAttributionSource != "panel_metadata_null" {
+		t.Fatalf("explicit null must stay distinct from missing and unresolved: %+v", got)
 	}
 	if byID[1].ListenerPort != byID[2].ListenerPort {
 		t.Fatal("fixture must exercise the same port on different nodes")

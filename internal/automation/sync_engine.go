@@ -687,17 +687,34 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 		}
 	}
 
+	// Operator-reviewed associations may resolve a node attribution explicitly. They
+	// are inventory evidence, never mutation authorization.
+	assocNodeByTwin := map[string]string{}
+	if assocs, aerr := s.store.ListInventoryAssociations(); aerr == nil {
+		for _, a := range assocs {
+			if key, node := strings.TrimSpace(a.TwinKey), strings.TrimSpace(a.NodeID); key != "" && node != "" {
+				assocNodeByTwin[key] = node
+			}
+		}
+	}
 	sinbs := make([]storage.Inbound, 0, len(inbs))
 	twins := make([]storage.InboundDigitalTwinRecord, 0, len(inbs))
 	for _, inb := range inbs {
 		nodeID, source, attribution := resolveInboundNode(inb, nodes, defaultNode, remoteNodeCount)
+		if assocNode := assocNodeByTwin[storage.InboundTwinKey(panelID, nodeID, inb.ID)]; assocNode != "" {
+			nodeID, source, attribution = assocNode, "operator_association", storage.NodeAttributionResolved
+		}
 		sinbs = append(sinbs, storage.Inbound{
 			ID: inb.ID, NodeID: nodeID, Port: inb.Port, Protocol: inb.Protocol,
 			Transport: inb.Transport, Security: inb.Security, Tag: inb.Tag, Direct: inb.Direct,
 		})
 		twins = append(twins, BuildInboundDigitalTwinWithAttribution(panelID, nodeID, nodeNames[nodeID], inb, attribution, source, objectiveOverrides))
 	}
-	if err := s.store.UpsertInbounds(sinbs); err != nil {
+	if err := s.store.ReconcileInbounds(storage.InboundReconcileScope{
+		SourceKey:   "panel:" + panelID,
+		Complete:    true,
+		AdoptLegacy: true,
+	}, sinbs); err != nil {
 		return SyncTargetOutcome{TargetKey: targetKey, Status: storage.InfraSyncStatusError, Error: redactErr(err)}, nil, err
 	}
 	for _, n := range nodes {
@@ -774,21 +791,37 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 // possible, attribution is explicitly unresolved instead of defaulting to master.
 // Remarks, flags, tags, and shared ports are never used as identity evidence.
 func resolveInboundNode(inb xui.Inbound, nodes []xui.Node, defaultNode string, remoteNodeCount int) (nodeID, source, attribution string) {
-	if id := strings.TrimSpace(inb.PanelNodeID); id != "" {
+	local := strings.TrimSpace(defaultNode)
+	singleIdentity := len(nodes) == 0 && remoteNodeCount == 0
+	switch inb.NodeAssociation {
+	case xui.NodeAssociationValue:
+		id := strings.TrimSpace(inb.PanelNodeID)
 		for _, n := range nodes {
-			if strings.TrimSpace(n.ID) == id {
-				return id, "panel_metadata", storage.NodeAttributionResolved
+			if strings.TrimSpace(n.ID) != id {
+				continue
 			}
+			if id == local {
+				return id, "panel_metadata_local", storage.NodeAttributionResolved
+			}
+			return id, "panel_metadata_remote", storage.NodeAttributionResolved
 		}
-		if id == strings.TrimSpace(defaultNode) {
-			return id, "panel_metadata", storage.NodeAttributionResolved
+		if id == local {
+			return id, "panel_metadata_local", storage.NodeAttributionResolved
 		}
 		return storage.NodeUnresolved, "panel_metadata_unknown_node", storage.NodeAttributionUnresolved
+	case xui.NodeAssociationNull:
+		// Upstream documentation for null is not available in this environment, so it is
+		// only treated as local when exactly one node identity can exist.
+		if singleIdentity {
+			return local, "panel_metadata_null_single_node", storage.NodeAttributionResolved
+		}
+		return storage.NodeUnresolved, "panel_metadata_null", storage.NodeAttributionUnresolved
+	default: // missing, or empty from legacy callers
+		if singleIdentity {
+			return local, "single_node_default", storage.NodeAttributionResolved
+		}
+		return storage.NodeUnresolved, "panel_metadata_missing", storage.NodeAttributionUnresolved
 	}
-	if len(nodes) == 0 && remoteNodeCount == 0 {
-		return defaultNode, "single_node_default", storage.NodeAttributionResolved
-	}
-	return storage.NodeUnresolved, "no_panel_node_metadata", storage.NodeAttributionUnresolved
 }
 
 func (s *SyncCoordinator) syncDNSDirect(ctx context.Context, opts SyncOptions, trigger, runID string) (SyncTargetOutcome, []storage.InfraDriftEventRecord, error) {

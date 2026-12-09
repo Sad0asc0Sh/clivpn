@@ -50,6 +50,10 @@ type InboundMeta struct {
 	Protocol  string `json:"protocol"`
 	Transport string `json:"transport"`
 	Security  string `json:"security"`
+	// Attribution records whether the inbound-to-node mapping is measured from
+	// authoritative metadata or explicitly unresolved. NodeID is the local collector's
+	// node identity (an independently verified local fact), never a guessed owner.
+	Attribution string `json:"attribution,omitempty"`
 }
 
 // RouteKey identifies one telemetry route. It contains NO IP address —

@@ -160,8 +160,10 @@ func TestPhase2MultiNodeGraphObjectiveSeparationAndAIRedaction(t *testing.T) {
 	if rep.InboundCount != 5 || rep.EnabledCount != 4 || rep.DisabledCount != 1 {
 		t.Fatalf("unexpected inbound counts: %+v", rep)
 	}
-	if rep.SpeedInbounds != 4 || rep.GamingInbounds != 1 {
-		t.Fatalf("Speed/Gaming split mismatch: speed=%d gaming=%d", rep.SpeedInbounds, rep.GamingInbounds)
+	// Only the explicit G marker is Gaming; unrecognized titles are Unknown, never Speed.
+	if rep.SpeedInbounds != 0 || rep.GamingInbounds != 1 || rep.UnknownObjectiveCnt != 4 {
+		t.Fatalf("objective split mismatch: speed=%d gaming=%d unknown=%d",
+			rep.SpeedInbounds, rep.GamingInbounds, rep.UnknownObjectiveCnt)
 	}
 	if rep.ProtectedInbounds != 1 || rep.FrozenInbounds != 1 {
 		t.Fatalf("operator protection/freeze mismatch: prot=%d frozen=%d", rep.ProtectedInbounds, rep.FrozenInbounds)

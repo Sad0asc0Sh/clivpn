@@ -102,17 +102,17 @@ func TestAssignmentsForFallback(t *testing.T) {
 	}
 	// Explicitly tagged node gets only its inbounds.
 	tagged := append(inbs, storage.Inbound{ID: 3, NodeID: "node-2", Port: 2087})
-	got := assignmentsFor(tagged, "node-2")
+	got := assignmentsFor(tagged, "node-2", "master")
 	if len(got) != 1 || got[0].InboundID != 3 {
 		t.Fatalf("explicit assignment wrong: %+v", got)
 	}
 	// Untagged remote node falls back to all inbounds (not zero).
-	got = assignmentsFor(inbs, "node-2")
+	got = assignmentsFor(inbs, "node-2", "master")
 	if len(got) != 2 {
 		t.Fatalf("fallback should return all inbounds, got %+v", got)
 	}
 	// Empty store -> empty.
-	if got := assignmentsFor(nil, "node-2"); len(got) != 0 {
+	if got := assignmentsFor(nil, "node-2", "master"); len(got) != 0 {
 		t.Fatalf("empty store should yield empty, got %+v", got)
 	}
 }

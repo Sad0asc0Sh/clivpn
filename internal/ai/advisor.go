@@ -368,6 +368,7 @@ type InfrastructureInventorySummary struct {
 	EnabledCount       int                              `json:"enabled_count"`
 	SpeedInbounds      int                              `json:"speed_inbounds"`
 	GamingInbounds     int                              `json:"gaming_inbounds"`
+	UnknownInbounds    int                              `json:"unknown_objective_inbounds"`
 	ProtectedInbounds  int                              `json:"protected_inbounds"`
 	FrozenInbounds     int                              `json:"frozen_inbounds"`
 	UnmatchedRecords   int                              `json:"unmatched_records"`

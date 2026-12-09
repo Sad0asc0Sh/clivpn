@@ -52,7 +52,7 @@ func TestV1111LegacyInboundFixtureReconcilesAttribution(t *testing.T) {
 	}
 
 	// One inbound is re-attributed. Only its obsolete row may disappear.
-	if err := st.UpsertInbounds([]Inbound{{ID: 1, NodeID: NodeUnresolved, Port: 443, Protocol: "vless", Transport: "tcp", Security: "reality", Tag: "legacy-one", Direct: true}}); err != nil {
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:test", Complete: true, AdoptLegacy: true}, []Inbound{{ID: 1, NodeID: NodeUnresolved, Port: 443, Protocol: "vless", Transport: "tcp", Security: "reality", Tag: "legacy-one", Direct: true}}); err != nil {
 		t.Fatal(err)
 	}
 	inbs, _ = st.Inbounds()
@@ -69,7 +69,7 @@ func TestV1111LegacyInboundFixtureReconcilesAttribution(t *testing.T) {
 	}
 
 	// Two genuinely different nodes exposing the same inbound ID in one observation.
-	if err := st.UpsertInbounds([]Inbound{
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:test", Complete: true}, []Inbound{
 		{ID: 5, NodeID: "node-a", Port: 443},
 		{ID: 5, NodeID: "node-b", Port: 443},
 	}); err != nil {
@@ -81,7 +81,7 @@ func TestV1111LegacyInboundFixtureReconcilesAttribution(t *testing.T) {
 	}
 
 	// A later batch touching another ID must not delete inbound 5.
-	if err := st.UpsertInbounds([]Inbound{{ID: 1, NodeID: "node-c", Port: 443}}); err != nil {
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:test", Complete: true}, []Inbound{{ID: 1, NodeID: "node-c", Port: 443}}); err != nil {
 		t.Fatal(err)
 	}
 	inbs, _ = st.Inbounds()

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,18 +65,114 @@ func SyncOnce(cfg *config.Config, store *storage.Store) (string, error) {
 		out.RecordsObserved, len(nodes), out.DriftDetected, out.SyncMode, mcp), nil
 }
 
-func metasFor(inbs []storage.Inbound, nodeID string) []collector.InboundMeta {
-	var out []collector.InboundMeta
+// Monitoring attribution states. They describe what the local collector can prove,
+// never which remote node owns an inbound configuration.
+const (
+	monitoringMeasured    = "measured_local"
+	monitoringUnresolved  = "unresolved_attribution"
+	monitoringUnavailable = "unavailable_locally"
+	monitoringStale       = "stale_inventory"
+)
+
+// MonitoringCoverage is the explicit accounting of collector metadata coverage.
+type MonitoringCoverage struct {
+	Measured      int `json:"measured"`
+	Unresolved    int `json:"unresolved"`
+	Unavailable   int `json:"unavailable"`
+	Stale         int `json:"stale"`
+	PortCollision int `json:"unresolved_port_collisions"`
+	Total         int `json:"total"`
+}
+
+func (c MonitoringCoverage) String() string {
+	return fmt.Sprintf("total=%d measured=%d unresolved=%d unavailable=%d stale=%d unresolved_port_collisions=%d",
+		c.Total, c.Measured, c.Unresolved, c.Unavailable, c.Stale, c.PortCollision)
+}
+
+var (
+	coverageLogMu      sync.Mutex
+	lastCoverageLogged string
+)
+
+// logMonitoringCoverage emits a diagnostic whenever coverage changes so monitoring is
+// never silently reduced.
+func logMonitoringCoverage(cov MonitoringCoverage, where string) {
+	s := cov.String()
+	coverageLogMu.Lock()
+	changed := s != lastCoverageLogged
+	if changed {
+		lastCoverageLogged = s
+	}
+	coverageLogMu.Unlock()
+	if changed {
+		fmt.Fprintf(os.Stderr, "monitoring coverage (%s): %s\n", where, s)
+	}
+}
+
+// staleInboundSet identifies twins whose upstream evidence is stale or absent.
+func staleInboundSet(store *storage.Store) map[string]bool {
+	set := map[string]bool{}
+	if store == nil {
+		return set
+	}
+	twins, err := store.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
+	if err != nil {
+		return set
+	}
+	for _, tw := range twins {
+		if tw.Stale || !tw.PresentUpstream {
+			set[fmt.Sprintf("%s|%d", tw.NodeID, tw.InboundID)] = true
+		}
+	}
+	return set
+}
+
+// metasFor separates authoritative inventory attribution from independently verified
+// local collector observations. Inbounds attributed to the local node are measured;
+// explicitly unresolved inbounds keep their ports monitored under the local collector
+// identity and are labeled unresolved; inbounds attributed elsewhere are unavailable
+// locally; stale twins are excluded with an explicit state. A port already covered by a
+// measured inbound is never overwritten by an unresolved one.
+func metasFor(inbs []storage.Inbound, nodeID string, stale map[string]bool) ([]collector.InboundMeta, MonitoringCoverage) {
+	cov := MonitoringCoverage{Total: len(inbs)}
+	usedPorts := map[uint16]bool{}
+	out := make([]collector.InboundMeta, 0, len(inbs))
+	meta := func(i storage.Inbound, attribution string) collector.InboundMeta {
+		return collector.InboundMeta{
+			NodeID: nodeID, InboundID: i.ID, Port: i.Port,
+			Protocol: i.Protocol, Transport: i.Transport, Security: i.Security,
+			Attribution: attribution,
+		}
+	}
+	var unresolved []storage.Inbound
 	for _, i := range inbs {
-		if i.NodeID != nodeID {
+		node := strings.TrimSpace(i.NodeID)
+		if stale[fmt.Sprintf("%s|%d", node, i.ID)] {
+			cov.Stale++
 			continue
 		}
-		out = append(out, collector.InboundMeta{
-			NodeID: i.NodeID, InboundID: i.ID, Port: i.Port,
-			Protocol: i.Protocol, Transport: i.Transport, Security: i.Security,
-		})
+		switch {
+		case node == storage.NodeUnresolved || node == "":
+			unresolved = append(unresolved, i)
+		case node == nodeID:
+			cov.Measured++
+			usedPorts[i.Port] = true
+			out = append(out, meta(i, monitoringMeasured))
+		default:
+			cov.Unavailable++
+		}
 	}
-	return out
+	sort.Slice(unresolved, func(a, b int) bool { return unresolved[a].ID < unresolved[b].ID })
+	for _, i := range unresolved {
+		cov.Unresolved++
+		if usedPorts[i.Port] {
+			cov.PortCollision++
+			continue
+		}
+		usedPorts[i.Port] = true
+		out = append(out, meta(i, monitoringUnresolved))
+	}
+	return out, cov
 }
 
 // loadTokens returns the token -> nodeID map used by PanelAPI authentication.
@@ -147,19 +244,45 @@ func MigrateLegacyNodeTokens(store *storage.Store) (int, error) {
 // explicitly tagged with nid (common in 3x-ui multi-node panels that replicate
 // inbounds under "master"), it falls back to all inbounds so remote nodes
 // monitor every port instead of receiving an empty assignment.
-func assignmentsFor(inbs []storage.Inbound, nid string) []xuisync.Assignment {
+func assignmentsFor(inbs []storage.Inbound, nid, localNode string) []xuisync.Assignment {
+	assign := func(i storage.Inbound) xuisync.Assignment {
+		return xuisync.Assignment{InboundID: i.ID, Port: i.Port, Protocol: i.Protocol, Transport: i.Transport, Security: i.Security}
+	}
 	var out []xuisync.Assignment
 	for _, i := range inbs {
-		if i.NodeID == nid {
-			out = append(out, xuisync.Assignment{InboundID: i.ID, Port: i.Port, Protocol: i.Protocol, Transport: i.Transport, Security: i.Security})
+		node := strings.TrimSpace(i.NodeID)
+		if node == nid || (nid == localNode && (node == storage.NodeUnresolved || node == "")) {
+			out = append(out, assign(i))
 		}
 	}
 	if len(out) == 0 {
+		// Backward-compatible fallback for panels that replicate every inbound under
+		// master. Unresolved rows are only delivered to the local panel node: sending
+		// them to a remote node would restore attribution that was never established.
 		for _, i := range inbs {
-			out = append(out, xuisync.Assignment{InboundID: i.ID, Port: i.Port, Protocol: i.Protocol, Transport: i.Transport, Security: i.Security})
+			node := strings.TrimSpace(i.NodeID)
+			if nid != localNode && (node == storage.NodeUnresolved || node == "") {
+				continue
+			}
+			out = append(out, assign(i))
 		}
 	}
 	return out
+}
+
+// refreshCollectorInbounds updates collector metadata and reports coverage changes.
+func refreshCollectorInbounds(col *collector.Collector, store *storage.Store, nodeID, where string) {
+	if col == nil || store == nil {
+		return
+	}
+	inbs, err := store.Inbounds()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "monitoring coverage (%s): inbound inventory unreadable: %v\n", where, err)
+		return
+	}
+	metas, cov := metasFor(inbs, nodeID, staleInboundSet(store))
+	logMonitoringCoverage(cov, where)
+	col.UpdateInbounds(metas)
 }
 
 // PanelExternalURL guesses the reachable panel URL for join commands.
@@ -243,7 +366,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		MinCompatibleVersion: xuisync.DefaultMinCompatibleNodeVersion,
 		Assign: func(nid string) []xuisync.Assignment {
 			inbs, _ := store.Inbounds()
-			return assignmentsFor(inbs, nid)
+			return assignmentsFor(inbs, nid, nodeID)
 		},
 	}
 	if exe, err := os.Executable(); err == nil {
@@ -301,8 +424,8 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 
 	var col *collector.Collector
 	if cfg.Panel.LocalCollect {
-		inbs, _ := store.Inbounds()
-		col = collector.New(nodeID, resolver, metasFor(inbs, nodeID))
+		col = collector.New(nodeID, resolver, nil)
+		refreshCollectorInbounds(col, store, nodeID, "startup")
 		col.SetInterface(cfg.Collector.Interface)
 		col.SetCountryFilter(cfg.Collector.TargetCountries, cfg.Collector.IncludeAllCountries)
 		col.OnFlush = func(buckets []collector.BucketSnapshot, events []collector.ProbeEvent, st collector.Stats) {
@@ -483,10 +606,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			Sync:           syncNow,
 			InfraSync: func(sctx context.Context) (automation.SyncAllResult, error) {
 				res, serr := rt.SyncAll(sctx, automation.SyncOptions{Trigger: "telegram"})
-				if col != nil {
-					inbs, _ := store.Inbounds()
-					col.UpdateInbounds(metasFor(inbs, nodeID))
-				}
+				refreshCollectorInbounds(col, store, nodeID, "telegram-sync")
 				_, _ = MigrateLegacyNodeTokens(store)
 				api.SetTokens(loadTokens(store))
 				return res, serr
@@ -698,10 +818,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 					} else if res.DriftDetected > 0 {
 						fmt.Printf("inbound sync: %d inbound(s), drift=%d\n", res.RecordsObserved, res.DriftDetected)
 					}
-					if col != nil {
-						inbs, _ := store.Inbounds()
-						col.UpdateInbounds(metasFor(inbs, nodeID))
-					}
+					refreshCollectorInbounds(col, store, nodeID, "periodic-sync")
 					_, _ = MigrateLegacyNodeTokens(store)
 					api.SetTokens(loadTokens(store))
 				}()

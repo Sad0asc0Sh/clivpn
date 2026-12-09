@@ -476,6 +476,7 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time)
 			EnabledCount:       invRep.EnabledCount,
 			SpeedInbounds:      invRep.SpeedInbounds,
 			GamingInbounds:     invRep.GamingInbounds,
+			UnknownInbounds:    invRep.UnknownObjectiveCnt,
 			ProtectedInbounds:  invRep.ProtectedInbounds,
 			FrozenInbounds:     invRep.FrozenInbounds,
 			UnmatchedRecords:   invRep.UnmatchedDNSCount,

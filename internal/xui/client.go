@@ -47,7 +47,10 @@ type Inbound struct {
 	PanelID string `json:"panel_id,omitempty"`
 	// PanelNodeID is the authoritative node association reported by the panel, if any.
 	// Empty means the panel did not report one; it is never inferred from labels.
-	PanelNodeID          string                  `json:"panel_node_id,omitempty"`
+	PanelNodeID string `json:"panel_node_id,omitempty"`
+	// NodeAssociation records what the upstream metadata actually contained:
+	// missing (field absent), null (explicitly empty), or value.
+	NodeAssociation      string                  `json:"node_association,omitempty"`
 	Listen               string                  `json:"listen,omitempty"`
 	AdvertisedPort       uint16                  `json:"advertised_port,omitempty"`
 	ExternalEndpoints    []ExternalProxyEndpoint `json:"external_endpoints,omitempty"`
@@ -425,11 +428,8 @@ func (c *Client) parseInboundsBody(body []byte) ([]Inbound, error) {
 		if len(bytes.TrimSpace(r.ExternalProxy)) > 0 {
 			mergeExternalProxies(r.ExternalProxy, &i)
 		}
-		i.PanelNodeID = firstNonEmptyString(
-			rawScalarString(r.NodeID),
-			rawScalarString(r.NodeIDAlt),
-			rawScalarString(r.NodeRef),
-		)
+		nodeRaw, nodePresent := firstRawNodeRef(r.NodeID, r.NodeIDAlt, r.NodeRef)
+		i.NodeAssociation, i.PanelNodeID = classifyNodeRef(nodeRaw, nodePresent)
 
 		i.PublicHostnames = dedupeSortedLowerHosts(i.PublicHostnames)
 		i.CertNames = dedupeSortedLowerHosts(i.CertNames)
@@ -814,6 +814,38 @@ func dedupeSortedLowerHosts(xs []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// Node association metadata states.
+const (
+	NodeAssociationMissing = "missing"
+	NodeAssociationNull    = "null"
+	NodeAssociationValue   = "value"
+)
+
+func firstRawNodeRef(vals ...json.RawMessage) (json.RawMessage, bool) {
+	for _, v := range vals {
+		if len(bytes.TrimSpace(v)) > 0 {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+// classifyNodeRef distinguishes an absent field from an explicit null/empty node and a
+// concrete node identifier.
+func classifyNodeRef(raw json.RawMessage, present bool) (association, id string) {
+	if !present {
+		return NodeAssociationMissing, ""
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return NodeAssociationNull, ""
+	}
+	id = rawScalarString(raw)
+	if id == "" {
+		return NodeAssociationNull, ""
+	}
+	return NodeAssociationValue, id
 }
 
 func firstNonEmptyString(vals ...string) string {
