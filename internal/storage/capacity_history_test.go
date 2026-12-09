@@ -68,7 +68,7 @@ func TestCapacityHistoryPreservesMissingVersusMeasuredZero(t *testing.T) {
 	}
 }
 
-func TestRepeatedCapacityReadingsAreNotIndependentEvidence(t *testing.T) {
+func TestCapacityDeduplicationUsesSourceAndObservationTime(t *testing.T) {
 	st, err := Open(filepath.Join(t.TempDir(), "dedupe.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -76,23 +76,64 @@ func TestRepeatedCapacityReadingsAreNotIndependentEvidence(t *testing.T) {
 	defer st.Close()
 	at := time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC)
 	v := 10.0
-	if err := st.RecordNodeCapacitySamples([]NodeCapacitySample{{NodeID: "n", ObservedAt: at, CPUUtilPct: &v}}); err != nil {
-		t.Fatal(err)
+	record := func(s NodeCapacitySample) CapacityRecordResult {
+		t.Helper()
+		res, err := st.RecordNodeCapacitySamplesCounted([]NodeCapacitySample{s})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
 	}
-	// Same values read again: not a new independent observation, timestamp unchanged.
-	if err := st.RecordNodeCapacitySamples([]NodeCapacitySample{{NodeID: "n", ObservedAt: at.Add(10 * time.Minute), CPUUtilPct: &v}}); err != nil {
-		t.Fatal(err)
-	}
-	list, _ := st.ListNodeCapacitySamples(at.Add(-time.Hour), "n", 10)
-	if len(list) != 1 || !list[0].ObservedAt.Equal(at) {
-		t.Fatalf("duplicate reading became fresh evidence: %+v", list)
-	}
-	// A changed value is a new observation.
-	v2 := 11.0
-	if err := st.RecordNodeCapacitySamples([]NodeCapacitySample{{NodeID: "n", ObservedAt: at.Add(20 * time.Minute), CPUUtilPct: &v2}}); err != nil {
-		t.Fatal(err)
+
+	// A constant healthy workload observed at distinct times is independent evidence.
+	record(NodeCapacitySample{NodeID: "n", SourceKey: "agent", ObservedAt: at, CPUUtilPct: &v})
+	res := record(NodeCapacitySample{NodeID: "n", SourceKey: "agent", ObservedAt: at.Add(10 * time.Minute), CPUUtilPct: &v})
+	if res.Persisted != 1 {
+		t.Fatalf("independent observation with identical values was dropped: %+v", res)
 	}
 	if list, _ := st.ListNodeCapacitySamples(at.Add(-time.Hour), "n", 10); len(list) != 2 {
-		t.Fatalf("changed reading was not stored: %+v", list)
+		t.Fatalf("expected two observations, got %+v", list)
+	}
+
+	// Repeated retrieval of the same observation is deduplicated by source+timestamp.
+	res = record(NodeCapacitySample{NodeID: "n", SourceKey: "agent", ObservedAt: at, CPUUtilPct: &v})
+	if res.Skipped != 1 || res.Persisted != 0 {
+		t.Fatalf("same observation was not deduplicated: %+v", res)
+	}
+	// Same timestamp from a different source is a distinct observation.
+	res = record(NodeCapacitySample{NodeID: "n", SourceKey: "local_host", ObservedAt: at, CPUUtilPct: &v})
+	if res.Persisted != 1 {
+		t.Fatalf("different source was wrongly deduplicated: %+v", res)
+	}
+	if list, _ := st.ListNodeCapacitySamples(at.Add(-time.Hour), "n", 10); len(list) != 3 {
+		t.Fatalf("expected three observations, got %+v", list)
+	}
+
+	// Missing timestamps: only an immediately repeated identical reading is deduped.
+	record(NodeCapacitySample{NodeID: "n2", SourceKey: "agent", CPUUtilPct: &v})
+	res = record(NodeCapacitySample{NodeID: "n2", SourceKey: "agent", CPUUtilPct: &v})
+	if res.Skipped != 1 {
+		t.Fatalf("repeated timestamp-less reading was not deduplicated: %+v", res)
+	}
+	v2 := 11.0
+	record(NodeCapacitySample{NodeID: "n2", SourceKey: "agent", CPUUtilPct: &v2})
+	list, _ := st.ListNodeCapacitySamples(time.Unix(0, 0), "n2", 10)
+	if len(list) != 2 {
+		t.Fatalf("changed timestamp-less reading was lost: %+v", list)
+	}
+	for _, s := range list {
+		if !s.ObservedAt.IsZero() {
+			t.Fatalf("a missing timestamp must not be fabricated: %+v", s)
+		}
+	}
+
+	// Stale observations are preserved until explicit pruning.
+	old := 5.0
+	record(NodeCapacitySample{NodeID: "n3", SourceKey: "agent", ObservedAt: at.Add(-40 * 24 * time.Hour), CPUUtilPct: &old})
+	if list, _ := st.ListNodeCapacitySamples(at.Add(-41*24*time.Hour), "n3", 10); len(list) != 1 {
+		t.Fatalf("stale observation was discarded before pruning: %+v", list)
+	}
+	if n, err := st.PruneCapacityHistory(at.Add(-30 * 24 * time.Hour)); err != nil || n != 1 {
+		t.Fatalf("prune: n=%d err=%v", n, err)
 	}
 }

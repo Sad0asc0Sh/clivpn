@@ -933,8 +933,11 @@ func (c *Client) ListNodesContext(ctx context.Context) ([]Node, error) {
 		return nil, err
 	}
 	var env apiEnvelope
-	if err := json.Unmarshal(body, &env); err != nil || !env.Success {
-		return nil, nil
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil, fmt.Errorf("nodes decode: %w", err)
+	}
+	if !env.Success {
+		return nil, fmt.Errorf("nodes api: %s", env.Msg)
 	}
 	var raw []struct {
 		ID      json.RawMessage `json:"id"`
@@ -943,7 +946,7 @@ func (c *Client) ListNodesContext(ctx context.Context) ([]Node, error) {
 		Online  bool            `json:"online"`
 	}
 	if err := json.Unmarshal(env.Obj, &raw); err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("nodes obj: %w", err)
 	}
 	out := make([]Node, 0, len(raw))
 	for _, r := range raw {

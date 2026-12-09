@@ -1278,16 +1278,20 @@ type CapacityCollectionDiagnostic struct {
 	Samples        int  `json:"samples"`
 	MissingMetrics int  `json:"missing_metrics"`
 	Stale          bool `json:"stale"`
+	// Attempted versus actually persisted observations.
+	Persisted int `json:"persisted"`
+	Skipped   int `json:"skipped"`
 	// Per node+metric history accounting after collection.
-	SeriesTotal        int    `json:"series_total"`
-	SeriesFresh        int    `json:"series_fresh"`
-	SeriesStale        int    `json:"series_stale"`
-	SeriesInsufficient int    `json:"series_insufficient"`
-	LocalHostMetrics   int    `json:"local_host_metrics"`
-	ReportError        string `json:"report_error,omitempty"`
-	PersistError       string `json:"persist_error,omitempty"`
-	PruneError         string `json:"prune_error,omitempty"`
-	Pruned             int64  `json:"pruned"`
+	SeriesTotal        int                   `json:"series_total"`
+	Series             []CapacitySeriesState `json:"series,omitempty"`
+	SeriesFresh        int                   `json:"series_fresh"`
+	SeriesStale        int                   `json:"series_stale"`
+	SeriesInsufficient int                   `json:"series_insufficient"`
+	LocalHostMetrics   int                   `json:"local_host_metrics"`
+	ReportError        string                `json:"report_error,omitempty"`
+	PersistError       string                `json:"persist_error,omitempty"`
+	PruneError         string                `json:"prune_error,omitempty"`
+	Pruned             int64                 `json:"pruned"`
 }
 
 // HasProblems reports whether the diagnostic needs operator visibility.
@@ -1295,10 +1299,30 @@ func (d CapacityCollectionDiagnostic) HasProblems() bool {
 	return d.ReportError != "" || d.PersistError != "" || d.PruneError != "" || d.Stale
 }
 
+// CapacitySeriesState exposes one node+metric series state instead of hiding it in a count.
+type CapacitySeriesState struct {
+	NodeID   string    `json:"node_id"`
+	Metric   string    `json:"metric"`
+	State    string    `json:"state"` // fresh | stale | insufficient
+	Points   int       `json:"points"`
+	LatestAt time.Time `json:"latest_at,omitempty"`
+}
+
 func (d CapacityCollectionDiagnostic) String() string {
-	return fmt.Sprintf("nodes=%d samples=%d missing_metrics=%d stale=%v pruned=%d series=%d fresh=%d stale_series=%d insufficient=%d local_host=%d report_error=%q persist_error=%q prune_error=%q",
-		d.Nodes, d.Samples, d.MissingMetrics, d.Stale, d.Pruned, d.SeriesTotal, d.SeriesFresh, d.SeriesStale,
-		d.SeriesInsufficient, d.LocalHostMetrics, d.ReportError, d.PersistError, d.PruneError)
+	var nonFresh []string
+	for _, s := range d.Series {
+		if s.State == "fresh" {
+			continue
+		}
+		nonFresh = append(nonFresh, fmt.Sprintf("%s/%s:%s(%d)", s.NodeID, s.Metric, s.State, s.Points))
+		if len(nonFresh) >= 8 {
+			break
+		}
+	}
+	return fmt.Sprintf("nodes=%d attempted=%d persisted=%d skipped=%d missing_metrics=%d stale=%v pruned=%d series=%d fresh=%d stale_series=%d insufficient=%d local_host=%d non_fresh=[%s] report_error=%q persist_error=%q prune_error=%q",
+		d.Nodes, d.Samples, d.Persisted, d.Skipped, d.MissingMetrics, d.Stale, d.Pruned, d.SeriesTotal,
+		d.SeriesFresh, d.SeriesStale, d.SeriesInsufficient, d.LocalHostMetrics, strings.Join(nonFresh, ","),
+		d.ReportError, d.PersistError, d.PruneError)
 }
 
 // panelHostSampler is stateful across ticks so CPU/network deltas are real rates
@@ -1366,7 +1390,7 @@ func recordCapacityHistory(store *storage.Store, now time.Time, nodeID string) C
 	for _, nc := range rep.NodeCapacities {
 		// Preserve the upstream observation time instead of stamping every read with now.
 		observedAt := firstMetricTimestamp(now, nc.CPUUtilization, nc.MemoryPressure, nc.NetworkUtilization, nc.NetworkThroughputMbps, nc.AvailableCapacity)
-		sm := storage.NodeCapacitySample{NodeID: nc.NodeID, ObservedAt: observedAt, Severity: nc.Severity}
+		sm := storage.NodeCapacitySample{NodeID: nc.NodeID, SourceKey: "node_health", ObservedAt: observedAt, Severity: nc.Severity}
 		if nc.CPUUtilization.State == perf.StateMeasured && nc.CPUUtilization.Value != nil {
 			v := *nc.CPUUtilization.Value
 			sm.CPUUtilPct = &v
@@ -1396,7 +1420,7 @@ func recordCapacityHistory(store *storage.Store, now time.Time, nodeID string) C
 	if nodeID != "" {
 		snap := localHostSnapshot(now)
 		sm := storage.NodeCapacitySample{
-			NodeID: nodeID, ObservedAt: snap.CollectedAt,
+			NodeID: nodeID, SourceKey: "local_host", ObservedAt: snap.CollectedAt,
 			CPUUtilPct: snap.CPUPercent, MemoryPressurePct: snap.MemoryPercent,
 			NetUtilPct: snap.NetUtilPercent, NetThroughputMbps: snap.NetTotalMbps,
 			AvailableCapacityPct: localHostHeadroomPct(snap),
@@ -1408,7 +1432,9 @@ func recordCapacityHistory(store *storage.Store, now time.Time, nodeID string) C
 	}
 	diag.Samples = len(samples)
 	if len(samples) > 0 {
-		if err := store.RecordNodeCapacitySamples(samples); err != nil {
+		rec, err := store.RecordNodeCapacitySamplesCounted(samples)
+		diag.Persisted, diag.Skipped = rec.Persisted, rec.Skipped
+		if err != nil {
 			diag.PersistError = err.Error()
 		}
 	}
@@ -1427,13 +1453,21 @@ func recordCapacityHistory(store *storage.Store, now time.Time, nodeID string) C
 		diag.SeriesTotal = len(series)
 		for _, s := range series {
 			latest := s.Points[len(s.Points)-1].At
+			state := "fresh"
 			switch {
 			case now.Sub(latest) > 24*time.Hour:
 				diag.SeriesStale++
+				state = "stale"
 			case len(s.Points) < 3:
 				diag.SeriesInsufficient++
+				state = "insufficient"
 			default:
 				diag.SeriesFresh++
+			}
+			if len(diag.Series) < 16 {
+				diag.Series = append(diag.Series, CapacitySeriesState{
+					NodeID: s.NodeID, Metric: s.Metric, State: state, Points: len(s.Points), LatestAt: latest,
+				})
 			}
 		}
 	}

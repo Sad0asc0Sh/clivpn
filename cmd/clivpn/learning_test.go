@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -78,5 +79,96 @@ func TestLearningCLIProjectsAndReportsDecisionMemory(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Decision memory:") || !strings.Contains(out.String(), "Rollback frequency:") {
 		t.Fatalf("unexpected text summary: %s", out.String())
+	}
+}
+
+func TestLearningCLICohortPaginationAccessesOmittedCohorts(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "cohorts.db")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("mode: panel\nstorage:\n  db_path: %q\nautomation:\n  enabled: true\n  mode: shadow\n", dbPath)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(5 * time.Minute)
+	for i := 0; i < 10; i++ {
+		for j := 0; j < 5; j++ {
+			if err := st.MergeBuckets([]storage.Bucket{{
+				NodeID: "master", InboundID: i + 1, Port: uint16(10000 + i), Protocol: "vless", Transport: "tcp",
+				ASN: uint(44244 + i), ISP: fmt.Sprintf("ISP%02d", i), Province: "Tehran",
+				WindowStart: now.Add(time.Duration(j-6) * 5 * time.Minute), Attempts: 10, OK: 9,
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	type doc struct {
+		Summary struct {
+			CohortCoverage struct {
+				Total    int `json:"total"`
+				Included int `json:"included"`
+				Omitted  int `json:"omitted"`
+				Page     int `json:"page"`
+				PageSize int `json:"page_size"`
+			} `json:"cohort_coverage"`
+			Trends []struct {
+				ResourceKey string `json:"resource_key"`
+			} `json:"trends"`
+		} `json:"summary"`
+	}
+	run := func(extra ...string) doc {
+		t.Helper()
+		var out bytes.Buffer
+		args := append([]string{"summary", "--config", cfgPath, "--json"}, extra...)
+		if err := runLearningCLI(&out, args); err != nil {
+			t.Fatalf("learning %v: %v", extra, err)
+		}
+		var d doc
+		if err := json.Unmarshal(out.Bytes(), &d); err != nil {
+			t.Fatalf("decode summary: %v\n%s", err, out.String())
+		}
+		return d
+	}
+	cohortTrends := func(d doc) []string {
+		var out []string
+		for _, tr := range d.Summary.Trends {
+			if !strings.HasPrefix(tr.ResourceKey, "aggregate|") {
+				out = append(out, tr.ResourceKey)
+			}
+		}
+		return out
+	}
+	p0 := run("--cohort-page", "0", "--cohort-page-size", "8")
+	if p0.Summary.CohortCoverage.Total != 10 || p0.Summary.CohortCoverage.Included != 8 || p0.Summary.CohortCoverage.Omitted != 2 || p0.Summary.CohortCoverage.PageSize != 8 || len(cohortTrends(p0)) != 8 {
+		t.Fatalf("unexpected page 0: %+v trends=%d", p0.Summary.CohortCoverage, len(cohortTrends(p0)))
+	}
+	p1 := run("--cohort-page", "1", "--cohort-page-size", "8")
+	if p1.Summary.CohortCoverage.Included != 2 || p1.Summary.CohortCoverage.Omitted != 8 || len(cohortTrends(p1)) != 2 {
+		t.Fatalf("unexpected page 1: %+v trends=%d", p1.Summary.CohortCoverage, len(cohortTrends(p1)))
+	}
+	seen := map[string]bool{}
+	for _, key := range append(cohortTrends(p0), cohortTrends(p1)...) {
+		if seen[key] {
+			t.Fatalf("pages overlap: %s", key)
+		}
+		seen[key] = true
+	}
+	if len(seen) != 10 {
+		t.Fatalf("omitted cohorts were not reachable through pagination: %d", len(seen))
+	}
+
+	var out bytes.Buffer
+	if err := runLearningCLI(&out, []string{"summary", "--config", cfgPath, "--cohort-page-size", "0"}); err == nil {
+		t.Fatal("page size 0 must be rejected")
+	}
+	if err := runLearningCLI(&out, []string{"summary", "--config", cfgPath, "--cohort-page", "-1"}); err == nil {
+		t.Fatal("negative page must be rejected")
 	}
 }

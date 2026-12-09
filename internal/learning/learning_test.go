@@ -605,3 +605,29 @@ func TestCapacityEvidenceStatesRemainDistinct(t *testing.T) {
 		t.Fatalf("insufficient series must be distinct from missing history: %+v", sum.MissingEvidence)
 	}
 }
+
+func TestZeroBaselineBelowThresholdIsInconclusive(t *testing.T) {
+	start := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	successes := []int{0, 0, 0, 1, 1}
+	var ws []Window
+	for i, ok := range successes {
+		ws = append(ws, testWindow(start.Add(time.Duration(i)*10*time.Minute), ok, 100, 50, 0.01))
+	}
+	rep := AnalyzeWindowSeries(ws, TrendOptions{})
+	for _, m := range rep.Metrics {
+		if m.Metric != "success_rate" {
+			continue
+		}
+		if m.ChangePctDefined {
+			t.Fatalf("relative change must stay undefined: %+v", m)
+		}
+		if m.Direction != DirectionInconclusive {
+			t.Fatalf("sub-threshold absolute change must be inconclusive: %+v", m)
+		}
+		if !strings.Contains(m.Uncertainty, "significance threshold") {
+			t.Fatalf("threshold reasoning must be visible: %+v", m)
+		}
+		return
+	}
+	t.Fatal("success-rate trend missing")
+}

@@ -27,6 +27,10 @@ type CohortCoverage struct {
 	Page      int    `json:"page"`
 	PageSize  int    `json:"page_size"`
 	Selection string `json:"selection"`
+	// Aggregate series are bounded separately from cohort pagination.
+	AggregateTotal    int `json:"aggregate_total"`
+	AggregateIncluded int `json:"aggregate_included"`
+	AggregateOmitted  int `json:"aggregate_omitted"`
 }
 
 // SummaryOptions supplies the non-persisted series used to enrich decision memory.
@@ -175,7 +179,13 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 			aggKeys = append(aggKeys, k)
 		}
 		sort.Strings(aggKeys)
+		const maxAggregateSeries = 4
+		sum.CohortCoverage.AggregateTotal = len(aggKeys)
 		for _, k := range aggKeys {
+			if sum.CohortCoverage.AggregateIncluded >= maxAggregateSeries {
+				break
+			}
+			sum.CohortCoverage.AggregateIncluded++
 			rep := AnalyzeWindowSeries(aggGroups[k], TrendOptions{Now: now})
 			rep.ResourceKey = "aggregate|" + k
 			sum.Trends = append(sum.Trends, rep)
@@ -251,6 +261,12 @@ func BuildSummary(records []storage.DecisionMemoryRecord, opts SummaryOptions) S
 	}
 	if len(sum.Forecasts) > 0 && sum.Forecasts[0].Verdict == ForecastInconclusive {
 		sum.Uncertainty = append(sum.Uncertainty, "capacity projection is inconclusive and must not be used as a provisioning trigger")
+	}
+	sum.CohortCoverage.AggregateOmitted = sum.CohortCoverage.AggregateTotal - sum.CohortCoverage.AggregateIncluded
+	if sum.CohortCoverage.AggregateOmitted > 0 {
+		sum.Uncertainty = append(sum.Uncertainty,
+			fmt.Sprintf("%d aggregate series omitted by the bounded analysis limit; this is not missing evidence",
+				sum.CohortCoverage.AggregateOmitted))
 	}
 	sum.MissingEvidence = dedupe(sum.MissingEvidence)
 	sum.Uncertainty = dedupe(sum.Uncertainty)

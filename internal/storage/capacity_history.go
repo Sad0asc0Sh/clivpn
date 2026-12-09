@@ -8,8 +8,11 @@ import (
 // NodeCapacitySample is one management-plane host capacity observation. Pointer fields
 // preserve "not measured" distinctly from a measured zero.
 type NodeCapacitySample struct {
-	ID                   int64     `json:"id"`
-	NodeID               string    `json:"node_id"`
+	ID     int64  `json:"id"`
+	NodeID string `json:"node_id"`
+	// SourceKey identifies the collector that produced this observation (for example
+	// local_host or node_health). Deduplication is scoped to it.
+	SourceKey            string    `json:"source_key,omitempty"`
 	ObservedAt           time.Time `json:"observed_at"`
 	CPUUtilPct           *float64  `json:"cpu_util_pct,omitempty"`
 	MemoryPressurePct    *float64  `json:"memory_pressure_pct,omitempty"`
@@ -24,6 +27,7 @@ func migrateCapacityHistory(db *sql.DB) error {
 		`CREATE TABLE IF NOT EXISTS node_capacity_samples (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			node_id TEXT NOT NULL,
+			source_key TEXT NOT NULL DEFAULT '',
 			observed_at INTEGER NOT NULL,
 			cpu_util_pct REAL,
 			memory_pressure_pct REAL,
@@ -40,57 +44,95 @@ func migrateCapacityHistory(db *sql.DB) error {
 			return err
 		}
 	}
+	if err := ensureColumns(db, "node_capacity_samples", []colDef{
+		{name: "source_key", ddl: "TEXT NOT NULL DEFAULT ''"},
+	}); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_capacity_identity ON node_capacity_samples (source_key, node_id, observed_at)`); err != nil {
+		return err
+	}
 	return nil
+}
+
+// CapacityRecordResult reports attempted versus actually persisted observations.
+type CapacityRecordResult struct {
+	Attempted int `json:"attempted"`
+	Persisted int `json:"persisted"`
+	Skipped   int `json:"skipped"`
 }
 
 // RecordNodeCapacitySamples appends measured capacity observations. Unmeasured metrics
 // are stored as NULL, never as zero.
 func (s *Store) RecordNodeCapacitySamples(samples []NodeCapacitySample) error {
+	_, err := s.RecordNodeCapacitySamplesCounted(samples)
+	return err
+}
+
+// RecordNodeCapacitySamplesCounted deduplicates repeated retrieval of the same
+// observation using source identity and the original observation timestamp. Independent
+// observations with identical values (for example a constant healthy workload) are kept.
+// A sample without an original timestamp is stored with timestamp zero and only deduped
+// against an immediately repeated identical reading from the same source.
+func (s *Store) RecordNodeCapacitySamplesCounted(samples []NodeCapacitySample) (CapacityRecordResult, error) {
+	res := CapacityRecordResult{Attempted: len(samples)}
 	if len(samples) == 0 {
-		return nil
+		return res, nil
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return res, err
 	}
 	defer tx.Rollback()
 	stmt, err := tx.Prepare(`INSERT INTO node_capacity_samples
-		(node_id,observed_at,cpu_util_pct,memory_pressure_pct,net_util_pct,net_throughput_mbps,available_capacity_pct,severity)
-		VALUES (?,?,?,?,?,?,?,?)`)
+		(node_id,source_key,observed_at,cpu_util_pct,memory_pressure_pct,net_util_pct,net_throughput_mbps,available_capacity_pct,severity)
+		VALUES (?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
-		return err
+		return res, err
 	}
 	defer stmt.Close()
 	for _, sm := range samples {
-		at := sm.ObservedAt
-		if at.IsZero() {
-			at = time.Now().UTC()
+		if !sm.ObservedAt.IsZero() {
+			var exists int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM node_capacity_samples WHERE source_key=? AND node_id=? AND observed_at=?`,
+				sm.SourceKey, sm.NodeID, sm.ObservedAt.Unix()).Scan(&exists); err != nil {
+				return res, err
+			}
+			if exists > 0 {
+				res.Skipped++
+				continue
+			}
+		} else {
+			var lastAt int64
+			var cpu, mem, netU, netT, avail sql.NullFloat64
+			lerr := tx.QueryRow(`SELECT observed_at,cpu_util_pct,memory_pressure_pct,net_util_pct,net_throughput_mbps,available_capacity_pct
+				FROM node_capacity_samples WHERE source_key=? AND node_id=? ORDER BY observed_at DESC, id DESC LIMIT 1`, sm.SourceKey, sm.NodeID).
+				Scan(&lastAt, &cpu, &mem, &netU, &netT, &avail)
+			if lerr != nil && lerr != sql.ErrNoRows {
+				return res, lerr
+			}
+			if lerr == nil &&
+				sameOptionalFloat(sm.CPUUtilPct, nullableFloat(cpu)) &&
+				sameOptionalFloat(sm.MemoryPressurePct, nullableFloat(mem)) &&
+				sameOptionalFloat(sm.NetUtilPct, nullableFloat(netU)) &&
+				sameOptionalFloat(sm.NetThroughputMbps, nullableFloat(netT)) &&
+				sameOptionalFloat(sm.AvailableCapacityPct, nullableFloat(avail)) {
+				res.Skipped++
+				continue
+			}
 		}
-		// Repeated readings of identical values are not independent fresh evidence.
-		// Keep the original observation timestamp and skip the duplicate.
-		var lastAt int64
-		var cpu, mem, netU, netT, avail sql.NullFloat64
-		lerr := tx.QueryRow(`SELECT observed_at,cpu_util_pct,memory_pressure_pct,net_util_pct,net_throughput_mbps,available_capacity_pct
-			FROM node_capacity_samples WHERE node_id=? ORDER BY observed_at DESC, id DESC LIMIT 1`, sm.NodeID).
-			Scan(&lastAt, &cpu, &mem, &netU, &netT, &avail)
-		if lerr != nil && lerr != sql.ErrNoRows {
-			return lerr
-		}
-		if lerr == nil &&
-			sameOptionalFloat(sm.CPUUtilPct, nullableFloat(cpu)) &&
-			sameOptionalFloat(sm.MemoryPressurePct, nullableFloat(mem)) &&
-			sameOptionalFloat(sm.NetUtilPct, nullableFloat(netU)) &&
-			sameOptionalFloat(sm.NetThroughputMbps, nullableFloat(netT)) &&
-			sameOptionalFloat(sm.AvailableCapacityPct, nullableFloat(avail)) {
-			continue
-		}
-		if _, err := stmt.Exec(sm.NodeID, at.Unix(),
+		// A missing timestamp stays missing (stored as 0) instead of being fabricated.
+		if _, err := stmt.Exec(sm.NodeID, sm.SourceKey, unixOrZero(sm.ObservedAt),
 			floatPtrArg(sm.CPUUtilPct), floatPtrArg(sm.MemoryPressurePct), floatPtrArg(sm.NetUtilPct),
 			floatPtrArg(sm.NetThroughputMbps), floatPtrArg(sm.AvailableCapacityPct), sm.Severity); err != nil {
-			return err
+			return res, err
 		}
+		res.Persisted++
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	return res, nil
 }
 
 func sameOptionalFloat(a, b *float64) bool {
@@ -120,7 +162,7 @@ func (s *Store) ListNodeCapacitySamples(since time.Time, nodeID string, limit in
 	if limit <= 0 || limit > 5000 {
 		limit = 500
 	}
-	q := `SELECT id,node_id,observed_at,cpu_util_pct,memory_pressure_pct,net_util_pct,net_throughput_mbps,available_capacity_pct,severity
+	q := `SELECT id,node_id,COALESCE(source_key,''),observed_at,cpu_util_pct,memory_pressure_pct,net_util_pct,net_throughput_mbps,available_capacity_pct,severity
 		FROM node_capacity_samples WHERE observed_at>=?`
 	args := []any{since.Unix()}
 	if nodeID != "" {
@@ -141,7 +183,7 @@ func (s *Store) ListNodeCapacitySamples(since time.Time, nodeID string, limit in
 		var sm NodeCapacitySample
 		var at int64
 		var cpu, mem, netU, netT, avail sql.NullFloat64
-		if err := rows.Scan(&sm.ID, &sm.NodeID, &at, &cpu, &mem, &netU, &netT, &avail, &sm.Severity); err != nil {
+		if err := rows.Scan(&sm.ID, &sm.NodeID, &sm.SourceKey, &at, &cpu, &mem, &netU, &netT, &avail, &sm.Severity); err != nil {
 			return nil, err
 		}
 		sm.ObservedAt = timeFromUnix(at)
@@ -162,9 +204,10 @@ func (s *Store) ListNodeCapacitySamples(since time.Time, nodeID string, limit in
 }
 
 // PruneCapacityHistory removes capacity samples older than the cutoff and reports how
-// many rows were removed.
+// many rows were removed. Rows with an unknown (zero) timestamp are retained because
+// their age cannot be established.
 func (s *Store) PruneCapacityHistory(before time.Time) (int64, error) {
-	res, err := s.db.Exec(`DELETE FROM node_capacity_samples WHERE observed_at < ?`, before.Unix())
+	res, err := s.db.Exec(`DELETE FROM node_capacity_samples WHERE observed_at > 0 AND observed_at < ?`, before.Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -175,7 +218,8 @@ func (s *Store) PruneCapacityHistory(before time.Time) (int64, error) {
 // no capacity history exists.
 func (s *Store) LatestNodeCapacitySampleAt() (time.Time, error) {
 	var at sql.NullInt64
-	if err := s.db.QueryRow(`SELECT MAX(observed_at) FROM node_capacity_samples`).Scan(&at); err != nil {
+	// Unknown-time rows (0) cannot establish freshness.
+	if err := s.db.QueryRow(`SELECT MAX(observed_at) FROM node_capacity_samples WHERE observed_at > 0`).Scan(&at); err != nil {
 		return time.Time{}, err
 	}
 	if !at.Valid {

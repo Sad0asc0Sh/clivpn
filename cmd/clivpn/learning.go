@@ -12,7 +12,7 @@ import (
 )
 
 func runLearningCLI(out io.Writer, args []string) error {
-	const usage = "usage: clivpn learning <summary|decisions|trends|forecast|sync> [--json] [--limit N] [--since-hours H] [--isp FAMILY] [--resource KEY] [--capacity MBPS]\n"
+	const usage = "usage: clivpn learning <summary|decisions|trends|forecast|sync> [--json] [--limit N] [--since-hours H] [--isp FAMILY] [--resource KEY] [--capacity MBPS] [--cohort-page N] [--cohort-page-size N]\n"
 	if len(args) == 0 {
 		args = []string{"summary"}
 	}
@@ -30,8 +30,16 @@ func runLearningCLI(out io.Writer, args []string) error {
 	isp := fs.String("isp", "", "ISP cohort filter")
 	resource := fs.String("resource", "", "resource key filter")
 	capacity := fs.Float64("capacity", 0, "capacity limit in Mbps for forecasting (0 = unknown)")
+	cohortPage := fs.Int("cohort-page", 0, "0-based cohort page index")
+	cohortPageSize := fs.Int("cohort-page-size", 8, "cohorts per page (1..32)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if *cohortPage < 0 {
+		return fmt.Errorf("--cohort-page must be >= 0")
+	}
+	if *cohortPageSize < 1 || *cohortPageSize > 32 {
+		return fmt.Errorf("--cohort-page-size must be between 1 and 32")
 	}
 
 	cfg, st, err := loadAIOConfigAndStore(*cfgFlag)
@@ -119,6 +127,8 @@ func runLearningCLI(out io.Writer, args []string) error {
 		CapacityMetric:   capacityMetric,
 		CapacityLimit:    *capacity,
 		CapacityState:    capacityState,
+		CohortPage:       *cohortPage,
+		CohortPageSize:   *cohortPageSize,
 		Now:              now,
 	})
 	if *jsonOut {
@@ -183,8 +193,12 @@ func printLearningSummary(out io.Writer, s learning.Summary) {
 	}
 	for _, tr := range s.Trends {
 		for _, m := range tr.Metrics {
-			fmt.Fprintf(out, "Trend [%s] %s: direction=%s change=%.1f%% windows=%d monotonicity=%.2f dispersion=%.1f%% uncertainty=%s\n",
-				tr.ResourceKey, m.Metric, m.Direction, m.ChangePct, m.Windows, m.Monotonicity, m.DispersionPct, m.Uncertainty)
+			change := fmt.Sprintf("%.1f%%", m.ChangePct)
+			if !m.ChangePctDefined {
+				change = fmt.Sprintf("undefined (absolute %+.4f, significance threshold %.4f)", m.AbsoluteChange, m.AbsoluteThreshold)
+			}
+			fmt.Fprintf(out, "Trend [%s] %s: direction=%s change=%s windows=%d monotonicity=%.2f dispersion=%.1f%% uncertainty=%s\n",
+				tr.ResourceKey, m.Metric, m.Direction, change, m.Windows, m.Monotonicity, m.DispersionPct, m.Uncertainty)
 		}
 	}
 	for _, ri := range s.Recurring {

@@ -64,12 +64,15 @@ type MetricTrend struct {
 	ChangePct        float64 `json:"change_pct"`
 	ChangePctDefined bool    `json:"change_pct_defined"`
 	AbsoluteChange   float64 `json:"absolute_change"`
-	SlopePerDay      float64 `json:"slope_per_day"`
-	Monotonicity     float64 `json:"monotonicity"`
-	DispersionPct    float64 `json:"dispersion_pct"`
-	Direction        string  `json:"direction"`
-	Uncertainty      string  `json:"uncertainty"`
-	Causality        string  `json:"causality"`
+	// AbsoluteThreshold is the metric-specific significance floor used when a relative
+	// change is undefined (zero baseline).
+	AbsoluteThreshold float64 `json:"absolute_significance_threshold,omitempty"`
+	SlopePerDay       float64 `json:"slope_per_day"`
+	Monotonicity      float64 `json:"monotonicity"`
+	DispersionPct     float64 `json:"dispersion_pct"`
+	Direction         string  `json:"direction"`
+	Uncertainty       string  `json:"uncertainty"`
+	Causality         string  `json:"causality"`
 }
 
 // InfrastructureShift records an observed step change between adjacent windows.
@@ -276,16 +279,17 @@ func AnalyzeWindowSeries(windows []Window, opts TrendOptions) TrendReport {
 	}
 
 	type metricSpec struct {
-		name    string
-		get     func(Window) (float64, bool)
-		inverse bool // higher is worse
+		name         string
+		get          func(Window) (float64, bool)
+		inverse      bool // higher is worse
+		absThreshold float64
 	}
 	specs := []metricSpec{
-		{"success_rate", func(w Window) (float64, bool) { return w.SuccessRate(), w.Attempts > 0 }, false},
-		{"download_mbps", func(w Window) (float64, bool) { return w.DownloadMbps, w.DownloadMbps > 0 }, false},
-		{"upload_mbps", func(w Window) (float64, bool) { return w.UploadMbps, w.UploadMbps > 0 }, false},
-		{"p95_rtt_ms", func(w Window) (float64, bool) { return w.P95RTTMs, w.P95RTTMs > 0 }, true},
-		{"retransmission_rate", func(w Window) (float64, bool) { return w.RetransmissionRate, true }, true},
+		{"success_rate", func(w Window) (float64, bool) { return w.SuccessRate(), w.Attempts > 0 }, false, 0.05},
+		{"download_mbps", func(w Window) (float64, bool) { return w.DownloadMbps, w.DownloadMbps > 0 }, false, 5},
+		{"upload_mbps", func(w Window) (float64, bool) { return w.UploadMbps, w.UploadMbps > 0 }, false, 5},
+		{"p95_rtt_ms", func(w Window) (float64, bool) { return w.P95RTTMs, w.P95RTTMs > 0 }, true, 50},
+		{"retransmission_rate", func(w Window) (float64, bool) { return w.RetransmissionRate, true }, true, 0.02},
 	}
 	for _, spec := range specs {
 		var pts []CapacityPoint
@@ -313,32 +317,51 @@ func AnalyzeWindowSeries(windows []Window, opts TrendOptions) TrendReport {
 			Causality:     CausalityNotEstablished,
 		}
 		mt.AbsoluteChange = mt.LastValue - mt.FirstValue
+		mt.AbsoluteThreshold = spec.absThreshold
 		if mt.FirstValue != 0 {
 			mt.ChangePct = (mt.LastValue/mt.FirstValue - 1) * 100
 			mt.ChangePctDefined = true
 		} else {
 			mt.Uncertainty = "relative change is undefined for a zero baseline; absolute change is reported"
 		}
-		var effective float64
+		// Significance is metric-specific. A zero baseline never turns an arbitrary
+		// absolute movement into a synthetic 100% relative signal.
+		significant := false
+		direction := ""
 		switch {
 		case mt.ChangePctDefined:
-			effective = mt.ChangePct
+			significant = math.Abs(mt.ChangePct) >= opts.MinChangePct
+			switch {
+			case mt.ChangePct < 0:
+				direction = DirectionDeclining
+			case mt.ChangePct > 0:
+				direction = DirectionImproving
+			}
 		case mt.AbsoluteChange != 0:
-			// From a zero baseline any movement is meaningful in absolute terms; use a
-			// full-scale signal so the direction gate can classify it.
-			effective = math.Copysign(100, mt.AbsoluteChange)
-		default:
-			effective = 0
+			significant = math.Abs(mt.AbsoluteChange) >= spec.absThreshold
+			if mt.AbsoluteChange < 0 {
+				direction = DirectionDeclining
+			} else {
+				direction = DirectionImproving
+			}
+			if !significant {
+				mt.Uncertainty = joinNote(mt.Uncertainty,
+					fmt.Sprintf("absolute change %.4f is below the %s significance threshold %.4f", mt.AbsoluteChange, spec.name, spec.absThreshold))
+			}
 		}
-		if spec.inverse {
-			effective = -effective
+		if spec.inverse && direction != "" {
+			if direction == DirectionImproving {
+				direction = DirectionDeclining
+			} else {
+				direction = DirectionImproving
+			}
 		}
 		switch {
-		case math.Abs(effective) < opts.MinChangePct || mt.Monotonicity < opts.MinMonotonicity:
+		case direction == "" || !significant || mt.Monotonicity < opts.MinMonotonicity:
 			mt.Direction = DirectionInconclusive
-			mt.Uncertainty = fmt.Sprintf("change %.1f%% and monotonicity %.2f do not clear the %.1f%%/%.2f signal gate",
-				mt.ChangePct, mt.Monotonicity, opts.MinChangePct, opts.MinMonotonicity)
-		case effective < 0:
+			mt.Uncertainty = joinNote(mt.Uncertainty,
+				fmt.Sprintf("monotonicity %.2f or signal significance does not clear the evidence gate", mt.Monotonicity))
+		case direction == DirectionDeclining:
 			mt.Direction = DirectionDeclining
 			mt.Uncertainty = joinNote(mt.Uncertainty, "decline observed across windows; cause not established")
 		default:

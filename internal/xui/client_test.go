@@ -405,3 +405,14 @@ func TestPanelNodeAssociationMetadataParsed(t *testing.T) {
 		t.Fatalf("explicit null must be distinct from missing: %+v", inbs[3])
 	}
 }
+
+func TestMalformedNodeListIsAnErrorNotEmptyInventory(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`this is not json`))
+	}))
+	defer srv.Close()
+	c, _ := NewClient(srv.URL, "tok", "", "")
+	if _, err := c.ListNodes(); err == nil {
+		t.Fatal("a malformed node list must not look like a single-node panel")
+	}
+}
