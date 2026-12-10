@@ -96,6 +96,12 @@ type BucketSnapshot struct {
 	UpRetransPkts       int       `json:"up_retrans_pkts"`
 	UpThrottledFlows    int       `json:"up_throttled_flows"`
 	UpGoodputKBps       float64   `json:"up_goodput_kbps"`
+	UDPAttempts         int       `json:"udp_attempts,omitempty"`
+	UDPOK               int       `json:"udp_ok,omitempty"`
+	UDPEarlyDrops       int       `json:"udp_early_drops,omitempty"`
+	QUICInitialPkts     int       `json:"quic_initial_pkts,omitempty"`
+	GoodputSamples      int       `json:"goodput_samples,omitempty"`
+	UpGoodputSamples    int       `json:"up_goodput_samples,omitempty"`
 }
 
 type bucket struct {
@@ -110,6 +116,13 @@ type bucket struct {
 	upDataPkts, upRetransPkts   int
 	upThrottledFlows            int
 	upGoodputSamples            []float64
+	udpAttempts, udpOK          int
+	udpEarly, quicInitialPkts   int
+}
+
+type protoPortKey struct {
+	proto L4Proto
+	port  uint16
 }
 
 type flowKey struct {
@@ -267,6 +280,7 @@ type flow struct {
 type FlowTracker struct {
 	mu              sync.Mutex
 	metas           map[uint16]InboundMeta
+	protoMetas      map[protoPortKey]InboundMeta
 	resolve         func(prefix string) geoip.Info
 	probes          *ProbeDetector
 	flows           map[flowKey]*flow
@@ -282,6 +296,7 @@ type FlowTracker struct {
 func NewFlowTracker(metas []InboundMeta, resolve func(string) geoip.Info, probes *ProbeDetector) *FlowTracker {
 	ft := &FlowTracker{
 		metas:      make(map[uint16]InboundMeta),
+		protoMetas: make(map[protoPortKey]InboundMeta),
 		resolve:    resolve,
 		probes:     probes,
 		flows:      make(map[flowKey]*flow),
@@ -332,9 +347,35 @@ func (ft *FlowTracker) UpdateInbounds(metas []InboundMeta) {
 	ft.mu.Lock()
 	defer ft.mu.Unlock()
 	ft.metas = make(map[uint16]InboundMeta, len(metas))
+	ft.protoMetas = make(map[protoPortKey]InboundMeta, len(metas))
 	for _, m := range metas {
 		ft.metas[m.Port] = m
+		switch inferInboundL4Proto(m) {
+		case ProtoTCP, ProtoUDP:
+			ft.protoMetas[protoPortKey{proto: inferInboundL4Proto(m), port: m.Port}] = m
+		}
 	}
+}
+
+func inferInboundL4Proto(m InboundMeta) L4Proto {
+	proto := strings.ToLower(strings.TrimSpace(m.Protocol))
+	tr := strings.ToLower(strings.TrimSpace(m.Transport))
+	if proto == "wireguard" || proto == "hysteria" || proto == "hysteria2" || proto == "tuic" ||
+		tr == "quic" || tr == "kcp" || tr == "mkcp" || tr == "udp" {
+		return ProtoUDP
+	}
+	if tr == "tcp" || tr == "ws" || tr == "grpc" || tr == "http" || tr == "httpupgrade" || tr == "splithttp" {
+		return ProtoTCP
+	}
+	return 0
+}
+
+func (ft *FlowTracker) lookupMeta(proto L4Proto, port uint16) (InboundMeta, bool) {
+	if m, ok := ft.protoMetas[protoPortKey{proto: proto, port: port}]; ok {
+		return m, true
+	}
+	m, ok := ft.metas[port]
+	return m, ok
 }
 
 func (ft *FlowTracker) bucketFor(route RouteKey) *bucket {
@@ -357,9 +398,9 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 
 	var meta InboundMeta
 	var clientToServer bool
-	if m, ok := ft.metas[p.DstPort]; ok {
+	if m, ok := ft.lookupMeta(p.Proto, p.DstPort); ok {
 		meta, clientToServer = m, true
-	} else if m, ok := ft.metas[p.SrcPort]; ok {
+	} else if m, ok := ft.lookupMeta(p.Proto, p.SrcPort); ok {
 		meta, clientToServer = m, false
 	} else {
 		return
@@ -414,7 +455,9 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 			if p.WGType == 1 && f == nil {
 				f = &flow{state: stSyn, synTime: now, udp: true, attemptCounted: true, route: route}
 				ft.flows[key] = f
-				ft.bucketFor(route).attempts++
+				b := ft.bucketFor(route)
+				b.attempts++
+				b.udpAttempts++
 			} else if f != nil && f.udp && !f.rttDone && !f.firstServerReplyTime.IsZero() && p.WGType != 1 && now.After(f.firstServerReplyTime) {
 				delta := now.Sub(f.firstServerReplyTime)
 				if delta >= MinValidUDPRTT && delta <= MaxValidUDPRTT {
@@ -431,7 +474,9 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 			if f == nil {
 				f = &flow{state: stSyn, synTime: now, udp: true, attemptCounted: true, route: route}
 				ft.flows[key] = f
-				ft.bucketFor(route).attempts++
+				b := ft.bucketFor(route)
+				b.attempts++
+				b.udpAttempts++
 			} else if f.udp && !f.rttDone && !f.firstServerReplyTime.IsZero() && now.After(f.firstServerReplyTime) {
 				delta := now.Sub(f.firstServerReplyTime)
 				if delta >= MinValidUDPRTT && delta <= MaxValidUDPRTT {
@@ -505,6 +550,9 @@ func (ft *FlowTracker) HandlePacket(p *Packet) {
 	}
 
 	if f != nil {
+		if p.Proto == ProtoUDP && p.QUICInitial {
+			ft.bucketFor(route).quicInitialPkts++
+		}
 		payloadLen := p.PayloadLen
 		if payloadLen == 0 && len(p.Payload) > 0 {
 			payloadLen = len(p.Payload)
@@ -664,6 +712,9 @@ func (ft *FlowTracker) complete(f *flow, route RouteKey, now time.Time) {
 	f.estTime = now
 	b := ft.bucketFor(route)
 	b.ok++
+	if f.udp {
+		b.udpOK++
+	}
 	if !f.synTime.IsZero() && now.After(f.synTime) {
 		if hsMs := now.Sub(f.synTime).Seconds() * 1000; hsMs >= 0 && hsMs <= float64(HandshakeTimeout/time.Millisecond) && len(b.handshakeSamples) < 1024 {
 			b.handshakeSamples = append(b.handshakeSamples, hsMs)
@@ -900,6 +951,12 @@ func (ft *FlowTracker) Flush(now time.Time) ([]BucketSnapshot, []ProbeEvent) {
 			UpRetransPkts:       b.upRetransPkts,
 			UpThrottledFlows:    b.upThrottledFlows,
 			UpGoodputKBps:       stats.Percentile(b.upGoodputSamples, 50),
+			UDPAttempts:         b.udpAttempts,
+			UDPOK:               b.udpOK,
+			UDPEarlyDrops:       b.udpEarly,
+			QUICInitialPkts:     b.quicInitialPkts,
+			GoodputSamples:      len(b.goodputSamples),
+			UpGoodputSamples:    len(b.upGoodputSamples),
 		})
 	}
 	ft.buckets = make(map[RouteKey]*bucket)
@@ -936,7 +993,11 @@ func (ft *FlowTracker) sweep(now time.Time) {
 		if f.state == stEstablished && !f.finSeen && !f.earlyCounted &&
 			f.postEstBytes > 0 && f.postEstBytes < EarlyDropMaxBytes &&
 			now.Sub(f.estTime) >= EarlyDropWindow && idle >= EarlyDropWindow {
-			ft.bucketFor(f.route).early++
+			b := ft.bucketFor(f.route)
+			b.early++
+			if f.udp {
+				b.udpEarly++
+			}
 			f.earlyCounted = true
 		}
 		if f.state == stEstablished && !f.flowRecorded {

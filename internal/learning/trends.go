@@ -286,10 +286,13 @@ func AnalyzeWindowSeries(windows []Window, opts TrendOptions) TrendReport {
 	}
 	specs := []metricSpec{
 		{"success_rate", func(w Window) (float64, bool) { return w.SuccessRate(), w.Attempts > 0 }, false, 0.05},
+		{"early_disconnect_rate", func(w Window) (float64, bool) { return w.EarlyDisconnectRate, w.Attempts > 0 }, true, 0.10},
 		{"download_mbps", func(w Window) (float64, bool) { return w.DownloadMbps, w.DownloadMbps > 0 }, false, 5},
 		{"upload_mbps", func(w Window) (float64, bool) { return w.UploadMbps, w.UploadMbps > 0 }, false, 5},
 		{"p95_rtt_ms", func(w Window) (float64, bool) { return w.P95RTTMs, w.P95RTTMs > 0 }, true, 50},
-		{"retransmission_rate", func(w Window) (float64, bool) { return w.RetransmissionRate, true }, true, 0.02},
+		{"retransmission_rate", func(w Window) (float64, bool) {
+			return w.RetransmissionRate, w.RetransmissionMeasured || w.TCPDataPkts > 0 || w.RetransmissionRate > 0
+		}, true, 0.02},
 	}
 	for _, spec := range specs {
 		var pts []CapacityPoint
@@ -592,8 +595,15 @@ func DetectInfrastructureShift(windows []Window) []InfrastructureShift {
 		if prev.RetransmissionRate > 0 && math.Abs(cur.RetransmissionRate-prev.RetransmissionRate) >= 0.10 {
 			add(InfrastructureShift{Kind: "retransmission_step", Before: fmt.Sprintf("%.3f", prev.RetransmissionRate), After: fmt.Sprintf("%.3f", cur.RetransmissionRate), At: cur.Start, Description: "retransmission rate moved by at least 10 points; cause unknown"})
 		}
-		if prev.DownloadMbps > 0 && relativePct(prev.DownloadMbps, cur.DownloadMbps) >= 50 {
-			add(InfrastructureShift{Kind: "download_step", Before: fmt.Sprintf("%.1f", prev.DownloadMbps), After: fmt.Sprintf("%.1f", cur.DownloadMbps), At: cur.Start, Description: "download throughput stepped by at least 50%; cause unknown"})
+		if prev.DownloadMbps > 0 && math.Abs(relativePct(prev.DownloadMbps, cur.DownloadMbps)) >= 50 {
+			pct, _, abs := relativeChange(prev.DownloadMbps, cur.DownloadMbps)
+			add(InfrastructureShift{
+				Kind:        "download_step",
+				Before:      fmt.Sprintf("%.1f", prev.DownloadMbps),
+				After:       fmt.Sprintf("%.1f", cur.DownloadMbps),
+				At:          cur.Start,
+				Description: fmt.Sprintf("download throughput stepped %.1f%% (%+.2f Mbps from %.2f to %.2f Mbps); cause unknown", pct, abs, prev.DownloadMbps, cur.DownloadMbps),
+			})
 		}
 	}
 	return shifts

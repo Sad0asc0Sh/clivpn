@@ -88,6 +88,13 @@ func NewEngine(
 // Provider returns the active DNS provider (may be nil when disabled).
 func (e *Engine) Provider() Provider { return e.provider }
 
+// HasIndependentHealthVerifier reports whether a post-switch service health
+// verifier is wired. Without it no recovery may be declared, and the closed
+// loop refuses to mutate production at all.
+func (e *Engine) HasIndependentHealthVerifier() bool {
+	return e != nil && e.healthChecker != nil
+}
+
 // DiscoverInventory runs read-only DNS inventory discovery for configured allowed zones
 // without altering remote DNS records, comments, TTLs, proxy settings, or ownership metadata.
 func (e *Engine) DiscoverInventory(ctx context.Context, opts DiscoveryOptions) (DiscoveryReport, error) {

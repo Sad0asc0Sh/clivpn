@@ -54,6 +54,10 @@ type Observation struct {
 	BaselineGoodputMbps  float64   `json:"baseline_goodput_mbps,omitempty"`
 	RTTP50Ms             float64   `json:"rtt_p50_ms,omitempty"`
 	PacketLossPct        float64   `json:"packet_loss_pct,omitempty"`
+	SuccessRate          float64   `json:"success_rate,omitempty"`
+	SuccessMeasured      bool      `json:"success_measured,omitempty"`
+	EarlyDropRate        float64   `json:"early_drop_rate,omitempty"`
+	EarlyDropMeasured    bool      `json:"early_drop_measured,omitempty"`
 	EvidenceRef          string    `json:"evidence_ref,omitempty"`
 }
 

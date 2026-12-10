@@ -3,6 +3,7 @@ package learning
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"clivpn/internal/storage"
@@ -100,14 +101,55 @@ type WindowSamplingCoverage struct {
 // kept, then returned in ascending time order. Omitted windows are reported as sampling
 // coverage, never as missing evidence.
 func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisions RevisionLookup) ([]Window, WindowSamplingCoverage) {
+	return WindowsFromPassiveWithTwins(rows, nil, revisions)
+}
+
+// WindowsFromPassiveWithTwins correlates passive telemetry rows against Digital Twins using
+// storage.MatchTwinToPassiveWindow so unresolved-twin observations keep their local collector
+// measurements and twin revision/objective metadata without fabricating node ownership.
+func WindowsFromPassiveWithTwins(rows []storage.PassiveRouteWindow, twins []storage.InboundDigitalTwinRecord, revisions RevisionLookup) ([]Window, WindowSamplingCoverage) {
 	const maxPassiveWindows = 500
 	type agg struct {
-		w       Window
-		dataPkt int
-		retrans int
-		upData  int
-		upRetr  int
+		w         Window
+		dataPkt   int
+		retrans   int
+		upData    int
+		upRetr    int
+		dlSumMbps float64
+		dlWeight  float64
+		ulSumMbps float64
+		ulWeight  float64
 	}
+	twinsByInbound := map[int][]storage.InboundDigitalTwinRecord{}
+	for _, tw := range twins {
+		if tw.InboundID > 0 {
+			twinsByInbound[tw.InboundID] = append(twinsByInbound[tw.InboundID], tw)
+		}
+	}
+
+	matchTwin := func(r storage.PassiveRouteWindow) (storage.InboundDigitalTwinRecord, bool) {
+		cands := twinsByInbound[r.InboundID]
+		var fallback *storage.InboundDigitalTwinRecord
+		for i := range cands {
+			tw := cands[i]
+			matched, prov := storage.MatchTwinToPassiveWindow(tw, r)
+			if !matched {
+				continue
+			}
+			if prov == storage.ObsProvenanceMeasuredAttributed {
+				return tw, true
+			}
+			if fallback == nil {
+				cp := tw
+				fallback = &cp
+			}
+		}
+		if fallback != nil {
+			return *fallback, true
+		}
+		return storage.InboundDigitalTwinRecord{}, false
+	}
+
 	groups := map[string]*agg{}
 	for _, r := range rows {
 		k := fmt.Sprintf("%d|%s|%s|%d", r.WindowStart.Unix(), r.ISP, r.NodeID, r.InboundID)
@@ -127,7 +169,20 @@ func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisions RevisionLoo
 				RevisionSource:  RevisionSourceUnknown,
 				Sources:         1,
 			}}
-			if revisions != nil {
+			if tw, ok := matchTwin(r); ok {
+				a.w.OwnershipVerified = storage.CanMutateAttribution(tw)
+				obj := strings.ToLower(strings.TrimSpace(tw.ObjectiveClass))
+				if obj == "speed" || obj == "gaming" {
+					a.w.Objective = obj
+					a.w.ObjectiveSource = "twin_metadata"
+				}
+				if revisions != nil {
+					if rev, revOK := revisions(tw.NodeID, r.InboundID, r.WindowStart); revOK {
+						a.w.ConfigRevision = rev
+						a.w.RevisionSource = RevisionSourceHistory
+					}
+				}
+			} else if revisions != nil {
 				if rev, ok := revisions(r.NodeID, r.InboundID, r.WindowStart); ok {
 					a.w.ConfigRevision = rev
 					a.w.RevisionSource = RevisionSourceHistory
@@ -138,8 +193,32 @@ func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisions RevisionLoo
 		a.w.Attribution = mergeAttribution(a.w.Attribution, r.Attribution)
 		a.w.Attempts += r.Attempts
 		a.w.Successes += r.OK
-		a.w.DownloadMbps += r.GoodputKBps * 8 / 1000
-		a.w.UploadMbps += r.UpGoodputKBps * 8 / 1000
+		a.w.EarlyDrops += r.EarlyDrops
+		a.w.UDPAttempts += r.UDPAttempts
+		a.w.UDPOK += r.UDPOK
+		a.w.UDPEarlyDrops += r.UDPEarlyDrops
+		if r.GoodputKBps > 0 {
+			w := float64(r.GoodputSamples)
+			if w <= 0 {
+				w = float64(r.ActiveFlows)
+			}
+			if w <= 0 {
+				w = 1
+			}
+			a.dlSumMbps += (r.GoodputKBps * 1024.0 * 8.0 / 1e6) * w
+			a.dlWeight += w
+		}
+		if r.UpGoodputKBps > 0 {
+			w := float64(r.UpGoodputSamples)
+			if w <= 0 {
+				w = float64(r.ActiveFlows)
+			}
+			if w <= 0 {
+				w = 1
+			}
+			a.ulSumMbps += (r.UpGoodputKBps * 1024.0 * 8.0 / 1e6) * w
+			a.ulWeight += w
+		}
 		if r.P95 > a.w.P95RTTMs {
 			a.w.P95RTTMs = r.P95
 		}
@@ -151,11 +230,23 @@ func WindowsFromPassive(rows []storage.PassiveRouteWindow, revisions RevisionLoo
 	out := make([]Window, 0, len(groups))
 	for _, a := range groups {
 		a.w.IndependentWindows = 1
+		if a.dlWeight > 0 {
+			a.w.DownloadMbps = a.dlSumMbps / a.dlWeight
+		}
+		if a.ulWeight > 0 {
+			a.w.UploadMbps = a.ulSumMbps / a.ulWeight
+		}
+		if a.w.Attempts > 0 {
+			a.w.EarlyDisconnectRate = float64(a.w.EarlyDrops) / float64(a.w.Attempts)
+		}
+		a.w.TCPDataPkts = a.dataPkt + a.upData
 		if a.dataPkt > 0 {
 			a.w.RetransmissionRate = float64(a.retrans) / float64(a.dataPkt)
+			a.w.RetransmissionMeasured = true
 		}
 		if a.upData > 0 {
 			up := float64(a.upRetr) / float64(a.upData)
+			a.w.RetransmissionMeasured = true
 			if up > a.w.RetransmissionRate {
 				a.w.RetransmissionRate = up
 			}
@@ -194,6 +285,10 @@ func AggregateWindows(resourceWindows []Window) []Window {
 	type agg struct {
 		w          Window
 		retransN   int
+		dlSum      float64
+		dlN        int
+		ulSum      float64
+		ulN        int
 		revisions  map[string]bool
 		objectives map[string]bool
 	}
@@ -220,13 +315,27 @@ func AggregateWindows(resourceWindows []Window) []Window {
 		a.w.Attribution = mergeAttribution(a.w.Attribution, rw.Attribution)
 		a.w.Attempts += rw.Attempts
 		a.w.Successes += rw.Successes
-		a.w.DownloadMbps += rw.DownloadMbps
-		a.w.UploadMbps += rw.UploadMbps
+		a.w.EarlyDrops += rw.EarlyDrops
+		a.w.TCPDataPkts += rw.TCPDataPkts
+		a.w.UDPAttempts += rw.UDPAttempts
+		a.w.UDPOK += rw.UDPOK
+		a.w.UDPEarlyDrops += rw.UDPEarlyDrops
+		if rw.DownloadMbps > 0 {
+			a.dlSum += rw.DownloadMbps
+			a.dlN++
+		}
+		if rw.UploadMbps > 0 {
+			a.ulSum += rw.UploadMbps
+			a.ulN++
+		}
 		if rw.P95RTTMs > a.w.P95RTTMs {
 			a.w.P95RTTMs = rw.P95RTTMs
 		}
-		a.retransN++
-		a.w.RetransmissionRate += rw.RetransmissionRate
+		if rw.RetransmissionMeasured || rw.TCPDataPkts > 0 || rw.RetransmissionRate > 0 {
+			a.retransN++
+			a.w.RetransmissionRate += rw.RetransmissionRate
+			a.w.RetransmissionMeasured = true
+		}
 		if rw.ConfigRevision != "" && rw.RevisionSource == RevisionSourceHistory {
 			a.revisions[rw.ConfigRevision] = true
 		} else {
@@ -243,6 +352,15 @@ func AggregateWindows(resourceWindows []Window) []Window {
 	}
 	out := make([]Window, 0, len(groups))
 	for _, a := range groups {
+		if a.dlN > 0 {
+			a.w.DownloadMbps = a.dlSum / float64(a.dlN)
+		}
+		if a.ulN > 0 {
+			a.w.UploadMbps = a.ulSum / float64(a.ulN)
+		}
+		if a.w.Attempts > 0 {
+			a.w.EarlyDisconnectRate = float64(a.w.EarlyDrops) / float64(a.w.Attempts)
+		}
 		if a.retransN > 0 {
 			a.w.RetransmissionRate /= float64(a.retransN)
 		}

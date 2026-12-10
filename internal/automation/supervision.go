@@ -102,7 +102,7 @@ func (o *Orchestrator) SuperviseIncident(ctx context.Context, incidentID string)
 	// Refresh the persistent decision projection before reading it. Sync is idempotent and
 	// only writes the local decision_memory table; it never touches infrastructure.
 	_, _ = learning.SyncDecisionMemory(o.store, objective, now)
-	in := BuildAIInputWithPolicy(o.store, cfg, time.Hour, objective)
+	in := BuildAIInputWithPolicyAt(o.store, cfg, time.Hour, objective, now)
 
 	diagID := supervisionDiagnosisID(inc, ep)
 	if in.Supervision == nil {
@@ -224,11 +224,11 @@ func (o *Orchestrator) SuperviseIncident(ctx context.Context, incidentID string)
 }
 
 func supervisionDiagnosisID(inc storage.ServiceIncidentRecord, ep storage.ServiceEndpointRecord) string {
-	observed := inc.LastObservedAt
-	if observed.IsZero() {
-		observed = inc.FirstDetectedAt
-	}
-	basis := strings.Join([]string{inc.IncidentID, observed.UTC().Format(time.RFC3339), ep.ConfigRevision}, "|")
+	// Stable per episode stage: the same incident at the same severity and
+	// configuration revision is the same diagnosis request. Raw timestamps are
+	// deliberately excluded so routine cycles dedupe instead of re-spending the
+	// AI budget; an escalation changes the identity.
+	basis := strings.Join([]string{inc.IncidentID, inc.Category, inc.Severity, ep.ConfigRevision}, "|")
 	sum := sha256.Sum256([]byte(basis))
 	return "diag-" + hex.EncodeToString(sum[:8])
 }

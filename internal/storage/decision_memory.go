@@ -21,6 +21,14 @@ const (
 	DecisionEvidenceUnverified = "unverified"
 	DecisionEvidenceStale      = "stale"
 	DecisionEvidenceMissing    = "missing"
+
+	// Improvement states separate what was proposed from what was measured.
+	DecisionImprovementProposed    = "proposed"
+	DecisionImprovementVerified    = "verified"
+	DecisionImprovementRegressed   = "regressed"
+	DecisionImprovementIneffective = "ineffective"
+	DecisionImprovementRejected    = "rejected"
+	DecisionImprovementRolledBack  = "rolled_back"
 )
 
 // DecisionMemoryRecord is one persisted operational decision with its baseline,
@@ -49,8 +57,16 @@ type DecisionMemoryRecord struct {
 	OperatorDecision  string    `json:"operator_decision,omitempty"`
 	DecidedAt         time.Time `json:"decided_at,omitempty"`
 	OperationID       string    `json:"operation_id,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	// Phase 11.6: explicit provenance and outcome separation. A proposed
+	// improvement is never the same thing as an independently verified one.
+	IncidentID       string    `json:"incident_id,omitempty"`
+	DiagnosisID      string    `json:"diagnosis_id,omitempty"`
+	AuthorizationRef string    `json:"authorization_ref,omitempty"`
+	ImprovementState string    `json:"improvement_state,omitempty"`
+	OutcomeVerified  bool      `json:"outcome_verified"`
+	RollbackVerified bool      `json:"rollback_verified"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // DecisionMemoryFilter narrows decision memory queries.
@@ -99,7 +115,14 @@ func migrateDecisionMemory(db *sql.DB) error {
 			return err
 		}
 	}
-	return nil
+	return ensureColumns(db, "decision_memory", []colDef{
+		{name: "incident_id", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "diagnosis_id", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "authorization_ref", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "improvement_state", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "outcome_verified", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "rollback_verified", ddl: "INTEGER NOT NULL DEFAULT 0"},
+	})
 }
 
 // UpsertDecisionMemory inserts or refreshes one decision record by its stable ID. It is
@@ -119,8 +142,10 @@ func (s *Store) UpsertDecisionMemory(r DecisionMemoryRecord) error {
 	_, err := s.db.Exec(`INSERT INTO decision_memory (
 		decision_id,source,resource_kind,resource_key,config_revision,measurement_scope,isp_family,objective,
 		baseline_json,proposed_change,validation_json,execution_outcome,post_change_json,reliability_impact,
-		rollback_outcome,evidence_quality,operator_decision,decided_at,operation_id,created_at,updated_at
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		rollback_outcome,evidence_quality,operator_decision,decided_at,operation_id,
+		incident_id,diagnosis_id,authorization_ref,improvement_state,outcome_verified,rollback_verified,
+		created_at,updated_at
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(decision_id) DO UPDATE SET
 		source=excluded.source,
 		resource_kind=excluded.resource_kind,
@@ -140,30 +165,43 @@ func (s *Store) UpsertDecisionMemory(r DecisionMemoryRecord) error {
 		operator_decision=excluded.operator_decision,
 		decided_at=excluded.decided_at,
 		operation_id=excluded.operation_id,
+		incident_id=excluded.incident_id,
+		diagnosis_id=excluded.diagnosis_id,
+		authorization_ref=excluded.authorization_ref,
+		improvement_state=excluded.improvement_state,
+		outcome_verified=excluded.outcome_verified,
+		rollback_verified=excluded.rollback_verified,
 		updated_at=excluded.updated_at`,
 		r.DecisionID, r.Source, r.ResourceKind, r.ResourceKey, r.ConfigRevision, r.MeasurementScope,
 		r.ISPFamily, r.Objective, r.BaselineJSON, r.ProposedChange, r.ValidationJSON,
 		r.ExecutionOutcome, r.PostChangeJSON, r.ReliabilityImpact, r.RollbackOutcome,
 		r.EvidenceQuality, r.OperatorDecision, unixOrZero(r.DecidedAt), r.OperationID,
+		r.IncidentID, r.DiagnosisID, r.AuthorizationRef, r.ImprovementState, boolInt(r.OutcomeVerified), boolInt(r.RollbackVerified),
 		unixOrZero(r.CreatedAt), unixOrZero(r.UpdatedAt))
 	return err
 }
 
 const decisionMemoryColumns = `decision_id,source,resource_kind,resource_key,config_revision,measurement_scope,
 	isp_family,objective,baseline_json,proposed_change,validation_json,execution_outcome,post_change_json,
-	reliability_impact,rollback_outcome,evidence_quality,operator_decision,decided_at,operation_id,created_at,updated_at`
+	reliability_impact,rollback_outcome,evidence_quality,operator_decision,decided_at,operation_id,
+	incident_id,diagnosis_id,authorization_ref,improvement_state,outcome_verified,rollback_verified,
+	created_at,updated_at`
 
 func scanDecisionMemory(scan func(dest ...any) error) (DecisionMemoryRecord, error) {
 	var r DecisionMemoryRecord
 	var decidedAt, createdAt, updatedAt int64
+	var outcomeVerified, rollbackVerified int
 	err := scan(&r.DecisionID, &r.Source, &r.ResourceKind, &r.ResourceKey, &r.ConfigRevision,
 		&r.MeasurementScope, &r.ISPFamily, &r.Objective, &r.BaselineJSON, &r.ProposedChange,
 		&r.ValidationJSON, &r.ExecutionOutcome, &r.PostChangeJSON, &r.ReliabilityImpact,
 		&r.RollbackOutcome, &r.EvidenceQuality, &r.OperatorDecision, &decidedAt, &r.OperationID,
+		&r.IncidentID, &r.DiagnosisID, &r.AuthorizationRef, &r.ImprovementState, &outcomeVerified, &rollbackVerified,
 		&createdAt, &updatedAt)
 	if err != nil {
 		return r, err
 	}
+	r.OutcomeVerified = outcomeVerified == 1
+	r.RollbackVerified = rollbackVerified == 1
 	r.DecidedAt = timeFromUnix(decidedAt)
 	r.CreatedAt = timeFromUnix(createdAt)
 	r.UpdatedAt = timeFromUnix(updatedAt)
@@ -228,6 +266,13 @@ func (s *Store) ListDecisionMemory(f DecisionMemoryFilter) ([]DecisionMemoryReco
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// CountDecisionMemory reports the number of remembered decisions.
+func (s *Store) CountDecisionMemory() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM decision_memory`).Scan(&n)
+	return n, err
 }
 
 // PruneDecisionMemory keeps the newest keep records and removes older ones.

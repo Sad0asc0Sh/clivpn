@@ -851,7 +851,7 @@ func (b *Bot) infraAIDiagnosticView(ctx context.Context) (string, *InlineKeyboar
 	if b.deps.AIInput != nil {
 		input, err = b.deps.AIInput()
 	} else {
-		input = automation.BuildAIInput(b.deps.Store, time.Hour, b.currentObjective())
+		input = automation.BuildAIInputWithPolicy(b.deps.Store, b.deps.Config, time.Hour, b.currentObjective())
 	}
 	if err != nil {
 		return "", nil, err

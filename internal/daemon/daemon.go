@@ -160,16 +160,20 @@ func metasFor(inbs []storage.Inbound, nodeID string, stale map[string]bool) ([]c
 		}
 	}
 	var unresolved []storage.Inbound
-	addResource := func(i storage.Inbound, attribution string) {
+	addResource := func(i storage.Inbound, targetNode, attribution string) {
 		cov.Resources = append(cov.Resources, ResourceCoverage{
-			NodeID: nodeID, InboundID: i.ID, Port: i.Port, Attribution: attribution,
+			NodeID: targetNode, InboundID: i.ID, Port: i.Port, Attribution: attribution,
 		})
 	}
 	for _, i := range inbs {
 		node := strings.TrimSpace(i.NodeID)
 		if stale[fmt.Sprintf("%s|%d", node, i.ID)] {
 			cov.Stale++
-			addResource(i, monitoringStale)
+			target := node
+			if target == "" {
+				target = nodeID
+			}
+			addResource(i, target, monitoringStale)
 			continue
 		}
 		switch {
@@ -179,10 +183,10 @@ func metasFor(inbs []storage.Inbound, nodeID string, stale map[string]bool) ([]c
 			cov.Measured++
 			usedPorts[i.Port] = true
 			out = append(out, meta(i, monitoringMeasured))
-			addResource(i, monitoringMeasured)
+			addResource(i, nodeID, monitoringMeasured)
 		default:
 			cov.Unavailable++
-			addResource(i, monitoringUnavailable)
+			addResource(i, node, monitoringUnavailable)
 		}
 	}
 	sort.Slice(unresolved, func(a, b int) bool { return unresolved[a].ID < unresolved[b].ID })
@@ -190,12 +194,12 @@ func metasFor(inbs []storage.Inbound, nodeID string, stale map[string]bool) ([]c
 		cov.Unresolved++
 		if usedPorts[i.Port] {
 			cov.PortCollision++
-			addResource(i, "unresolved_port_collision")
+			addResource(i, nodeID, "unresolved_port_collision")
 			continue
 		}
 		usedPorts[i.Port] = true
 		out = append(out, meta(i, monitoringUnresolved))
-		addResource(i, monitoringUnresolved)
+		addResource(i, nodeID, monitoringUnresolved)
 	}
 	return out, cov
 }
@@ -487,6 +491,9 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 	}()
 	defer shutdownHTTPServer(srv, 10*time.Second)
 
+	// Warm local host sampler early so subsequent health and capacity ticks compute real CPU/net deltas.
+	_ = localHostSnapshot(time.Now().UTC())
+
 	var col *collector.Collector
 	if cfg.Panel.LocalCollect {
 		col = collector.New(nodeID, resolver, nil)
@@ -496,10 +503,12 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 		col.OnFlush = func(buckets []collector.BucketSnapshot, events []collector.ProbeEvent, st collector.Stats) {
 			_ = store.MergeBuckets(toStorageBuckets(buckets))
 			_ = store.InsertProbeEvents(toStorageEvents(events))
+			now := time.Now().UTC()
 			_ = store.UpsertNode(storage.Node{
-				ID: nodeID, Name: nodeID, Addr: "local", LastHeartbeat: time.Now(), Online: true,
+				ID: nodeID, Name: nodeID, Addr: "local", LastHeartbeat: now, Online: true,
 				PortsObserved: st.PortsObserved, PPS: st.PPS, CollectorStatus: st.Status,
 				ScannerPacketsFiltered: st.ScannerPacketsFiltered,
+				HealthJSON:             localPanelHealthJSON(now, st),
 			})
 		}
 		go func() {
@@ -637,7 +646,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 				if strings.TrimSpace(obj) == "" {
 					obj = cfg.Objective()
 				}
-				return automation.BuildAIInput(store, time.Hour, obj), nil
+				return automation.BuildAIInputWithPolicy(store, cfg, time.Hour, obj), nil
 			},
 			Dashboard:        func(ctx context.Context) dashboard.Model { return rt.BuildDashboard(ctx, panelVersion) },
 			Objective:        cfg.Objective(),
@@ -848,6 +857,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 				go func() {
 					defer learnBusy.Store(false)
 					now := time.Now().UTC()
+					refreshLocalPanelNodeHealth(store, nodeID, now)
 					if _, lerr := learning.SyncDecisionMemory(store, cfg.Objective(), now); lerr != nil {
 						fmt.Fprintf(os.Stderr, "decision memory sync: %s\n", orchestration.RedactString(lerr.Error()))
 					}
@@ -902,6 +912,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			if healthBusy.CompareAndSwap(false, true) {
 				go func() {
 					defer healthBusy.Store(false)
+					refreshLocalPanelNodeHealth(store, nodeID, time.Now().UTC())
 					if _, err := rt.Sync.SyncServiceHealth(ctx, "periodic"); err != nil {
 						fmt.Fprintf(os.Stderr, "health sync: %s\n", orchestration.RedactString(err.Error()))
 					}
@@ -1258,6 +1269,12 @@ func toStorageBuckets(bs []collector.BucketSnapshot) []storage.Bucket {
 			UpRetransPkts:    b.UpRetransPkts,
 			UpThrottledFlows: b.UpThrottledFlows,
 			UpGoodputKBps:    b.UpGoodputKBps,
+			UDPAttempts:      b.UDPAttempts,
+			UDPOK:            b.UDPOK,
+			UDPEarlyDrops:    b.UDPEarlyDrops,
+			QUICInitialPkts:  b.QUICInitialPkts,
+			GoodputSamples:   b.GoodputSamples,
+			UpGoodputSamples: b.UpGoodputSamples,
 		})
 	}
 	return out
@@ -1296,7 +1313,7 @@ type CapacityCollectionDiagnostic struct {
 
 // HasProblems reports whether the diagnostic needs operator visibility.
 func (d CapacityCollectionDiagnostic) HasProblems() bool {
-	return d.ReportError != "" || d.PersistError != "" || d.PruneError != "" || d.Stale
+	return d.ReportError != "" || d.PersistError != "" || d.PruneError != "" || d.Stale || d.SeriesStale > 0
 }
 
 // CapacitySeriesState exposes one node+metric series state instead of hiding it in a count.
@@ -1334,13 +1351,44 @@ var localHostSnapshot = func(now time.Time) xuisync.HostMetricsSnapshot {
 	return panelHostSampler.Sample(now)
 }
 
-func firstMetricTimestamp(fallback time.Time, envs ...perf.MetricEnvelope) time.Time {
-	for _, env := range envs {
-		if env.State == perf.StateMeasured && !env.Timestamp.IsZero() {
-			return env.Timestamp
+func localPanelHealthJSON(now time.Time, st collector.Stats) string {
+	hm := localHostSnapshot(now)
+	if hm.Source == "" && hm.CPUPercent == nil && hm.MemoryPercent == nil && hm.FDUsageRatio == nil && hm.NetTotalMbps == nil {
+		return ""
+	}
+	if st.ConcurrentKnown {
+		hm.ConcurrentFlows = st.ConcurrentConns
+		hm.ConcurrentKnown = true
+	}
+	b, err := json.Marshal(map[string]any{"host_metrics": hm})
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func refreshLocalPanelNodeHealth(store *storage.Store, nodeID string, now time.Time) {
+	if store == nil || strings.TrimSpace(nodeID) == "" {
+		return
+	}
+	hj := localPanelHealthJSON(now, collector.Stats{})
+	if hj == "" {
+		return
+	}
+	nodes, err := store.Nodes()
+	if err != nil {
+		return
+	}
+	for _, n := range nodes {
+		if n.ID == nodeID && n.Addr == "local" {
+			n.HealthJSON = hj
+			if n.LastHeartbeat.IsZero() {
+				n.LastHeartbeat = now
+			}
+			_ = store.UpsertNode(n)
+			return
 		}
 	}
-	return fallback
 }
 
 func localHostHeadroomPct(snap xuisync.HostMetricsSnapshot) *float64 {
@@ -1369,13 +1417,24 @@ func localHostHeadroomPct(snap xuisync.HostMetricsSnapshot) *float64 {
 	return &min
 }
 
+func firstMetricTimestamp(fallback time.Time, envs ...perf.MetricEnvelope) time.Time {
+	for _, env := range envs {
+		if env.State == perf.StateMeasured && !env.Timestamp.IsZero() {
+			return env.Timestamp
+		}
+	}
+	return fallback
+}
+
 // recordCapacityHistory persists measured host capacity so learning can forecast from a
 // real management-plane baseline. Unmeasured metrics stay NULL (never zero). Every
 // failure mode is returned instead of being silently discarded.
 func recordCapacityHistory(store *storage.Store, now time.Time, nodeID string) CapacityCollectionDiagnostic {
 	diag := CapacityCollectionDiagnostic{}
+	priorStale := false
 	if latest, err := store.LatestNodeCapacitySampleAt(); err == nil {
-		diag.Stale = !latest.IsZero() && now.Sub(latest) > 24*time.Hour
+		priorStale = !latest.IsZero() && now.Sub(latest) > 24*time.Hour
+		diag.Stale = priorStale
 	} else {
 		diag.PersistError = "read capacity history: " + err.Error()
 	}
@@ -1411,7 +1470,7 @@ func recordCapacityHistory(store *storage.Store, now time.Time, nodeID string) C
 			v := *nc.AvailableCapacity.Value * 100
 			sm.AvailableCapacityPct = &v
 		}
-		if sm.CPUUtilPct != nil || sm.MemoryPressurePct != nil || sm.NetThroughputMbps != nil || sm.AvailableCapacityPct != nil {
+		if sm.CPUUtilPct != nil || sm.MemoryPressurePct != nil || sm.NetUtilPct != nil || sm.NetThroughputMbps != nil || sm.AvailableCapacityPct != nil {
 			samples = append(samples, sm)
 		}
 	}
@@ -1470,6 +1529,7 @@ func recordCapacityHistory(store *storage.Store, now time.Time, nodeID string) C
 				})
 			}
 		}
+		diag.Stale = priorStale || diag.SeriesStale > 0
 	}
 	return diag
 }
@@ -1487,11 +1547,18 @@ func countIncompleteCapacity(nodes []perf.NodeCapacityView) int {
 }
 
 func BuildAIInput(store *storage.Store, since time.Duration) ai.Input {
+	return BuildAIInputWithConfig(store, nil, since)
+}
+
+func BuildAIInputWithConfig(store *storage.Store, cfg *config.Config, since time.Duration) ai.Input {
 	obj := ""
 	if store != nil {
 		obj, _ = store.Setting("operator_performance_objective")
 	}
-	return automation.BuildAIInput(store, since, obj)
+	if strings.TrimSpace(obj) == "" && cfg != nil {
+		obj = cfg.Objective()
+	}
+	return automation.BuildAIInputWithPolicy(store, cfg, since, obj)
 }
 
 const settingAILastDigestAt = "ai_last_digest_at"
@@ -1831,12 +1898,36 @@ func RunAnalysisWithEvents(store *storage.Store, az *analyzer.Analyzer, notifier
 		return
 	}
 	inbs, _ := store.Inbounds()
+	localNodeID := ""
+	if nodes, nerr := store.Nodes(); nerr == nil {
+		for _, n := range nodes {
+			if n.Addr == "local" {
+				localNodeID = n.ID
+				break
+			}
+		}
+	}
+	seenInfo := map[string]bool{}
 	infos := make([]analyzer.InboundInfo, 0, len(inbs))
 	for _, i := range inbs {
-		infos = append(infos, analyzer.InboundInfo{
-			NodeID: i.NodeID, InboundID: i.ID, Direct: i.Direct, Tag: i.Tag,
-			Protocol: i.Protocol, Transport: i.Transport, Security: i.Security,
-		})
+		k := fmt.Sprintf("%s|%d", i.NodeID, i.ID)
+		if !seenInfo[k] {
+			seenInfo[k] = true
+			infos = append(infos, analyzer.InboundInfo{
+				NodeID: i.NodeID, InboundID: i.ID, Direct: i.Direct, Tag: i.Tag,
+				Protocol: i.Protocol, Transport: i.Transport, Security: i.Security,
+			})
+		}
+		if (i.NodeID == storage.NodeUnresolved || i.NodeID == "") && localNodeID != "" {
+			lk := fmt.Sprintf("%s|%d", localNodeID, i.ID)
+			if !seenInfo[lk] {
+				seenInfo[lk] = true
+				infos = append(infos, analyzer.InboundInfo{
+					NodeID: localNodeID, InboundID: i.ID, Direct: i.Direct, Tag: i.Tag,
+					Protocol: i.Protocol, Transport: i.Transport, Security: i.Security,
+				})
+			}
+		}
 	}
 	probeScores := map[string]int{}
 	if sums, err := store.ProbeSummaries(time.Now().Add(-6 * time.Hour)); err == nil {

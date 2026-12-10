@@ -77,15 +77,23 @@ type Window struct {
 	RevisionSource string `json:"revision_source,omitempty"`
 	// Attribution is the inbound-attribution evidence state (measured_local,
 	// unresolved_attribution, mixed, ...), never a verified ownership claim.
-	Attribution        string  `json:"attribution,omitempty"`
-	Attempts           int     `json:"attempts"`
-	Successes          int     `json:"successes"`
-	DownloadMbps       float64 `json:"download_mbps"`
-	UploadMbps         float64 `json:"upload_mbps"`
-	P95RTTMs           float64 `json:"p95_rtt_ms"`
-	RetransmissionRate float64 `json:"retransmission_rate"`
-	Sources            int     `json:"sources"`
-	IndependentWindows int     `json:"independent_windows"`
+	Attribution            string  `json:"attribution,omitempty"`
+	OwnershipVerified      bool    `json:"ownership_verified,omitempty"`
+	Attempts               int     `json:"attempts"`
+	Successes              int     `json:"successes"`
+	EarlyDrops             int     `json:"early_drops,omitempty"`
+	EarlyDisconnectRate    float64 `json:"early_disconnect_rate,omitempty"`
+	DownloadMbps           float64 `json:"download_mbps"`
+	UploadMbps             float64 `json:"upload_mbps"`
+	P95RTTMs               float64 `json:"p95_rtt_ms"`
+	TCPDataPkts            int     `json:"tcp_data_pkts,omitempty"`
+	RetransmissionRate     float64 `json:"retransmission_rate"`
+	RetransmissionMeasured bool    `json:"retransmission_measured,omitempty"`
+	UDPAttempts            int     `json:"udp_attempts,omitempty"`
+	UDPOK                  int     `json:"udp_ok,omitempty"`
+	UDPEarlyDrops          int     `json:"udp_early_drops,omitempty"`
+	Sources                int     `json:"sources"`
+	IndependentWindows     int     `json:"independent_windows"`
 }
 
 // Measurement-time revision source values.
@@ -171,7 +179,11 @@ func measurementFromWindow(w Window, sc Scope) optimizer.Measurement {
 	} else {
 		m.P95Millis = optimizer.Missing("no_p95_observation")
 	}
-	m.RetransmissionRate = optimizer.Measured(w.RetransmissionRate)
+	if w.RetransmissionMeasured || w.TCPDataPkts > 0 || w.RetransmissionRate > 0 {
+		m.RetransmissionRate = optimizer.Measured(w.RetransmissionRate)
+	} else {
+		m.RetransmissionRate = optimizer.Missing("no_tcp_data_packets")
+	}
 	return m
 }
 

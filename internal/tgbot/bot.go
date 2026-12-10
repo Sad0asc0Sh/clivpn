@@ -722,7 +722,7 @@ func (b *Bot) runAI(ctx context.Context, chatID int64) error {
 	} else if b.deps.Store == nil {
 		err = fmt.Errorf("panel store is unavailable")
 	} else {
-		input = automation.BuildAIInput(b.deps.Store, time.Hour, b.currentObjective())
+		input = automation.BuildAIInputWithPolicy(b.deps.Store, b.deps.Config, time.Hour, b.currentObjective())
 	}
 	if err == nil {
 		report := ""

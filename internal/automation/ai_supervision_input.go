@@ -92,7 +92,7 @@ func enrichAIWithSupervisionContext(store *storage.Store, cfg *config.Config, in
 			SchemaVersion:   "clivpn.decision_memory.v1",
 			MissingEvidence: []string{"decision_memory_unreadable"},
 		}
-	case len(decisions) > 0:
+	default:
 		windows, aggregateWindows, windowCov, werr := passiveLearningWindows(store, now.Add(-6*time.Hour), now)
 		faults, ferr := faultEventsFromIncidents(store)
 		capacityState := learning.CapacityLimitUnknown
@@ -124,11 +124,6 @@ func enrichAIWithSupervisionContext(store *storage.Store, cfg *config.Config, in
 			summ.MissingEvidence = append(summ.MissingEvidence, "incident_history_unreadable")
 		}
 		sc.DecisionMemory = toAIDecisionMemory(summ)
-	default:
-		sc.DecisionMemory = &ai.DecisionMemorySummary{
-			SchemaVersion:   "clivpn.decision_memory.v1",
-			MissingEvidence: []string{"decision_memory_empty"},
-		}
 	}
 	in.Supervision = sc
 }
@@ -147,7 +142,7 @@ func passiveLearningWindows(store *storage.Store, since, until time.Time) ([]lea
 	// Resolve the revision valid at measurement time; never apply the current revision
 	// backwards to historical telemetry.
 	resolver := learning.NewRevisionResolver(store, twins, 200)
-	resourceWindows, coverage := learning.WindowsFromPassive(rows, resolver)
+	resourceWindows, coverage := learning.WindowsFromPassiveWithTwins(rows, twins, resolver)
 	return resourceWindows, learning.AggregateWindows(resourceWindows), coverage, nil
 }
 
@@ -218,10 +213,22 @@ func toAIDecisionMemory(s learning.Summary) *ai.DecisionMemorySummary {
 				break
 			}
 			dm.Trends = append(dm.Trends, ai.PerformanceTrendSummary{
-				ResourceID: ai.SupervisionResourceID("cohort", tr.ResourceKey),
-				Metric:     m.Metric, Windows: m.Windows, ChangePct: m.ChangePct, Direction: m.Direction,
-				Monotonicity: m.Monotonicity, DispersionPct: m.DispersionPct,
-				Uncertainty: m.Uncertainty, Causality: m.Causality,
+				ResourceID:        ai.SupervisionResourceID("cohort", tr.ResourceKey),
+				Metric:            m.Metric,
+				Unit:              metricUnit(m.Metric),
+				Windows:           m.Windows,
+				FirstValue:        m.FirstValue,
+				LastValue:         m.LastValue,
+				AbsoluteChange:    m.AbsoluteChange,
+				AbsoluteThreshold: m.AbsoluteThreshold,
+				ChangePct:         m.ChangePct,
+				ChangePctDefined:  m.ChangePctDefined,
+				SlopePerDay:       m.SlopePerDay,
+				Direction:         m.Direction,
+				Monotonicity:      m.Monotonicity,
+				DispersionPct:     m.DispersionPct,
+				Uncertainty:       m.Uncertainty,
+				Causality:         m.Causality,
 			})
 		}
 	}
@@ -696,4 +703,17 @@ func buildSupervisionEvidence(store *storage.Store, in *ai.Input, now time.Time,
 		}
 	}
 	return out
+}
+
+func metricUnit(metric string) string {
+	switch metric {
+	case "success_rate", "early_disconnect_rate", "retransmission_rate":
+		return "fraction"
+	case "download_mbps", "upload_mbps":
+		return "Mbps"
+	case "p95_rtt_ms":
+		return "ms"
+	default:
+		return ""
+	}
 }

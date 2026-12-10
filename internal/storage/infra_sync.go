@@ -23,6 +23,13 @@ const (
 	InfraSyncStatusError       = "error"
 	InfraSyncStatusInProgress  = "in_progress"
 	InfraSyncStatusInterrupted = "interrupted"
+
+	// Canonical drift origins distinguish internal reconciliations from external edits.
+	DriftOriginInternalReconcile  = "internal_reconciliation"
+	DriftOriginCLIVPNAutomation   = "clivpn_automation"
+	DriftOriginRuntimeStateChange = "runtime_state_change"
+	DriftOriginExternalOperator   = "external_operator_change"
+	DriftOriginUnknown            = "unknown"
 )
 
 // InfraSyncStatusRecord persists per-provider, per-panel, health, or graph synchronization status
@@ -68,6 +75,7 @@ type InfraDriftEventRecord struct {
 	Actor                 string    `json:"actor,omitempty"`
 	ActorTrustworthy      bool      `json:"actor_trustworthy"`
 	EvidenceSource        string    `json:"evidence_source,omitempty"`
+	ChangeOrigin          string    `json:"change_origin,omitempty"`
 	ManualChangeSuspected bool      `json:"manual_change_suspected"`
 	AutoReverted          bool      `json:"auto_reverted"`
 	SyncRunID             string    `json:"sync_run_id,omitempty"`
@@ -126,6 +134,7 @@ func migrateInfraSync(db *sql.DB) error {
 			actor TEXT NOT NULL DEFAULT '',
 			actor_trustworthy INTEGER NOT NULL DEFAULT 0,
 			evidence_source TEXT NOT NULL DEFAULT '',
+			change_origin TEXT NOT NULL DEFAULT 'unknown',
 			manual_change_suspected INTEGER NOT NULL DEFAULT 1,
 			auto_reverted INTEGER NOT NULL DEFAULT 0,
 			sync_run_id TEXT NOT NULL DEFAULT '',
@@ -140,7 +149,9 @@ func migrateInfraSync(db *sql.DB) error {
 			return err
 		}
 	}
-	return nil
+	return ensureColumns(db, "infra_drift_events", []colDef{
+		{name: "change_origin", ddl: "TEXT NOT NULL DEFAULT 'unknown'"},
+	})
 }
 
 // BeginInfraSyncAttempt records an in-flight sync start while preserving previous last_known_good fields.
@@ -368,8 +379,8 @@ func (s *Store) RecordInfraDriftEvents(events []InfraDriftEventRecord) error {
 		drift_id,entity_type,entity_key,entity_label,zone,node_id,inbound_id,
 		change_kind,changed_fields_json,before_revision,after_revision,
 		before_summary_json,after_summary_json,actor,actor_trustworthy,evidence_source,
-		manual_change_suspected,auto_reverted,sync_run_id,observed_at
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		change_origin,manual_change_suspected,auto_reverted,sync_run_id,observed_at
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -396,6 +407,7 @@ func (s *Store) RecordInfraDriftEvents(events []InfraDriftEventRecord) error {
 			strings.ToLower(strings.TrimSpace(ev.Zone)), strings.TrimSpace(ev.NodeID), ev.InboundID,
 			ev.ChangeKind, string(chJSON), ev.BeforeRevision, ev.AfterRevision,
 			beforeJSON, afterJSON, ev.Actor, boolInt(ev.ActorTrustworthy), ev.EvidenceSource,
+			firstNonEmptyStr(ev.ChangeOrigin, DriftOriginUnknown),
 			boolInt(ev.ManualChangeSuspected), autoReverted, ev.SyncRunID, unixOrZero(obs),
 		); err != nil {
 			return err
@@ -412,7 +424,7 @@ func (s *Store) ListInfraDriftEvents(f InfraDriftFilter) ([]InfraDriftEventRecor
 	q := `SELECT drift_id,entity_type,entity_key,entity_label,zone,node_id,inbound_id,
 		change_kind,changed_fields_json,before_revision,after_revision,
 		before_summary_json,after_summary_json,actor,actor_trustworthy,evidence_source,
-		manual_change_suspected,auto_reverted,sync_run_id,observed_at
+		COALESCE(change_origin,'unknown'),manual_change_suspected,auto_reverted,sync_run_id,observed_at
 		FROM infra_drift_events WHERE 1=1`
 	var args []any
 	if et := strings.TrimSpace(f.EntityType); et != "" {
@@ -464,7 +476,7 @@ func (s *Store) ListInfraDriftEvents(f InfraDriftFilter) ([]InfraDriftEventRecor
 			&r.DriftID, &r.EntityType, &r.EntityKey, &r.EntityLabel, &r.Zone, &r.NodeID, &r.InboundID,
 			&r.ChangeKind, &chJSON, &r.BeforeRevision, &r.AfterRevision,
 			&r.BeforeSummaryJSON, &r.AfterSummaryJSON, &r.Actor, &actorTrust, &r.EvidenceSource,
-			&manualSusp, &autoRev, &r.SyncRunID, &obsAt,
+			&r.ChangeOrigin, &manualSusp, &autoRev, &r.SyncRunID, &obsAt,
 		); serr != nil {
 			return nil, serr
 		}

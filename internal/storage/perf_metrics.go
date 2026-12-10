@@ -44,6 +44,12 @@ type PassiveRouteWindow struct {
 	UpRetransPkts       int
 	UpThrottledFlows    int
 	UpGoodputKBps       float64
+	UDPAttempts         int
+	UDPOK               int
+	UDPEarlyDrops       int
+	QUICInitialPkts     int
+	GoodputSamples      int
+	UpGoodputSamples    int
 }
 
 // ServiceProbeSample stores one non-secret multi-layer service probe reading
@@ -71,6 +77,7 @@ type ServiceProbeSample struct {
 	TLSError             string    `json:"tls_error,omitempty"`
 	TCPConnectOK         bool      `json:"tcp_connect_ok"`
 	TCPConnectMs         float64   `json:"tcp_connect_ms,omitempty"`
+	TCPConnectMeasured   bool      `json:"tcp_connect_measured"`
 	HTTPHealthOK         bool      `json:"http_health_ok"`
 	HTTPStatus           int       `json:"http_status,omitempty"`
 }
@@ -100,6 +107,7 @@ func migratePerfTelemetry(db *sql.DB) error {
 			tls_error TEXT NOT NULL DEFAULT '',
 			tcp_connect_ok INTEGER NOT NULL DEFAULT 0,
 			tcp_connect_ms REAL NOT NULL DEFAULT 0,
+			tcp_connect_measured INTEGER NOT NULL DEFAULT 0,
 			http_health_ok INTEGER NOT NULL DEFAULT 0,
 			http_status INTEGER NOT NULL DEFAULT 0
 		)`,
@@ -112,7 +120,9 @@ func migratePerfTelemetry(db *sql.DB) error {
 			return err
 		}
 	}
-	return nil
+	return ensureColumns(db, "service_probe_samples", []colDef{
+		{name: "tcp_connect_measured", ddl: "INTEGER NOT NULL DEFAULT 0"},
+	})
 }
 
 // RecordServiceProbeSamples inserts multi-layer probe samples transactionally.
@@ -129,8 +139,8 @@ func (s *Store) RecordServiceProbeSamples(samples []ServiceProbeSample) error {
 		service_id, node_id, inbound_id, record_name, dns_zone, source_id, isp, observed_at,
 		probe_infra_healthy, dns_resolved_ok, dns_consistent, dns_latency_ms, dns_latency_measured,
 		tls_handshake_ok, tls_cert_valid, tls_cert_expires_at, tls_handshake_ms, tls_handshake_measured,
-		tls_error, tcp_connect_ok, tcp_connect_ms, http_health_ok, http_status
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		tls_error, tcp_connect_ok, tcp_connect_ms, tcp_connect_measured, http_health_ok, http_status
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -161,6 +171,7 @@ func (s *Store) RecordServiceProbeSamples(samples []ServiceProbeSample) error {
 			strings.TrimSpace(sm.TLSError),
 			boolInt(sm.TCPConnectOK),
 			sm.TCPConnectMs,
+			boolInt(sm.TCPConnectMeasured),
 			boolInt(sm.HTTPHealthOK),
 			sm.HTTPStatus,
 		); err != nil {
@@ -178,7 +189,7 @@ func (s *Store) ListServiceProbeSamples(since time.Time, serviceID string, limit
 	q := `SELECT id, service_id, node_id, inbound_id, record_name, dns_zone, source_id, isp, observed_at,
 		probe_infra_healthy, dns_resolved_ok, dns_consistent, dns_latency_ms, dns_latency_measured,
 		tls_handshake_ok, tls_cert_valid, tls_cert_expires_at, tls_handshake_ms, tls_handshake_measured,
-		tls_error, tcp_connect_ok, tcp_connect_ms, http_health_ok, http_status
+		tls_error, tcp_connect_ok, tcp_connect_ms, COALESCE(tcp_connect_measured,0), http_health_ok, http_status
 		FROM service_probe_samples WHERE observed_at>=?`
 	args := []any{since.Unix()}
 	if strings.TrimSpace(serviceID) != "" {
@@ -196,12 +207,12 @@ func (s *Store) ListServiceProbeSamples(since time.Time, serviceID string, limit
 	for rows.Next() {
 		var r ServiceProbeSample
 		var obsAt, certExp int64
-		var infH, dnsOK, dnsCon, dnsMeas, tlsOK, certVal, tlsMeas, tcpOK, httpOK int
+		var infH, dnsOK, dnsCon, dnsMeas, tlsOK, certVal, tlsMeas, tcpOK, tcpMeas, httpOK int
 		if err := rows.Scan(
 			&r.ID, &r.ServiceID, &r.NodeID, &r.InboundID, &r.RecordName, &r.DNSZone, &r.SourceID, &r.ISP, &obsAt,
 			&infH, &dnsOK, &dnsCon, &r.DNSLatencyMs, &dnsMeas,
 			&tlsOK, &certVal, &certExp, &r.TLSHandshakeMs, &tlsMeas,
-			&r.TLSError, &tcpOK, &r.TCPConnectMs, &httpOK, &r.HTTPStatus,
+			&r.TLSError, &tcpOK, &r.TCPConnectMs, &tcpMeas, &httpOK, &r.HTTPStatus,
 		); err != nil {
 			return nil, err
 		}
@@ -215,6 +226,7 @@ func (s *Store) ListServiceProbeSamples(since time.Time, serviceID string, limit
 		r.TLSCertExpiresAt = timeFromUnix(certExp)
 		r.TLSHandshakeMeasured = tlsMeas == 1
 		r.TCPConnectOK = tcpOK == 1
+		r.TCPConnectMeasured = tcpMeas == 1
 		r.HTTPHealthOK = httpOK == 1
 		out = append(out, r)
 	}
@@ -230,7 +242,9 @@ func (s *Store) ListPassiveRouteWindows(since, until time.Time, nodeID string, i
 		COALESCE(handshake_samples,''), COALESCE(handshake_p50,0), COALESCE(handshake_p95,0),
 		COALESCE(session_durations,''), COALESCE(peak_concurrent_conns,-1),
 		COALESCE(data_pkts,0), COALESCE(retrans_pkts,0), COALESCE(active_flows,0), COALESCE(throttled_flows,0), COALESCE(goodput_kbps,0),
-		COALESCE(up_data_pkts,0), COALESCE(up_retrans_pkts,0), COALESCE(up_throttled_flows,0), COALESCE(up_goodput_kbps,0)
+		COALESCE(up_data_pkts,0), COALESCE(up_retrans_pkts,0), COALESCE(up_throttled_flows,0), COALESCE(up_goodput_kbps,0),
+		COALESCE(udp_attempts,0), COALESCE(udp_ok,0), COALESCE(udp_early_drops,0), COALESCE(quic_initial_pkts,0),
+		COALESCE(goodput_samples,0), COALESCE(up_goodput_samples,0)
 		FROM route_metrics_5m WHERE window_start>=?`
 	args := []any{since.Unix()}
 	if !until.IsZero() {
@@ -264,6 +278,8 @@ func (s *Store) ListPassiveRouteWindows(since, until time.Time, nodeID string, i
 			&durJSON, &w.PeakConcurrentConns,
 			&w.DataPkts, &w.RetransPkts, &w.ActiveFlows, &w.ThrottledFlows, &w.GoodputKBps,
 			&w.UpDataPkts, &w.UpRetransPkts, &w.UpThrottledFlows, &w.UpGoodputKBps,
+			&w.UDPAttempts, &w.UDPOK, &w.UDPEarlyDrops, &w.QUICInitialPkts,
+			&w.GoodputSamples, &w.UpGoodputSamples,
 		); err != nil {
 			return nil, err
 		}

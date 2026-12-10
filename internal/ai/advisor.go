@@ -46,18 +46,29 @@ type RouteSummary struct {
 	Transport string `json:"transport"`
 	Security  string `json:"security,omitempty"`
 	// Attribution is the inbound-attribution evidence state. It is not ownership.
-	Attribution   string  `json:"attribution,omitempty"`
-	Success       float64 `json:"success_pct"`
-	P50           float64 `json:"p50_rtt_ms"`
-	P95           float64 `json:"p95_rtt_ms,omitempty"`
-	EarlyDrop     float64 `json:"early_drop_pct"`
-	RetransPct    float64 `json:"retrans_pct"`
-	ThrottlePct   float64 `json:"throttle_pct"`
-	GoodputKBps   float64 `json:"goodput_kbps"`
-	UpRetransPct  float64 `json:"up_retrans_pct,omitempty"`
-	UpThrottlePct float64 `json:"up_throttle_pct,omitempty"`
-	UpGoodputKBps float64 `json:"up_goodput_kbps,omitempty"`
-	ProbeScore    int     `json:"probe_score"`
+	Attribution    string  `json:"attribution,omitempty"`
+	ThroughputKind string  `json:"throughput_kind,omitempty"`
+	UDPOnly        bool    `json:"udp_only,omitempty"`
+	UDPAttempts    int     `json:"udp_attempts,omitempty"`
+	UDPOK          int     `json:"udp_ok,omitempty"`
+	UDPEarlyDrops  int     `json:"udp_early_drops,omitempty"`
+	SuccessState   string  `json:"success_state,omitempty"`
+	LatencyState   string  `json:"latency_state,omitempty"`
+	EarlyDropState string  `json:"early_drop_state,omitempty"`
+	RetransState   string  `json:"retrans_state,omitempty"`
+	GoodputState   string  `json:"goodput_state,omitempty"`
+	UpGoodputState string  `json:"up_goodput_state,omitempty"`
+	Success        float64 `json:"success_pct"`
+	P50            float64 `json:"p50_rtt_ms"`
+	P95            float64 `json:"p95_rtt_ms,omitempty"`
+	EarlyDrop      float64 `json:"early_drop_pct"`
+	RetransPct     float64 `json:"retrans_pct"`
+	ThrottlePct    float64 `json:"throttle_pct"`
+	GoodputKBps    float64 `json:"goodput_kbps"`
+	UpRetransPct   float64 `json:"up_retrans_pct,omitempty"`
+	UpThrottlePct  float64 `json:"up_throttle_pct,omitempty"`
+	UpGoodputKBps  float64 `json:"up_goodput_kbps,omitempty"`
+	ProbeScore     int     `json:"probe_score"`
 }
 
 // BenchmarkEvidenceSummary is a sanitized statistical aggregate summary
@@ -75,10 +86,14 @@ type BenchmarkEvidenceSummary struct {
 	CompletedWorkloads   int       `json:"completed_workloads"`
 	Attempts             int       `json:"attempts"`
 	SuccessRate          float64   `json:"success_rate"`
+	SuccessRateState     string    `json:"success_rate_state,omitempty"`
 	DownloadMedianMbps   float64   `json:"download_median_mbps"`
+	DownloadState        string    `json:"download_state,omitempty"`
 	UploadMedianMbps     float64   `json:"upload_median_mbps"`
+	UploadState          string    `json:"upload_state,omitempty"`
 	RTTP50Ms             float64   `json:"rtt_p50_ms"`
 	RTTP95Ms             float64   `json:"rtt_p95_ms"`
+	RTTState             string    `json:"rtt_state,omitempty"`
 	JitterMs             float64   `json:"jitter_ms,omitempty"`
 	JitterState          string    `json:"jitter_state"`
 	PacketLossState      string    `json:"packet_loss_state"`
@@ -251,9 +266,14 @@ type InboundISPQualityDigest struct {
 // controlled active benchmarks, DNS/TLS probes, and host capacity without raw IPs or secrets.
 type InboundQualityDigest struct {
 	NodeID                   string                    `json:"node_id"`
+	NodeAttribution          string                    `json:"node_attribution,omitempty"`
+	NodeAttributionSource    string                    `json:"node_attribution_source,omitempty"`
+	ObservedCollectorNodeID  string                    `json:"observed_collector_node_id,omitempty"`
+	ObservationProvenance    string                    `json:"observation_provenance,omitempty"`
+	OwnershipVerified        bool                      `json:"ownership_verified"`
 	InboundID                int                       `json:"inbound_id"`
 	DisplayName              string                    `json:"display_name"`
-	ObjectiveClass           string                    `json:"objective_class"` // speed | gaming
+	ObjectiveClass           string                    `json:"objective_class"` // speed | gaming | unknown
 	ConfigRevision           string                    `json:"config_revision,omitempty"`
 	Enable                   bool                      `json:"enable"`
 	ServerOverloaded         bool                      `json:"server_overloaded"`
@@ -305,8 +325,10 @@ type MaintenanceSummary struct {
 
 // SanitizedInboundSummary exposes normalized digital twin metadata without client credentials or raw IPs.
 type SanitizedInboundSummary struct {
-	NodeID             string   `json:"node_id"`
-	InboundID          int      `json:"inbound_id"`
+	NodeID                string   `json:"node_id"`
+	NodeAttribution       string   `json:"node_attribution,omitempty"`
+	NodeAttributionSource string   `json:"node_attribution_source,omitempty"`
+	InboundID             int      `json:"inbound_id"`
 	DisplayName        string   `json:"display_name,omitempty"`
 	Protocol           string   `json:"protocol"`
 	Transport          string   `json:"transport,omitempty"`
@@ -363,6 +385,7 @@ type SanitizedDriftSummary struct {
 	NodeID                string    `json:"node_id,omitempty"`
 	InboundID             int       `json:"inbound_id,omitempty"`
 	ChangeKind            string    `json:"change_kind"`
+	ChangeOrigin          string    `json:"change_origin,omitempty"`
 	ChangedFields         []string  `json:"changed_fields,omitempty"`
 	ManualChangeSuspected bool      `json:"manual_change_suspected,omitempty"`
 	ObservedAt            time.Time `json:"observed_at"`
@@ -450,6 +473,13 @@ func Sanitize(in Input) Input {
 		r.Transport = redact(r.Transport)
 		r.Security = redact(r.Security)
 		r.Attribution = redact(r.Attribution)
+		r.ThroughputKind = redact(r.ThroughputKind)
+		r.SuccessState = redact(r.SuccessState)
+		r.LatencyState = redact(r.LatencyState)
+		r.EarlyDropState = redact(r.EarlyDropState)
+		r.RetransState = redact(r.RetransState)
+		r.GoodputState = redact(r.GoodputState)
+		r.UpGoodputState = redact(r.UpGoodputState)
 		out.Routes[i] = r
 	}
 	if len(in.BenchmarkEvidence) > 0 {
@@ -461,6 +491,10 @@ func Sanitize(in Input) Input {
 			b.EvidenceQuality = redact(b.EvidenceQuality)
 			b.JitterState = redact(b.JitterState)
 			b.PacketLossState = redact(b.PacketLossState)
+			b.SuccessRateState = redact(b.SuccessRateState)
+			b.DownloadState = redact(b.DownloadState)
+			b.UploadState = redact(b.UploadState)
+			b.RTTState = redact(b.RTTState)
 			if b.EvidenceSource == "synthetic_demo" || b.EvidenceSource == "imported_test_fixture" || b.EvidenceSource == "lab_validation" {
 				b.OperationalEligible = false
 			}
@@ -564,6 +598,10 @@ func Sanitize(in Input) Input {
 		for _, iq := range in.InboundQualities {
 			item := iq
 			item.NodeID = redact(item.NodeID)
+			item.NodeAttribution = redact(item.NodeAttribution)
+			item.NodeAttributionSource = redact(item.NodeAttributionSource)
+			item.ObservedCollectorNodeID = redact(item.ObservedCollectorNodeID)
+			item.ObservationProvenance = redact(item.ObservationProvenance)
 			item.DisplayName = redact(item.DisplayName)
 			item.ObjectiveClass = redact(item.ObjectiveClass)
 			item.ConfigRevision = redact(item.ConfigRevision)
@@ -599,6 +637,8 @@ func Sanitize(in Input) Input {
 			for _, ib := range in.Inventory.Inbounds {
 				item := ib
 				item.NodeID = redact(item.NodeID)
+				item.NodeAttribution = redact(item.NodeAttribution)
+				item.NodeAttributionSource = redact(item.NodeAttributionSource)
 				item.DisplayName = redact(item.DisplayName)
 				item.Protocol = redact(item.Protocol)
 				item.Transport = redact(item.Transport)
@@ -651,6 +691,7 @@ func Sanitize(in Input) Input {
 				item.Zone = redact(item.Zone)
 				item.NodeID = redact(item.NodeID)
 				item.ChangeKind = redact(item.ChangeKind)
+				item.ChangeOrigin = redact(item.ChangeOrigin)
 				item.ChangedFields = sanitizeSlice(item.ChangedFields)
 				inv.RecentDrifts = append(inv.RecentDrifts, item)
 			}

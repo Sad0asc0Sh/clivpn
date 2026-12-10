@@ -288,6 +288,12 @@ func isPerfDegraded(o Observation) bool {
 	if o.BaselineGoodputMbps > 0 && o.GoodputMbps > 0 && o.GoodputMbps < 0.40*o.BaselineGoodputMbps {
 		return true
 	}
+	if o.SuccessMeasured && o.SuccessRate < 0.80 {
+		return true
+	}
+	if o.EarlyDropMeasured && o.EarlyDropRate >= 0.15 {
+		return true
+	}
 	return o.PacketLossPct >= 15 || o.RTTP50Ms >= 600
 }
 
