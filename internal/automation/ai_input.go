@@ -28,7 +28,14 @@ func BuildAIInput(store *storage.Store, since time.Duration, objective string) a
 // protection status. The policy is descriptive context for the AI only: it never grants
 // the AI authority, and the deterministic engine re-reads live policy at authorization.
 func BuildAIInputWithPolicy(store *storage.Store, cfg *config.Config, since time.Duration, objective string) ai.Input {
-	now := time.Now().UTC()
+	return BuildAIInputWithPolicyAt(store, cfg, since, objective, time.Now().UTC())
+}
+
+// BuildAIInputWithPolicyAt is the deterministic-clock variant of BuildAIInputWithPolicy,
+// used by tests and replay tooling so evidence windows are evaluated against the same
+// clock as the persisted telemetry.
+func BuildAIInputWithPolicyAt(store *storage.Store, cfg *config.Config, since time.Duration, objective string, now time.Time) ai.Input {
+	now = now.UTC()
 	in := ai.Input{GeneratedAt: now, Objective: strings.TrimSpace(objective)}
 	if store == nil {
 		in.MissingEvidence = []string{"telemetry_store_unavailable"}
@@ -40,9 +47,18 @@ func BuildAIInputWithPolicy(store *storage.Store, cfg *config.Config, since time
 
 	cells, _ := store.Cells(now.Add(-since))
 	secByKey := map[string]string{}
+	secByInbound := map[int]string{}
+	secMulti := map[int]bool{}
 	if inbs, err := store.Inbounds(); err == nil {
 		for _, ib := range inbs {
 			secByKey[fmt.Sprintf("%s|%d", ib.NodeID, ib.ID)] = ib.Security
+			if ib.Security != "" {
+				if prev, ok := secByInbound[ib.ID]; ok && prev != ib.Security {
+					secMulti[ib.ID] = true
+				} else {
+					secByInbound[ib.ID] = ib.Security
+				}
+			}
 		}
 	}
 	probes := map[string]int{}
@@ -52,25 +68,50 @@ func BuildAIInputWithPolicy(store *storage.Store, cfg *config.Config, since time
 		}
 	}
 	for _, c := range cells {
-		if c.Attempts == 0 && c.DataPkts == 0 && c.UpDataPkts == 0 && c.ActiveFlows == 0 {
+		if c.Attempts == 0 && c.DataPkts == 0 && c.UpDataPkts == 0 && c.ActiveFlows == 0 && c.UDPAttempts == 0 {
 			continue
 		}
 		key := fmt.Sprintf("%s|%d", c.NodeID, c.InboundID)
 		sec := c.Security
 		if sec == "" {
 			sec = secByKey[key]
+			if sec == "" && (c.Attribution == "unresolved_attribution" || c.Attribution == "mixed") && !secMulti[c.InboundID] {
+				sec = secByInbound[c.InboundID]
+			}
 		}
 		success, earlyDrop := 0.0, 0.0
+		successState, earlyDropState := "missing", "missing"
 		if c.Attempts > 0 {
 			success = float64(c.OK) / float64(c.Attempts) * 100
 			earlyDrop = float64(c.EarlyDrops) / float64(c.Attempts) * 100
+			successState = "measured"
+			earlyDropState = "measured"
 		}
+		udpOnly := c.DataPkts == 0 && c.UpDataPkts == 0 && (c.UDPAttempts > 0 || c.QUICInitialPkts > 0 ||
+			strings.EqualFold(c.Protocol, "wireguard") || strings.EqualFold(c.Transport, "quic") || strings.EqualFold(c.Transport, "udp"))
 		retransPct, upRetransPct := 0.0, 0.0
-		if c.DataPkts > 0 {
-			retransPct = float64(c.RetransPkts) / float64(c.DataPkts) * 100
+		retransState := "missing"
+		if c.DataPkts > 0 || c.UpDataPkts > 0 {
+			retransState = "measured"
+			if c.DataPkts > 0 {
+				retransPct = float64(c.RetransPkts) / float64(c.DataPkts) * 100
+			}
+			if c.UpDataPkts > 0 {
+				upRetransPct = float64(c.UpRetransPkts) / float64(c.UpDataPkts) * 100
+			}
+		} else if udpOnly {
+			retransState = "unsupported"
 		}
-		if c.UpDataPkts > 0 {
-			upRetransPct = float64(c.UpRetransPkts) / float64(c.UpDataPkts) * 100
+		latencyState := "missing"
+		if c.RTTSampleCount > 0 || c.P50 > 0 || c.P95 > 0 {
+			latencyState = "measured"
+		}
+		goodputState, upGoodputState := "missing", "missing"
+		if c.GoodputSamples > 0 || c.GoodputKBps > 0 {
+			goodputState = "measured"
+		}
+		if c.UpGoodputSamples > 0 || c.UpGoodputKBps > 0 {
+			upGoodputState = "measured"
 		}
 		throttlePct, upThrottlePct := 0.0, 0.0
 		if c.ActiveFlows > 0 {
@@ -78,25 +119,36 @@ func BuildAIInputWithPolicy(store *storage.Store, cfg *config.Config, since time
 			upThrottlePct = float64(c.UpThrottledFlows) / float64(c.ActiveFlows) * 100
 		}
 		in.Routes = append(in.Routes, ai.RouteSummary{
-			ISP:           geoip.NormalizeISP(c.ASN, c.ISP, ""),
-			Province:      geoip.CleanProvince(c.Province),
-			NodeID:        c.NodeID,
-			InboundID:     c.InboundID,
-			Protocol:      c.Protocol,
-			Transport:     c.Transport,
-			Security:      sec,
-			Attribution:   c.Attribution,
-			Success:       success,
-			P50:           c.P50,
-			P95:           c.P95,
-			EarlyDrop:     earlyDrop,
-			RetransPct:    retransPct,
-			ThrottlePct:   throttlePct,
-			GoodputKBps:   c.GoodputKBps,
-			UpRetransPct:  upRetransPct,
-			UpThrottlePct: upThrottlePct,
-			UpGoodputKBps: c.UpGoodputKBps,
-			ProbeScore:    probes[key],
+			ISP:            geoip.NormalizeISP(c.ASN, c.ISP, ""),
+			Province:       geoip.CleanProvince(c.Province),
+			NodeID:         c.NodeID,
+			InboundID:      c.InboundID,
+			Protocol:       c.Protocol,
+			Transport:      c.Transport,
+			Security:       sec,
+			Attribution:    c.Attribution,
+			ThroughputKind: "observed_passive_demand",
+			UDPOnly:        udpOnly,
+			UDPAttempts:    c.UDPAttempts,
+			UDPOK:          c.UDPOK,
+			UDPEarlyDrops:  c.UDPEarlyDrops,
+			SuccessState:   successState,
+			LatencyState:   latencyState,
+			EarlyDropState: earlyDropState,
+			RetransState:   retransState,
+			GoodputState:   goodputState,
+			UpGoodputState: upGoodputState,
+			Success:        success,
+			P50:            c.P50,
+			P95:            c.P95,
+			EarlyDrop:      earlyDrop,
+			RetransPct:     retransPct,
+			ThrottlePct:    throttlePct,
+			GoodputKBps:    c.GoodputKBps,
+			UpRetransPct:   upRetransPct,
+			UpThrottlePct:  upThrottlePct,
+			UpGoodputKBps:  c.UpGoodputKBps,
+			ProbeScore:     probes[key],
 		})
 	}
 	if len(in.Routes) == 0 {
@@ -178,10 +230,14 @@ func enrichAIWithBenchmarks(store *storage.Store, in *ai.Input, now time.Time) {
 			CompletedWorkloads:   a.CompletedWorkloads,
 			Attempts:             a.TotalAttempts,
 			SuccessRate:          sr,
+			SuccessRateState:     string(a.AuthoritativeSuccessRate.State),
 			DownloadMedianMbps:   a.DownloadMbps.Median,
+			DownloadState:        string(a.DownloadMbps.State),
 			UploadMedianMbps:     a.UploadMbps.Median,
+			UploadState:          string(a.UploadMbps.State),
 			RTTP50Ms:             a.RTTP50Ms.Median,
 			RTTP95Ms:             a.RTTP95Ms.Median,
+			RTTState:             string(a.RTTP95Ms.State),
 			JitterMs:             a.JitterMs.Median,
 			JitterState:          string(a.JitterMs.State),
 			PacketLossState:      string(a.PacketLossRate.State),
@@ -502,9 +558,11 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time,
 		}
 		for _, tw := range invRep.Inbounds {
 			summary.Inbounds = append(summary.Inbounds, ai.SanitizedInboundSummary{
-				NodeID:             tw.NodeID,
-				InboundID:          tw.InboundID,
-				DisplayName:        tw.DisplayName,
+				NodeID:                tw.NodeID,
+				NodeAttribution:       tw.NodeAttribution,
+				NodeAttributionSource: tw.NodeAttributionSource,
+				InboundID:             tw.InboundID,
+				DisplayName:           tw.DisplayName,
 				Protocol:           tw.Protocol,
 				Transport:          tw.Transport,
 				Security:           tw.Security,
@@ -566,6 +624,7 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time,
 				NodeID:                d.NodeID,
 				InboundID:             d.InboundID,
 				ChangeKind:            d.ChangeKind,
+				ChangeOrigin:          d.ChangeOrigin,
 				ChangedFields:         append([]string(nil), d.ChangedFields...),
 				ManualChangeSuspected: d.ManualChangeSuspected,
 				ObservedAt:            d.ObservedAt,
@@ -655,9 +714,14 @@ func enrichAIWithPerformanceIntelligence(store *storage.Store, in *ai.Input, now
 			sawDNSLat = true
 		}
 		dig := ai.InboundQualityDigest{
-			NodeID:                 r.NodeID,
-			InboundID:              r.InboundID,
-			DisplayName:            r.DisplayName,
+			NodeID:                  r.NodeID,
+			NodeAttribution:         r.NodeAttribution,
+			NodeAttributionSource:   r.NodeAttributionSource,
+			ObservedCollectorNodeID: r.ObservedCollectorNodeID,
+			ObservationProvenance:   r.ObservationProvenance,
+			OwnershipVerified:       r.OwnershipVerified,
+			InboundID:               r.InboundID,
+			DisplayName:             r.DisplayName,
 			ObjectiveClass:         r.ObjectiveClass,
 			ConfigRevision:         r.ConfigRevision,
 			Enable:                 r.Enable,

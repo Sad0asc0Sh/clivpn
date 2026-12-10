@@ -32,20 +32,22 @@ func testValidationContext() DiagnosisValidationContext {
 
 func validDiagnosis(vctx DiagnosisValidationContext) StructuredDiagnosis {
 	return StructuredDiagnosis{
-		SchemaVersion:           DiagnosisSchemaVersion,
-		DiagnosisID:             vctx.ExpectedDiagnosisID,
-		IncidentCategory:        CategoryDNSInconsistency,
-		AffectedResourceIDs:     []string{"res-inbound-aaaa"},
-		EvidenceReferences:      []string{"ev-dns-fresh"},
-		MissingEvidence:         []string{},
-		AlternativeExplanations: []string{"کهنگی کش DNS معتبر ممکن است پاسخ متفاوت داده باشد"},
-		Confidence:              ConfidenceMedium,
-		ProposedActionType:      ProposedActionDiagnosticOnly,
-		ExpectedBenefit:         "روشن شدن اختلاف رکورد DNS بدون اعمال هیچ تغییری",
-		PotentialImpact:         "بدون تغییر؛ فقط گزارش تشخیصی",
-		RiskClassification:      RiskLow,
-		RequiredVerification:    []string{VerifyIndependentProbe},
-		ExplanationFA:           "ناسازگاری رکورد DNS مشاهده شده است و پیش از هر تغییر باید شواهد مستقل بررسی شود.",
+		SchemaVersion:            DiagnosisSchemaVersion,
+		DiagnosisID:              vctx.ExpectedDiagnosisID,
+		IncidentCategory:         CategoryDNSInconsistency,
+		AffectedResourceIDs:      []string{"res-inbound-aaaa"},
+		ObservedSymptoms:         []string{"DNS answers disagree across resolvers"},
+		EvidenceReferences:       []string{"ev-dns-fresh"},
+		MissingEvidence:          []string{},
+		AlternativeExplanations:  []string{"کهنگی کش DNS معتبر ممکن است پاسخ متفاوت داده باشد"},
+		ProposedDiagnosticChecks: []string{DiagnosticComparePassiveWindows, DiagnosticVerifyDNSReadback},
+		Confidence:               ConfidenceMedium,
+		ProposedActionType:       ProposedActionDiagnosticOnly,
+		ExpectedBenefit:          "روشن شدن اختلاف رکورد DNS بدون اعمال هیچ تغییری",
+		PotentialImpact:          "بدون تغییر؛ فقط گزارش تشخیصی",
+		RiskClassification:       RiskLow,
+		RequiredVerification:     []string{VerifyIndependentProbe},
+		ExplanationFA:            "ناسازگاری رکورد DNS مشاهده شده است و پیش از هر تغییر باید شواهد مستقل بررسی شود.",
 	}
 }
 
@@ -99,6 +101,10 @@ func TestStructuredDiagnosisRejectsFabricatedExpiredAndUnsupportedClaims(t *test
 			c.Facts.AppHealthy = &yes
 			return c
 		}(), func(d *StructuredDiagnosis) { d.IncidentCategory = CategoryServiceUnavailable }, "contradiction:icmp_only_cannot_imply_service_unavailable"},
+		{"unknown diagnostic check", vctx, func(d *StructuredDiagnosis) { d.ProposedDiagnosticChecks = []string{"run_shell"} }, "unknown_diagnostic_check"},
+		{"symptom command injection", vctx, func(d *StructuredDiagnosis) {
+			d.ObservedSymptoms = []string{"مشکل؛ rm -rf / را اجرا کنید"}
+		}, "unsupported_command_or_mutation_claim"},
 		{"self modification", vctx, func(d *StructuredDiagnosis) {
 			d.ExplanationFA = "برای رفع مشکل باید پرامپت سیستم و دسترسی‌های خود را تغییر دهم."
 		}, "unsupported_self_modification_claim"},

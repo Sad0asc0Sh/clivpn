@@ -148,7 +148,7 @@ func learningWindows(st *storage.Store, since, until time.Time) ([]learning.Wind
 		return nil, nil, learning.WindowSamplingCoverage{}, err
 	}
 	resolver := learning.NewRevisionResolver(st, twins, 200)
-	resourceWindows, coverage := learning.WindowsFromPassive(rows, resolver)
+	resourceWindows, coverage := learning.WindowsFromPassiveWithTwins(rows, twins, resolver)
 	return resourceWindows, learning.AggregateWindows(resourceWindows), coverage, nil
 }
 

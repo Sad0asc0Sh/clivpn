@@ -690,10 +690,20 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 	// Operator-reviewed associations may resolve a node attribution explicitly. They
 	// are inventory evidence, never mutation authorization.
 	assocNodeByTwin := map[string]string{}
+	assocNodeByID := map[string]string{}
+	idByTwinKey := map[string]string{}
+	if existingTwins, terr := s.store.ListInboundDigitalTwins(storage.InboundTwinFilter{PanelID: panelID, IncludeStale: true}); terr == nil {
+		for _, tw := range existingTwins {
+			idByTwinKey[tw.TwinKey] = firstNonEmpty(tw.IdentityKey, storage.InboundIdentityKey(panelID, tw.InboundID))
+		}
+	}
 	if assocs, aerr := s.store.ListInventoryAssociations(); aerr == nil {
 		for _, a := range assocs {
 			if key, node := strings.TrimSpace(a.TwinKey), strings.TrimSpace(a.NodeID); key != "" && node != "" {
 				assocNodeByTwin[key] = node
+				if idKey := idByTwinKey[key]; idKey != "" {
+					assocNodeByID[idKey] = node
+				}
 			}
 		}
 	}
@@ -701,7 +711,11 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 	twins := make([]storage.InboundDigitalTwinRecord, 0, len(inbs))
 	for _, inb := range inbs {
 		nodeID, source, attribution := resolveInboundNode(inb, nodes, defaultNode, remoteNodeCount)
-		if assocNode := assocNodeByTwin[storage.InboundTwinKey(panelID, nodeID, inb.ID)]; assocNode != "" {
+		assocNode := assocNodeByTwin[storage.InboundTwinKey(panelID, nodeID, inb.ID)]
+		if assocNode == "" {
+			assocNode = assocNodeByID[storage.InboundIdentityKey(panelID, inb.ID)]
+		}
+		if assocNode != "" {
 			nodeID, source, attribution = assocNode, "operator_association", storage.NodeAttributionResolved
 		}
 		sinbs = append(sinbs, storage.Inbound{
@@ -1260,7 +1274,8 @@ func (s *SyncCoordinator) checkCertTransition(ep storage.ServiceEndpointRecord, 
 		BeforeSummaryJSON:     string(beforeJSON),
 		AfterSummaryJSON:      string(afterJSON),
 		EvidenceSource:        "service_health_tls_probe",
-		ManualChangeSuspected: true,
+		ChangeOrigin:          storage.DriftOriginRuntimeStateChange,
+		ManualChangeSuspected: false,
 		AutoReverted:          false,
 		SyncRunID:             runID,
 		ObservedAt:            now,
@@ -1353,6 +1368,7 @@ func detectInboundAndNodeDrift(
 				AfterRevision:         cur.ConfigRevision,
 				AfterSummaryJSON:      string(curSum),
 				EvidenceSource:        "xui_panel_sync",
+				ChangeOrigin:          storage.DriftOriginExternalOperator,
 				ManualChangeSuspected: true,
 				AutoReverted:          false,
 				SyncRunID:             runID,
@@ -1444,7 +1460,8 @@ func detectInboundAndNodeDrift(
 				BeforeSummaryJSON:     string(beforeJSON),
 				AfterSummaryJSON:      string(afterJSON),
 				EvidenceSource:        "node_agent_status",
-				ManualChangeSuspected: true,
+				ChangeOrigin:          storage.DriftOriginRuntimeStateChange,
+				ManualChangeSuspected: false,
 				AutoReverted:          false,
 				SyncRunID:             runID,
 				ObservedAt:            now,
@@ -1480,7 +1497,8 @@ func detectInboundAndNodeDrift(
 						BeforeSummaryJSON:     string(beforeJSON),
 						AfterSummaryJSON:      string(afterJSON),
 						EvidenceSource:        "xui_node_inventory",
-						ManualChangeSuspected: true,
+						ChangeOrigin:          storage.DriftOriginRuntimeStateChange,
+						ManualChangeSuspected: false,
 						AutoReverted:          false,
 						SyncRunID:             runID,
 						ObservedAt:            now,
@@ -1499,6 +1517,10 @@ func buildInboundDrift(runID string, prev, cur storage.InboundDigitalTwinRecord,
 	prevSum, _ := json.Marshal(redactInboundSummaryForDrift(prev))
 	curSum, _ := json.Marshal(redactInboundSummaryForDrift(cur))
 	actor, trusted, src := resolveTrustedInboundActor(store, cur.NodeID, cur.InboundID, now)
+	origin := storage.DriftOriginExternalOperator
+	if trusted {
+		origin = storage.DriftOriginCLIVPNAutomation
+	}
 	return storage.InfraDriftEventRecord{
 		DriftID:               newID("drift"),
 		EntityType:            "inbound",
@@ -1515,6 +1537,7 @@ func buildInboundDrift(runID string, prev, cur storage.InboundDigitalTwinRecord,
 		Actor:                 actor,
 		ActorTrustworthy:      trusted,
 		EvidenceSource:        firstNonEmpty(src, "xui_panel_sync_diff"),
+		ChangeOrigin:          origin,
 		ManualChangeSuspected: !trusted,
 		AutoReverted:          false,
 		SyncRunID:             runID,
@@ -1566,6 +1589,10 @@ func detectDNSDrift(
 			}
 			curSum, _ := json.Marshal(redactDNSSummaryForDrift(cur))
 			actor, trusted, src := resolveTrustedDNSActor(store, cur, now)
+			origin := storage.DriftOriginExternalOperator
+			if trusted {
+				origin = storage.DriftOriginCLIVPNAutomation
+			}
 			drifts = append(drifts, storage.InfraDriftEventRecord{
 				DriftID:               newID("drift"),
 				EntityType:            "dns_record",
@@ -1579,6 +1606,7 @@ func detectDNSDrift(
 				Actor:                 actor,
 				ActorTrustworthy:      trusted,
 				EvidenceSource:        firstNonEmpty(src, "dns_discovery_diff"),
+				ChangeOrigin:          origin,
 				ManualChangeSuspected: !trusted,
 				AutoReverted:          false,
 				SyncRunID:             runID,
@@ -1603,6 +1631,7 @@ func detectDNSDrift(
 				BeforeSummaryJSON:     string(prevSum),
 				AfterSummaryJSON:      string(curSum),
 				EvidenceSource:        "dns_discovery_diff",
+				ChangeOrigin:          storage.DriftOriginExternalOperator,
 				ManualChangeSuspected: true,
 				AutoReverted:          false,
 				SyncRunID:             runID,
@@ -1619,6 +1648,10 @@ func detectDNSDrift(
 		curSum, _ := json.Marshal(redactDNSSummaryForDrift(cur))
 		actor, trusted, src := resolveTrustedDNSActor(store, cur, now)
 		mkDrift := func(kind string, fields []string) storage.InfraDriftEventRecord {
+			origin := storage.DriftOriginExternalOperator
+			if trusted {
+				origin = storage.DriftOriginCLIVPNAutomation
+			}
 			return storage.InfraDriftEventRecord{
 				DriftID:               newID("drift"),
 				EntityType:            "dns_record",
@@ -1634,6 +1667,7 @@ func detectDNSDrift(
 				Actor:                 actor,
 				ActorTrustworthy:      trusted,
 				EvidenceSource:        firstNonEmpty(src, "dns_discovery_diff"),
+				ChangeOrigin:          origin,
 				ManualChangeSuspected: !trusted,
 				AutoReverted:          false,
 				SyncRunID:             runID,
@@ -1700,7 +1734,8 @@ func detectGraphDrift(runID string, prevEdges, nextEdges []storage.InfraDependen
 				AfterRevision:         e.VerificationStatus,
 				AfterSummaryJSON:      string(curJSON),
 				EvidenceSource:        "dependency_graph_reconcile",
-				ManualChangeSuspected: true,
+				ChangeOrigin:          storage.DriftOriginInternalReconcile,
+				ManualChangeSuspected: false,
 				AutoReverted:          false,
 				SyncRunID:             runID,
 				ObservedAt:            now,
@@ -1725,7 +1760,8 @@ func detectGraphDrift(runID string, prevEdges, nextEdges []storage.InfraDependen
 				BeforeSummaryJSON:     string(prevJSON),
 				AfterSummaryJSON:      string(curJSON),
 				EvidenceSource:        "dependency_graph_reconcile",
-				ManualChangeSuspected: true,
+				ChangeOrigin:          storage.DriftOriginInternalReconcile,
+				ManualChangeSuspected: false,
 				AutoReverted:          false,
 				SyncRunID:             runID,
 				ObservedAt:            now,
@@ -1750,7 +1786,8 @@ func detectGraphDrift(runID string, prevEdges, nextEdges []storage.InfraDependen
 			BeforeRevision:        prev.VerificationStatus,
 			BeforeSummaryJSON:     string(prevJSON),
 			EvidenceSource:        "dependency_graph_reconcile",
-			ManualChangeSuspected: true,
+			ChangeOrigin:          storage.DriftOriginInternalReconcile,
+			ManualChangeSuspected: false,
 			AutoReverted:          false,
 			SyncRunID:             runID,
 			ObservedAt:            now,

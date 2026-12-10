@@ -118,7 +118,7 @@ type PurposeEntry struct {
 }
 
 type PurposeGroups struct {
-	Speed, Gaming []PurposeEntry
+	Speed, Gaming, Unknown []PurposeEntry
 }
 
 // PurposePolicy is for shadow review only, not production promotion.
@@ -205,13 +205,14 @@ func PreviewPurposeGroups(code string, observations []PurposeObservation, p Purp
 	}
 	sort.SliceStable(speed, func(i, j int) bool { return less(speed[i], speed[j]) })
 	sort.SliceStable(gaming, func(i, j int) bool { return less(gaming[i], gaming[j]) })
-	return finalizePurposeGroups(code, speed, gaming)
+	return finalizePurposeGroups(code, speed, gaming, nil)
 }
 
 // PurposeEvidence extends offline Speed/Gaming previewing to typed active
 // benchmark evidence with explicit Metric presence states, freshness, source
 // isolation, and endpoint identity.
 type PurposeEvidence struct {
+	Objective          Purpose `json:"objective,omitempty"`
 	ID                 string
 	Title              string
 	ISPCode            string
@@ -272,9 +273,12 @@ func PreviewPurposeEvidence(code string, items []PurposeEvidence, p PurposeEvide
 	}
 	mixedGamingEndpoints := targetEP == "" && len(gamingEndpoints) > 1
 
-	var speed, gaming []purposeRank
+	var speed, gaming, unknown []purposeRank
 	for _, it := range items {
-		purpose := PurposeFromTitle(it.Title)
+		purpose := it.Objective
+		if purpose == "" {
+			purpose = PurposeFromTitle(it.Title)
+		}
 		e := PurposeEntry{ID: it.ID, Title: it.Title, DisplayTitle: it.Title, Purpose: purpose}
 		switch {
 		case !validISPCode(code) || !validPolicy:
@@ -351,9 +355,12 @@ func PreviewPurposeEvidence(code string, items []PurposeEvidence, p PurposeEvide
 			obs.LossRate = math.Inf(1) // never coerce unsupported loss into 0 for tie-breaking
 		}
 		r := purposeRank{e, obs}
-		if purpose == Gaming {
+		switch purpose {
+		case Gaming:
 			gaming = append(gaming, r)
-		} else {
+		case Unknown:
+			unknown = append(unknown, r)
+		default:
 			speed = append(speed, r)
 		}
 	}
@@ -379,10 +386,10 @@ func PreviewPurposeEvidence(code string, items []PurposeEvidence, p PurposeEvide
 	}
 	sort.SliceStable(speed, func(i, j int) bool { return less(speed[i], speed[j]) })
 	sort.SliceStable(gaming, func(i, j int) bool { return less(gaming[i], gaming[j]) })
-	return finalizePurposeGroups(code, speed, gaming)
+	return finalizePurposeGroups(code, speed, gaming, unknown)
 }
 
-func finalizePurposeGroups(code string, speed, gaming []purposeRank) PurposeGroups {
+func finalizePurposeGroups(code string, speed, gaming, unknown []purposeRank) PurposeGroups {
 	var out PurposeGroups
 	for _, r := range speed {
 		out.Speed = append(out.Speed, r.entry)
@@ -396,6 +403,11 @@ func finalizePurposeGroups(code string, speed, gaming []purposeRank) PurposeGrou
 			}
 		}
 		out.Gaming = append(out.Gaming, e)
+	}
+	// Unknown objectives are preserved verbatim: never ranked, never relabeled,
+	// and never coerced into Speed.
+	for _, r := range unknown {
+		out.Unknown = append(out.Unknown, r.entry)
 	}
 	return out
 }

@@ -42,7 +42,7 @@ func aiAnalyze(out io.Writer, cfgPath string, demo bool) error {
 	defer rt.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	res := rt.Advisor.AnalyzeOrFallback(ctx, automation.BuildAIInput(store, time.Hour, cfg.Objective()))
+	res := rt.Advisor.AnalyzeOrFallback(ctx, automation.BuildAIInputWithPolicy(store, cfg, time.Hour, cfg.Objective()))
 	fmt.Fprintln(out, tui.Bold+"AI Route & Anti-DPI Analysis"+tui.Reset)
 	if res.Source != "ai" {
 		fmt.Fprintf(out, "(source=%s reason=%s advisory_only=%v can_authorize_mutation=%v)\n",

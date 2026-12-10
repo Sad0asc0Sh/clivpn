@@ -285,7 +285,7 @@ func migrateInfraInventory(db *sql.DB) error {
 			transport_mode TEXT NOT NULL DEFAULT '',
 			service_name TEXT NOT NULL DEFAULT '',
 			sniffing_enabled INTEGER NOT NULL DEFAULT 0,
-			objective_class TEXT NOT NULL DEFAULT 'speed',
+			objective_class TEXT NOT NULL DEFAULT 'unknown',
 			config_revision TEXT NOT NULL DEFAULT '',
 			revision_number INTEGER NOT NULL DEFAULT 1,
 			present_upstream INTEGER NOT NULL DEFAULT 1,

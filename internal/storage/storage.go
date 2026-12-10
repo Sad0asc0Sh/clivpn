@@ -50,6 +50,12 @@ type Bucket struct {
 	UpRetransPkts       int       `json:"up_retrans_pkts,omitempty"`
 	UpThrottledFlows    int       `json:"up_throttled_flows,omitempty"`
 	UpGoodputKBps       float64   `json:"up_goodput_kbps,omitempty"`
+	UDPAttempts         int       `json:"udp_attempts,omitempty"`
+	UDPOK               int       `json:"udp_ok,omitempty"`
+	UDPEarlyDrops       int       `json:"udp_early_drops,omitempty"`
+	QUICInitialPkts     int       `json:"quic_initial_pkts,omitempty"`
+	GoodputSamples      int       `json:"goodput_samples,omitempty"`
+	UpGoodputSamples    int       `json:"up_goodput_samples,omitempty"`
 }
 
 // ProbeEvent mirrors collector.ProbeEvent for ingestion/storage.
@@ -248,6 +254,12 @@ func migrate(db *sql.DB) error {
 	}
 	if err := ensureColumns(db, "route_metrics_5m", []colDef{
 		{name: "attribution", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "udp_attempts", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "udp_ok", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "udp_early_drops", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "quic_initial_pkts", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "goodput_samples", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "up_goodput_samples", ddl: "INTEGER NOT NULL DEFAULT 0"},
 	}); err != nil {
 		return err
 	}
@@ -297,6 +309,9 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	if err := migrateV110(db); err != nil {
+		return err
+	}
+	if err := migrateReliability(db); err != nil {
 		return err
 	}
 	return migrateHeartbeatReconciliation(db)
@@ -445,6 +460,7 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 		var oldSec, oldAttribution string
 		var a, ok, f, e, oldData, oldRetrans, oldActive, oldThrottled int
 		var oldUpData, oldUpRetrans, oldUpThrottled int
+		var oldUDPAtt, oldUDPOK, oldUDPEarly, oldQUICInit, oldGPSamples, oldUpGPSamples int
 		var oldPeak int = -1
 		var oldGoodput, oldUpGoodput float64
 		err := tx.QueryRow(`SELECT attempts, handshake_ok, handshake_fail, early_drops, rtt_samples,
@@ -452,13 +468,16 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			COALESCE(security,''), COALESCE(data_pkts,0), COALESCE(retrans_pkts,0),
 			COALESCE(active_flows,0), COALESCE(throttled_flows,0), COALESCE(goodput_kbps,0),
 			COALESCE(up_data_pkts,0), COALESCE(up_retrans_pkts,0),
-			COALESCE(up_throttled_flows,0), COALESCE(up_goodput_kbps,0), COALESCE(attribution,'')
+			COALESCE(up_throttled_flows,0), COALESCE(up_goodput_kbps,0), COALESCE(attribution,''),
+			COALESCE(udp_attempts,0), COALESCE(udp_ok,0), COALESCE(udp_early_drops,0),
+			COALESCE(quic_initial_pkts,0), COALESCE(goodput_samples,0), COALESCE(up_goodput_samples,0)
 			FROM route_metrics_5m WHERE window_start=? AND node_id=? AND inbound_id=? AND port=?
 			AND protocol=? AND transport=? AND asn=? AND isp=? AND province=?`,
 			w, b.NodeID, b.InboundID, b.Port, b.Protocol, b.Transport, b.ASN, b.ISP, b.Province).
 			Scan(&a, &ok, &f, &e, &existing, &existingHS, &existingDur, &oldPeak,
 				&oldSec, &oldData, &oldRetrans, &oldActive, &oldThrottled, &oldGoodput,
-				&oldUpData, &oldUpRetrans, &oldUpThrottled, &oldUpGoodput, &oldAttribution)
+				&oldUpData, &oldUpRetrans, &oldUpThrottled, &oldUpGoodput, &oldAttribution,
+				&oldUDPAtt, &oldUDPOK, &oldUDPEarly, &oldQUICInit, &oldGPSamples, &oldUpGPSamples)
 		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
@@ -517,6 +536,14 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 		if b.Security != "" {
 			sec = b.Security
 		}
+		gpSamples := b.GoodputSamples
+		if gpSamples == 0 && b.GoodputKBps > 0 {
+			gpSamples = 1
+		}
+		upGPSamples := b.UpGoodputSamples
+		if upGPSamples == 0 && b.UpGoodputKBps > 0 {
+			upGPSamples = 1
+		}
 		goodput := weightedGoodput(oldGoodput, b.GoodputKBps, oldActive, b.ActiveFlows)
 		upGoodput := weightedGoodput(oldUpGoodput, b.UpGoodputKBps, oldActive, b.ActiveFlows)
 		_, err = tx.Exec(`INSERT INTO route_metrics_5m
@@ -524,8 +551,9 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			 attempts,handshake_ok,handshake_fail,early_drops,rtt_samples,rtt_p50,rtt_p95,
 			 handshake_samples,handshake_p50,handshake_p95,session_durations,peak_concurrent_conns,
 			 security,data_pkts,retrans_pkts,active_flows,throttled_flows,goodput_kbps,
-			 up_data_pkts,up_retrans_pkts,up_throttled_flows,up_goodput_kbps,attribution)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			 up_data_pkts,up_retrans_pkts,up_throttled_flows,up_goodput_kbps,attribution,
+			 udp_attempts,udp_ok,udp_early_drops,quic_initial_pkts,goodput_samples,up_goodput_samples)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT DO UPDATE SET
 			 attempts=excluded.attempts, handshake_ok=excluded.handshake_ok,
 			 handshake_fail=excluded.handshake_fail, early_drops=excluded.early_drops,
@@ -537,7 +565,10 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			 throttled_flows=excluded.throttled_flows, goodput_kbps=excluded.goodput_kbps,
 			 up_data_pkts=excluded.up_data_pkts, up_retrans_pkts=excluded.up_retrans_pkts,
 			 up_throttled_flows=excluded.up_throttled_flows, up_goodput_kbps=excluded.up_goodput_kbps,
-			 attribution=excluded.attribution`,
+			 attribution=excluded.attribution,
+			 udp_attempts=excluded.udp_attempts, udp_ok=excluded.udp_ok, udp_early_drops=excluded.udp_early_drops,
+			 quic_initial_pkts=excluded.quic_initial_pkts,
+			 goodput_samples=excluded.goodput_samples, up_goodput_samples=excluded.up_goodput_samples`,
 			w, b.NodeID, b.InboundID, b.Port, b.Protocol, b.Transport, b.ASN, b.ISP, b.Province,
 			a+b.Attempts, ok+b.OK, f+b.Fail, e+b.EarlyDrops, string(sb),
 			stats.Percentile(samples, 50), stats.Percentile(samples, 95),
@@ -546,7 +577,9 @@ func (s *Store) MergeBuckets(buckets []Bucket) error {
 			sec, oldData+b.DataPkts, oldRetrans+b.RetransPkts,
 			oldActive+b.ActiveFlows, oldThrottled+b.ThrottledFlows, goodput,
 			oldUpData+b.UpDataPkts, oldUpRetrans+b.UpRetransPkts,
-			oldUpThrottled+b.UpThrottledFlows, upGoodput, mergeAttribution(oldAttribution, b.Attribution))
+			oldUpThrottled+b.UpThrottledFlows, upGoodput, mergeAttribution(oldAttribution, b.Attribution),
+			oldUDPAtt+b.UDPAttempts, oldUDPOK+b.UDPOK, oldUDPEarly+b.UDPEarlyDrops, oldQUICInit+b.QUICInitialPkts,
+			oldGPSamples+gpSamples, oldUpGPSamples+upGPSamples)
 		if err != nil {
 			return err
 		}
@@ -877,6 +910,13 @@ type Cell struct {
 	UpRetransPkts    int
 	UpThrottledFlows int
 	UpGoodputKBps    float64
+	UDPAttempts      int
+	UDPOK            int
+	UDPEarlyDrops    int
+	QUICInitialPkts  int
+	GoodputSamples   int
+	UpGoodputSamples int
+	RTTSampleCount   int
 }
 
 func weightedGoodput(oldVal, newVal float64, oldFlows, newFlows int) float64 {
@@ -912,7 +952,9 @@ func (s *Store) cellsRange(fromUnix, toUnix int64) ([]Cell, error) {
 	q := `SELECT asn,isp,province,node_id,inbound_id,protocol,transport,COALESCE(security,''),COALESCE(attribution,''),
 		attempts,handshake_ok,early_drops,rtt_samples,
 		COALESCE(data_pkts,0),COALESCE(retrans_pkts,0),COALESCE(active_flows,0),COALESCE(throttled_flows,0),COALESCE(goodput_kbps,0),
-		COALESCE(up_data_pkts,0),COALESCE(up_retrans_pkts,0),COALESCE(up_throttled_flows,0),COALESCE(up_goodput_kbps,0)
+		COALESCE(up_data_pkts,0),COALESCE(up_retrans_pkts,0),COALESCE(up_throttled_flows,0),COALESCE(up_goodput_kbps,0),
+		COALESCE(udp_attempts,0),COALESCE(udp_ok,0),COALESCE(udp_early_drops,0),COALESCE(quic_initial_pkts,0),
+		COALESCE(goodput_samples,0),COALESCE(up_goodput_samples,0)
 		FROM route_metrics_5m WHERE window_start>=?`
 	args := []any{fromUnix}
 	if toUnix >= 0 {
@@ -938,7 +980,9 @@ func (s *Store) cellsRange(fromUnix, toUnix int64) ([]Cell, error) {
 		if err := rows.Scan(&c.ASN, &c.ISP, &c.Province, &c.NodeID, &c.InboundID, &c.Protocol, &c.Transport, &c.Security, &c.Attribution,
 			&c.Attempts, &c.OK, &c.EarlyDrops, &samplesJSON,
 			&c.DataPkts, &c.RetransPkts, &c.ActiveFlows, &c.ThrottledFlows, &c.GoodputKBps,
-			&c.UpDataPkts, &c.UpRetransPkts, &c.UpThrottledFlows, &c.UpGoodputKBps); err != nil {
+			&c.UpDataPkts, &c.UpRetransPkts, &c.UpThrottledFlows, &c.UpGoodputKBps,
+			&c.UDPAttempts, &c.UDPOK, &c.UDPEarlyDrops, &c.QUICInitialPkts,
+			&c.GoodputSamples, &c.UpGoodputSamples); err != nil {
 			return nil, err
 		}
 		key := fmt.Sprintf("%s|%s|%s|%d|%s|%s", c.ISP, c.Province, c.NodeID, c.InboundID, c.Protocol, c.Transport)
@@ -968,6 +1012,20 @@ func (s *Store) cellsRange(fromUnix, toUnix int64) ([]Cell, error) {
 		a.cell.UpDataPkts += c.UpDataPkts
 		a.cell.UpRetransPkts += c.UpRetransPkts
 		a.cell.UpThrottledFlows += c.UpThrottledFlows
+		a.cell.UDPAttempts += c.UDPAttempts
+		a.cell.UDPOK += c.UDPOK
+		a.cell.UDPEarlyDrops += c.UDPEarlyDrops
+		a.cell.QUICInitialPkts += c.QUICInitialPkts
+		gpCnt := c.GoodputSamples
+		if gpCnt == 0 && c.GoodputKBps > 0 {
+			gpCnt = 1
+		}
+		a.cell.GoodputSamples += gpCnt
+		upGPCnt := c.UpGoodputSamples
+		if upGPCnt == 0 && c.UpGoodputKBps > 0 {
+			upGPCnt = 1
+		}
+		a.cell.UpGoodputSamples += upGPCnt
 		if c.GoodputKBps > 0 {
 			a.goodputs = append(a.goodputs, c.GoodputKBps)
 		}
@@ -985,6 +1043,7 @@ func (s *Store) cellsRange(fromUnix, toUnix int64) ([]Cell, error) {
 	out := make([]Cell, 0, len(order))
 	for _, k := range order {
 		a := m[k]
+		a.cell.RTTSampleCount = len(a.samples)
 		a.cell.P50 = stats.Percentile(a.samples, 50)
 		a.cell.P95 = stats.Percentile(a.samples, 95)
 		a.cell.GoodputKBps = stats.Percentile(a.goodputs, 50)
@@ -1241,6 +1300,13 @@ type RouteWindow struct {
 	UpRetransPkts    int
 	UpThrottledFlows int
 	UpGoodputKBps    float64
+	UDPAttempts      int
+	UDPOK            int
+	UDPEarlyDrops    int
+	QUICInitialPkts  int
+	GoodputSamples   int
+	UpGoodputSamples int
+	RTTSampleCount   int
 }
 
 func (s *Store) scanRouteWindows(rows *sql.Rows) ([]RouteWindow, error) {

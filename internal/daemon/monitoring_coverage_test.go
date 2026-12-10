@@ -114,3 +114,18 @@ func TestAssignmentsForNeverSendsUnresolvedToRemoteNode(t *testing.T) {
 		}
 	}
 }
+
+func TestMetasForPreservesRemoteNodeIDOnUnavailableAndStale(t *testing.T) {
+	inbs := []storage.Inbound{
+		{ID: 3, NodeID: "node-2", Port: 1003, Protocol: "vless"},
+		{ID: 5, NodeID: "node-3", Port: 1005, Protocol: "trojan"},
+	}
+	stale := map[string]bool{"node-3|5": true}
+	_, cov := metasFor(inbs, "master", stale)
+	if cov.Unavailable != 1 || cov.Stale != 1 {
+		t.Fatalf("unexpected coverage: %+v", cov)
+	}
+	if len(cov.Resources) != 2 || cov.Resources[0].NodeID != "node-2" || cov.Resources[1].NodeID != "node-3" {
+		t.Fatalf("unavailable/stale resources must keep their own NodeID instead of local nodeID: %+v", cov.Resources)
+	}
+}

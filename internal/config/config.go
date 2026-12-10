@@ -88,6 +88,10 @@ type AIConfig struct {
 	MaxRequestsPerDay int `yaml:"max_requests_per_day"`
 	// MaxIncidentReportsPerEpisode bounds automatic incident briefs per episode per day (default 3).
 	MaxIncidentReportsPerEpisode int `yaml:"max_incident_reports_per_episode"`
+	// AutoSupervise enables event-driven structured supervision during automation
+	// cycles. It is advisory-only and off by default; enabling it never grants the
+	// AI authority to mutate anything.
+	AutoSupervise bool `yaml:"auto_supervise,omitempty"`
 }
 
 // ResolveAPIKey resolves the AI provider API key using precedence: env > file > inline api_key.

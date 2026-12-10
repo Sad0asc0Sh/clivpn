@@ -41,7 +41,13 @@ func (a *Advisor) Supervise(ctx context.Context, in Input, vctx DiagnosisValidat
 	if kind == "" {
 		kind = RequestKindIncidentReport
 	}
-	if err := a.reserve(kind, ""); err != nil {
+	// The diagnosis identity is the episode key: without it the per-episode
+	// budget can never be enforced and retries become unbounded.
+	episodeKey := ""
+	if clean.Supervision != nil && clean.Supervision.Request != nil {
+		episodeKey = strings.TrimSpace(clean.Supervision.Request.DiagnosisID)
+	}
+	if err := a.reserve(kind, episodeKey); err != nil {
 		if errors.Is(err, ErrBudgetExhausted) {
 			out.FallbackReason = FallbackBudgetExhausted
 		} else {

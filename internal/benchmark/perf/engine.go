@@ -147,6 +147,11 @@ func makeMeasuredScalar(name, source, unit, scope string, val float64, samples i
 
 func summarizeDistribution(vals []float64, name, source, unit, scope string, ts time.Time, fresh bool, quality, def, missingReason string, allowZero bool) MetricEnvelope {
 	if len(vals) == 0 {
+		// Absence of a metric inside fresh telemetry is MISSING, never STALE and never zero.
+		// STALE is reserved for telemetry that exists but exceeded its freshness window.
+		if fresh || ts.IsZero() {
+			return makeMissing(name, source, unit, scope, missingReason, time.Time{})
+		}
 		return makeMissing(name, source, unit, scope, missingReason, ts)
 	}
 	clean := make([]float64, 0, len(vals))
@@ -402,7 +407,7 @@ func BuildClusterPerformanceReport(store *storage.Store, opts Options, now time.
 			nc = buildNodeCapacityView(storage.Node{ID: tw.NodeID}, opts, now)
 		}
 		probeView := correlateServiceProbe(tw, eps, edges, probes, opts, now)
-		inbRep := buildInboundQualityReport(tw, nc, probeView, aggReport.Aggregates, resultsByKey, rawResults, passiveRows, opts, now)
+		inbRep := buildInboundQualityReport(tw, nc, capByNode, probeView, aggReport.Aggregates, resultsByKey, rawResults, passiveRows, opts, now)
 		rep.InboundReports = append(rep.InboundReports, inbRep)
 	}
 
@@ -438,6 +443,7 @@ func buildNodeCapacityView(n storage.Node, opts Options, now time.Time) NodeCapa
 		view.SocketsInUse = makeMissing("sockets_in_use", src, "count", scope, reason, ts)
 		view.ConcurrentFlows = makeMissing("concurrent_flows", src, "count", scope, reason, ts)
 		view.AvailableCapacity = makeMissing("available_capacity", src, "fraction", scope, reason, ts)
+		view.MetricFreshness = capacityMetricFreshnessMap(view)
 		return view
 	}
 
@@ -452,6 +458,7 @@ func buildNodeCapacityView(n storage.Node, opts Options, now time.Time) NodeCapa
 		view.SocketsInUse = makeUnsupported("sockets_in_use", src, "count", scope, reason, ts)
 		view.ConcurrentFlows = makeUnsupported("concurrent_flows", src, "count", scope, reason, ts)
 		view.AvailableCapacity = makeUnsupported("available_capacity", src, "fraction", scope, reason, ts)
+		view.MetricFreshness = capacityMetricFreshnessMap(view)
 		return view
 	}
 
@@ -528,7 +535,43 @@ func buildNodeCapacityView(n storage.Node, opts Options, now time.Time) NodeCapa
 	} else {
 		view.AvailableCapacity = makeMissing("available_capacity", src, "fraction", scope, firstNonEmpty(pr.HeadroomReason, "host_headroom_unavailable"), ts)
 	}
+	view.MetricFreshness = capacityMetricFreshnessMap(view)
 	return view
+}
+
+func metricEnvelopeFreshnessLabel(e MetricEnvelope) string {
+	switch e.State {
+	case StateMeasured:
+		if e.Fresh {
+			return "fresh"
+		}
+		return "stale"
+	case StateStale:
+		return "stale"
+	case StateUnsupported:
+		return "unsupported"
+	case StateInvalid:
+		return "invalid"
+	default:
+		if !e.Timestamp.IsZero() && !e.Fresh {
+			return "stale"
+		}
+		return "missing"
+	}
+}
+
+func capacityMetricFreshnessMap(v NodeCapacityView) map[string]string {
+	return map[string]string{
+		"cpu_utilization":    metricEnvelopeFreshnessLabel(v.CPUUtilization),
+		"cpu_steal":          metricEnvelopeFreshnessLabel(v.CPUSteal),
+		"memory_pressure":    metricEnvelopeFreshnessLabel(v.MemoryPressure),
+		"network_util":       metricEnvelopeFreshnessLabel(v.NetworkUtilization),
+		"network_throughput": metricEnvelopeFreshnessLabel(v.NetworkThroughputMbps),
+		"fd_pressure":        metricEnvelopeFreshnessLabel(v.SocketFDPressure),
+		"sockets_in_use":     metricEnvelopeFreshnessLabel(v.SocketsInUse),
+		"concurrent_flows":   metricEnvelopeFreshnessLabel(v.ConcurrentFlows),
+		"available_capacity": metricEnvelopeFreshnessLabel(v.AvailableCapacity),
+	}
 }
 
 func correlateServiceProbe(tw storage.InboundDigitalTwinRecord, eps []storage.ServiceEndpointRecord, edges []storage.InfraDependencyEdgeRecord, probes []storage.ServiceProbeSample, opts Options, now time.Time) ServiceProbeSummaryView {
@@ -721,6 +764,7 @@ func summarizeAgentHealth(agents []storage.BenchmarkAgent, jobs []storage.Benchm
 func buildInboundQualityReport(
 	tw storage.InboundDigitalTwinRecord,
 	nc NodeCapacityView,
+	capByNode map[string]NodeCapacityView,
 	probe ServiceProbeSummaryView,
 	aggs []aggregate.Aggregate,
 	resultsByKey map[string][]storage.BenchmarkResultRecord,
@@ -730,12 +774,25 @@ func buildInboundQualityReport(
 	now time.Time,
 ) InboundQualityReport {
 	obj := strings.ToLower(strings.TrimSpace(tw.ObjectiveClass))
-	if obj != string(optimizer.Gaming) {
-		obj = string(optimizer.Speed)
+	switch obj {
+	case string(optimizer.Speed), string(optimizer.Gaming), "balanced":
+	default:
+		obj = "unknown"
+	}
+	nodeAttr := strings.TrimSpace(tw.NodeAttribution)
+	if nodeAttr == "" {
+		if storage.IsUnresolvedTwin(tw) {
+			nodeAttr = storage.NodeAttributionUnresolved
+		} else {
+			nodeAttr = storage.NodeAttributionResolved
+		}
 	}
 	rep := InboundQualityReport{
 		TwinKey:                tw.TwinKey,
 		NodeID:                 tw.NodeID,
+		NodeAttribution:        nodeAttr,
+		NodeAttributionSource:  strings.TrimSpace(tw.NodeAttributionSource),
+		OwnershipVerified:      storage.CanMutateAttribution(tw),
 		InboundID:              tw.InboundID,
 		DisplayName:            firstNonEmpty(tw.DisplayName, fmt.Sprintf("%s#%d", tw.NodeID, tw.InboundID)),
 		OriginalRemark:         tw.OriginalRemark,
@@ -798,12 +855,22 @@ func buildInboundQualityReport(
 		rep.Caveats = append(rep.Caveats, fmt.Sprintf("%d invalid/flagged/invalidated benchmark submission(s) isolated prior to aggregation", excludedInvalid))
 	}
 
-	// 2. Collect strictly passive collector windows for (NodeID, InboundID) grouped by canonical ISP family.
+	// 2. Collect strictly passive collector windows preserving unresolved twin observations
+	// without inventing remote node ownership.
 	passiveByISPMap := map[string][]storage.PassiveRouteWindow{}
 	var allInboundPassive []storage.PassiveRouteWindow
+	collectorNodeSet := map[string]bool{}
+	hasUnattributed := false
 	for _, w := range passiveRows {
-		if w.NodeID != tw.NodeID || w.InboundID != tw.InboundID {
+		matched, prov := storage.MatchTwinToPassiveWindow(tw, w)
+		if !matched {
 			continue
+		}
+		if prov == storage.ObsProvenanceObservedLocalUnattributed {
+			hasUnattributed = true
+		}
+		if nid := strings.TrimSpace(w.NodeID); nid != "" {
+			collectorNodeSet[nid] = true
 		}
 		allInboundPassive = append(allInboundPassive, w)
 		ispFam := benchmark.ResolveISPFamily(w.ASN, w.ISP, w.ISP)
@@ -812,6 +879,33 @@ func buildInboundQualityReport(
 		}
 		passiveByISPMap[ispFam] = append(passiveByISPMap[ispFam], w)
 	}
+	collectorNodes := make([]string, 0, len(collectorNodeSet))
+	for nid := range collectorNodeSet {
+		collectorNodes = append(collectorNodes, nid)
+	}
+	sort.Strings(collectorNodes)
+	if len(allInboundPassive) > 0 {
+		if hasUnattributed || storage.IsUnresolvedTwin(tw) {
+			rep.ObservationProvenance = storage.ObsProvenanceObservedLocalUnattributed
+			if len(collectorNodes) > 0 {
+				rep.ObservedCollectorNodeID = strings.Join(collectorNodes, ",")
+				if obsCap, ok := capByNode[collectorNodes[0]]; ok && len(collectorNodes) == 1 {
+					obsCopy := obsCap
+					rep.ObservedCollectorCapacity = &obsCopy
+					if obsCap.Overloaded && !rep.ServerOverloadDetected {
+						rep.ServerOverloadDetected = true
+						rep.OverloadReasons = append(rep.OverloadReasons, obsCap.OverloadReasons...)
+					}
+				}
+			}
+			rep.Caveats = append(rep.Caveats, "observed_on_local_collector_ownership_unresolved")
+		} else {
+			rep.ObservationProvenance = storage.ObsProvenanceMeasuredAttributed
+		}
+	} else {
+		rep.ObservationProvenance = storage.ObsProvenanceUnmatched
+	}
+
 	for ispFam, rows := range passiveByISPMap {
 		pv := buildPassiveISPView(tw, ispFam, rows, opts, now)
 		rep.PassiveISPs = append(rep.PassiveISPs, pv)
@@ -823,10 +917,18 @@ func buildInboundQualityReport(
 	}
 
 	// 3. Evaluate Speed vs Gaming objective without manufacturing fake numbers or geographic RTT bias.
-	rep.Objective = evaluateInboundObjective(tw, rep.ActiveISPs, rep.PassiveOverall, nc, opts)
+	effCap := nc
+	if rep.ObservedCollectorCapacity != nil && rep.ObservedCollectorCapacity.Overloaded {
+		effCap = *rep.ObservedCollectorCapacity
+	}
+	rep.Objective = evaluateInboundObjective(tw, rep.ActiveISPs, rep.PassiveOverall, effCap, opts)
 
-	if nc.Overloaded {
-		rep.Caveats = append(rep.Caveats, "simultaneous server resource pressure detected ("+strings.Join(nc.OverloadReasons, "; ")+"); do not misattribute host overload to ISP throttling")
+	if rep.ServerOverloadDetected {
+		rep.Caveats = append(rep.Caveats, "simultaneous server resource pressure detected ("+strings.Join(rep.OverloadReasons, "; ")+"); do not misattribute host overload to ISP throttling")
+	}
+	if rep.PassiveOverall != nil && rep.PassiveOverall.EarlyDropRate.State == StateMeasured &&
+		rep.PassiveOverall.EarlyDropRate.Value != nil && *rep.PassiveOverall.EarlyDropRate.Value >= 0.15 {
+		rep.Caveats = append(rep.Caveats, fmt.Sprintf("elevated_early_disconnects (%.1f%%)", *rep.PassiveOverall.EarlyDropRate.Value*100))
 	}
 	if probe.TLSHealth.State == StateMeasured && probe.TLSHealth.Value != nil && *probe.TLSHealth.Value < 1.0 {
 		rep.Caveats = append(rep.Caveats, "tls_health_degraded")
@@ -933,13 +1035,20 @@ func buildPassiveISPView(tw storage.InboundDigitalTwinRecord, ispFam string, row
 		ISPFamily:          ispFam,
 		ISPCode:            benchmark.ISPCodeForFamily(ispFam),
 		WindowCount:        len(rows),
+		ThroughputKind:     "observed_passive_demand",
+		MaxSpeedClaimed:    false,
+		TCPScopeOnly:       true,
 		ObservedDemandNote: "passive_goodput_reflects_user_demand_and_path_conditions_not_max_server_capacity",
 	}
 
 	var latest time.Time
 	asnSet := map[uint]bool{}
+	collectorNodeSet := map[string]bool{}
+	hasUnattributed := false
 	var (
 		totAtt, totOK, totFail, totEarly int
+		totUDPAtt, totUDPOK, totUDPEarly int
+		totQUICInitial                   int
 		downPkts, downRetrans            int
 		upPkts, upRetrans                int
 		activeFlows                      int
@@ -957,6 +1066,12 @@ func buildPassiveISPView(tw storage.InboundDigitalTwinRecord, ispFam string, row
 		}
 		if w.WindowStart.After(latest) {
 			latest = w.WindowStart
+		}
+		if nid := strings.TrimSpace(w.NodeID); nid != "" {
+			collectorNodeSet[nid] = true
+		}
+		if w.Attribution == "unresolved_attribution" || w.Attribution == "mixed" || storage.IsUnresolvedTwin(tw) {
+			hasUnattributed = true
 		}
 		if w.ASN != 0 {
 			asnSet[w.ASN] = true
@@ -982,17 +1097,21 @@ func buildPassiveISPView(tw storage.InboundDigitalTwinRecord, ispFam string, row
 		totOK += w.OK
 		totFail += w.HandshakeFail
 		totEarly += w.EarlyDrops
+		totUDPAtt += w.UDPAttempts
+		totUDPOK += w.UDPOK
+		totUDPEarly += w.UDPEarlyDrops
+		totQUICInitial += w.QUICInitialPkts
 		downPkts += w.DataPkts
 		downRetrans += w.RetransPkts
 		upPkts += w.UpDataPkts
 		upRetrans += w.UpRetransPkts
 		activeFlows += w.ActiveFlows
 
-		if w.GoodputKBps > 0 {
+		if w.GoodputKBps > 0 && (w.GoodputSamples > 0 || w.ActiveFlows > 0 || w.GoodputSamples == 0) {
 			// collector GoodputKBps = KiB/s -> Mbit/s
 			dlMbpsVals = append(dlMbpsVals, w.GoodputKBps*1024.0*8.0/1e6)
 		}
-		if w.UpGoodputKBps > 0 {
+		if w.UpGoodputKBps > 0 && (w.UpGoodputSamples > 0 || w.ActiveFlows > 0 || w.UpGoodputSamples == 0) {
 			ulMbpsVals = append(ulMbpsVals, w.UpGoodputKBps*1024.0*8.0/1e6)
 		}
 		if w.PeakConcurrentConns >= 0 {
@@ -1006,6 +1125,19 @@ func buildPassiveISPView(tw storage.InboundDigitalTwinRecord, ispFam string, row
 		view.ASNs = append(view.ASNs, a)
 	}
 	sort.Slice(view.ASNs, func(i, j int) bool { return view.ASNs[i] < view.ASNs[j] })
+	for nid := range collectorNodeSet {
+		view.ObservedCollectorNodes = append(view.ObservedCollectorNodes, nid)
+	}
+	sort.Strings(view.ObservedCollectorNodes)
+	if len(rows) > 0 {
+		if hasUnattributed {
+			view.ObservationProvenance = storage.ObsProvenanceObservedLocalUnattributed
+		} else {
+			view.ObservationProvenance = storage.ObsProvenanceMeasuredAttributed
+		}
+	} else {
+		view.ObservationProvenance = storage.ObsProvenanceUnmatched
+	}
 
 	view.LastWindowAt = latest
 	view.Attempts = totAtt
@@ -1070,15 +1202,39 @@ func buildPassiveISPView(tw storage.InboundDigitalTwinRecord, ispFam string, row
 	view.JitterIPDV = makeUnsupported("jitter_ipdv", src, "ms", scope, "passive_bucket_aggregates_heterogeneous_flows_p95_minus_p50_disallowed", latest)
 	view.PacketLossRate = makeUnsupported("packet_loss_rate", src, "fraction", scope, "passive_collector_tracks_tcp_retransmissions_not_l3_packet_loss", latest)
 
+	udpOnly := isUDPOnlyPassiveCohort(tw, rows, totUDPAtt, totQUICInitial, downPkts, upPkts)
 	if downPkts > 0 {
-		view.DLRetransmissionRate = makeMeasuredScalar("passive_dl_retransmission_rate", src, "fraction", scope, float64(downRetrans)/float64(downPkts), downPkts, latest, fresh, qual, "downlink_retrans_pkts/data_pkts")
+		view.DLRetransmissionRate = makeMeasuredScalar("passive_dl_retransmission_rate", src, "fraction", scope, float64(downRetrans)/float64(downPkts), downPkts, latest, fresh, qual, "tcp_downlink_retrans_pkts/data_pkts")
+	} else if udpOnly {
+		view.DLRetransmissionRate = makeUnsupported("passive_dl_retransmission_rate", src, "fraction", scope, "tcp_retransmission_not_applicable_to_udp_flows", latest)
 	} else {
 		view.DLRetransmissionRate = makeMissing("passive_dl_retransmission_rate", src, "fraction", scope, "no_downlink_data_packets", latest)
 	}
 	if upPkts > 0 {
-		view.ULRetransmissionRate = makeMeasuredScalar("passive_ul_retransmission_rate", src, "fraction", scope, float64(upRetrans)/float64(upPkts), upPkts, latest, fresh, qual, "uplink_retrans_pkts/data_pkts")
+		view.ULRetransmissionRate = makeMeasuredScalar("passive_ul_retransmission_rate", src, "fraction", scope, float64(upRetrans)/float64(upPkts), upPkts, latest, fresh, qual, "tcp_uplink_retrans_pkts/data_pkts")
+	} else if udpOnly {
+		view.ULRetransmissionRate = makeUnsupported("passive_ul_retransmission_rate", src, "fraction", scope, "tcp_retransmission_not_applicable_to_udp_flows", latest)
 	} else {
 		view.ULRetransmissionRate = makeMissing("passive_ul_retransmission_rate", src, "fraction", scope, "no_uplink_data_packets", latest)
+	}
+
+	if totUDPAtt > 0 || totQUICInitial > 0 || udpOnly {
+		uq := &UDPQualityView{
+			Attempts:           totUDPAtt,
+			OK:                 totUDPOK,
+			EarlyDrops:         totUDPEarly,
+			QUICInitialPkts:    totQUICInitial,
+			LossAndJitterState: StateUnsupported,
+			Reason:             "passive_udp_tracks_handshake_and_early_drops_not_l3_loss_or_jitter",
+		}
+		if totUDPAtt > 0 {
+			uq.HandshakeSuccessRate = makeMeasuredScalar("udp_handshake_success_rate", src, "fraction", scope, float64(totUDPOK)/float64(totUDPAtt), totUDPAtt, latest, fresh, qual, "udp_ok/udp_attempts")
+			uq.EarlyDisconnectRate = makeMeasuredScalar("udp_early_disconnect_rate", src, "fraction", scope, float64(totUDPEarly)/float64(totUDPAtt), totUDPAtt, latest, fresh, qual, "udp_early_drops/udp_attempts")
+		} else {
+			uq.HandshakeSuccessRate = makeMissing("udp_handshake_success_rate", src, "fraction", scope, "no_udp_attempts", latest)
+			uq.EarlyDisconnectRate = makeMissing("udp_early_disconnect_rate", src, "fraction", scope, "no_udp_attempts", latest)
+		}
+		view.UDPQuality = uq
 	}
 
 	if peakConns >= 0 {
@@ -1174,6 +1330,11 @@ func evaluateInboundObjective(
 		}
 	}
 
+	if passiveOverall != nil && passiveOverall.EarlyDropRate.State == StateMeasured &&
+		passiveOverall.EarlyDropRate.Value != nil && *passiveOverall.EarlyDropRate.Value >= 0.15 {
+		out.Reasons = append(out.Reasons, fmt.Sprintf("elevated_early_disconnect_rate:%.1f%%", *passiveOverall.EarlyDropRate.Value*100))
+	}
+
 	if len(usable) > 0 {
 		best := usable[0]
 		for _, u := range usable[1:] {
@@ -1197,6 +1358,9 @@ func evaluateInboundObjective(
 	if passiveOverall != nil && passiveOverall.Fresh && passiveOverall.Attempts > 0 {
 		out.PrimarySource = "passive_af_packet_non_operational"
 		out.Confidence = "passive_only"
+		if passiveOverall.EarlyDropRate.State == StateMeasured && passiveOverall.EarlyDropRate.Value != nil && *passiveOverall.EarlyDropRate.Value >= 0.15 {
+			out.Confidence = "passive_degraded_early_disconnects"
+		}
 		out.Reasons = append(out.Reasons, "passive_telemetry_only_no_operational_active_benchmark")
 		return out
 	}
@@ -1219,26 +1383,65 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
+func isUDPOnlyPassiveCohort(tw storage.InboundDigitalTwinRecord, rows []storage.PassiveRouteWindow, udpAttempts, quicInit, tcpDownPkts, tcpUpPkts int) bool {
+	if tcpDownPkts > 0 || tcpUpPkts > 0 {
+		return false
+	}
+	if udpAttempts > 0 || quicInit > 0 {
+		return true
+	}
+	proto := strings.ToLower(strings.TrimSpace(tw.Protocol))
+	tr := strings.ToLower(strings.TrimSpace(tw.Transport))
+	if proto == "wireguard" || proto == "hysteria" || proto == "hysteria2" || proto == "tuic" ||
+		tr == "quic" || tr == "kcp" || tr == "mkcp" || tr == "udp" {
+		return true
+	}
+	for _, r := range rows {
+		rt := strings.ToLower(strings.TrimSpace(r.Transport))
+		rp := strings.ToLower(strings.TrimSpace(r.Protocol))
+		if rp == "wireguard" || rp == "hysteria" || rp == "hysteria2" || rp == "tuic" || rt == "quic" || rt == "udp" {
+			return true
+		}
+	}
+	return false
+}
+
 // CompareInboundsForObjective ranks inbounds matching objective ("speed" or "gaming")
 // and ispFamily without penalizing healthy distant Speed nodes for RTT or mixing
 // incomparable Gaming endpoints.
 func CompareInboundsForObjective(reports []InboundQualityReport, objective, ispFamily, targetEndpointID string) []InboundQualityReport {
+	return CompareInboundsForObjectiveWithVerdict(reports, objective, ispFamily, targetEndpointID).Ranked
+}
+
+// CompareInboundsForObjectiveWithVerdict evaluates ranked inbound candidates and refuses
+// to emit a verified_best verdict when measurements are incomplete, stale, overloaded,
+// unresolved in attribution, or unclassified in objective.
+func CompareInboundsForObjectiveWithVerdict(reports []InboundQualityReport, objective, ispFamily, targetEndpointID string) RouteComparisonVerdict {
 	obj := strings.ToLower(strings.TrimSpace(objective))
-	if obj != string(optimizer.Gaming) && obj != string(optimizer.Speed) {
-		// Unknown objective: rank nothing rather than assuming Speed.
-		return nil
+	res := RouteComparisonVerdict{
+		Objective:        obj,
+		ISPFamily:        strings.TrimSpace(ispFamily),
+		TargetEndpointID: strings.TrimSpace(targetEndpointID),
+		Verdict:          "inconclusive",
 	}
-	targetEP := strings.TrimSpace(targetEndpointID)
-	ispFam := strings.TrimSpace(ispFamily)
+	if obj != string(optimizer.Gaming) && obj != string(optimizer.Speed) {
+		res.Reason = "unknown_objective_cannot_produce_best_route_verdict"
+		res.IncompleteReasons = append(res.IncompleteReasons, "unknown_objective")
+		return res
+	}
+	targetEP := res.TargetEndpointID
+	ispFam := res.ISPFamily
 
 	type scored struct {
-		rep      InboundQualityReport
-		eligible bool
-		score    float64
-		p50RTT   float64
-		jitter   float64
+		rep             InboundQualityReport
+		eligible        bool
+		score           float64
+		p50RTT          float64
+		jitter          float64
+		incompleteNotes []string
 	}
 	var items []scored
+	var incompletePool []string
 	for _, r := range reports {
 		if r.ObjectiveClass != obj {
 			continue
@@ -1250,6 +1453,15 @@ func CompareInboundsForObjective(reports []InboundQualityReport, objective, ispF
 				continue
 			}
 			if !av.OperationalEligible || !av.Fresh || av.Attempts < 30 {
+				if av.ISPFamily == ispFam || ispFam == "" {
+					if !av.Fresh {
+						incompletePool = append(incompletePool, r.DisplayName+":stale_active_evidence")
+					} else if !av.OperationalEligible {
+						incompletePool = append(incompletePool, r.DisplayName+":not_operational_eligible")
+					} else if av.Attempts < 30 {
+						incompletePool = append(incompletePool, r.DisplayName+":insufficient_attempts")
+					}
+				}
 				continue
 			}
 			if obj == string(optimizer.Gaming) && targetEP != "" && av.EndpointID != targetEP {
@@ -1260,17 +1472,30 @@ func CompareInboundsForObjective(reports []InboundQualityReport, objective, ispF
 			}
 		}
 		scItem := scored{rep: r}
-		if bestView != nil && !r.ServerOverloadDetected &&
+		if r.NodeAttribution == storage.NodeAttributionUnresolved || storage.IsUnresolvedTwin(storage.InboundDigitalTwinRecord{NodeID: r.NodeID, NodeAttribution: r.NodeAttribution}) {
+			scItem.incompleteNotes = append(scItem.incompleteNotes, r.DisplayName+":unresolved_ownership")
+		}
+		if r.ServerOverloadDetected {
+			scItem.incompleteNotes = append(scItem.incompleteNotes, r.DisplayName+":server_overloaded")
+		}
+		if bestView == nil {
+			scItem.incompleteNotes = append(scItem.incompleteNotes, r.DisplayName+":missing_operational_active_benchmark")
+		} else if !r.ServerOverloadDetected &&
 			bestView.SuccessRate.State == StateMeasured && bestView.SuccessRate.Value != nil && *bestView.SuccessRate.Value >= 0.98 {
 			if obj == string(optimizer.Speed) {
 				if bestView.DLGoodput.State == StateMeasured && bestView.ULGoodput.State == StateMeasured &&
 					bestView.DLGoodput.Value != nil && bestView.ULGoodput.Value != nil && *bestView.DLGoodput.Value > 0 && *bestView.ULGoodput.Value > 0 {
 					scItem.eligible = true
 					scItem.score = math.Log(*bestView.DLGoodput.Value)/2.0 + math.Log(*bestView.ULGoodput.Value)/2.0
+				} else {
+					scItem.incompleteNotes = append(scItem.incompleteNotes, r.DisplayName+":missing_dl_or_ul_goodput")
 				}
 			} else {
 				lossOK := bestView.PacketLossRate.State != StateInvalid &&
 					(bestView.PacketLossRate.State != StateMeasured || (bestView.PacketLossRate.Value != nil && *bestView.PacketLossRate.Value <= 0.01))
+				if bestView.PacketLossRate.State == StateUnsupported || bestView.PacketLossRate.State == StateMissing {
+					scItem.incompleteNotes = append(scItem.incompleteNotes, r.DisplayName+":udp_or_l3_packet_loss_not_measured")
+				}
 				if lossOK && bestView.EndpointID != "" &&
 					bestView.RTTP95.State == StateMeasured && bestView.RTTP95.Value != nil && *bestView.RTTP95.Value > 0 &&
 					bestView.JitterIPDV.State == StateMeasured && bestView.JitterIPDV.Value != nil {
@@ -1284,9 +1509,12 @@ func CompareInboundsForObjective(reports []InboundQualityReport, objective, ispF
 						scItem.p50RTT = *bestView.RTTP50.Value
 					}
 					scItem.jitter = *bestView.JitterIPDV.Value
+				} else {
+					scItem.incompleteNotes = append(scItem.incompleteNotes, r.DisplayName+":missing_gaming_latency_or_jitter")
 				}
 			}
 		}
+		incompletePool = append(incompletePool, scItem.incompleteNotes...)
 		items = append(items, scItem)
 	}
 
@@ -1310,8 +1538,45 @@ func CompareInboundsForObjective(reports []InboundQualityReport, objective, ispF
 	})
 
 	out := make([]InboundQualityReport, len(items))
+	eligibleCount := 0
 	for i := range items {
 		out[i] = items[i].rep
+		if items[i].eligible {
+			eligibleCount++
+		}
+	}
+	res.Ranked = out
+	res.IncompleteReasons = dedupePerfStrings(incompletePool)
+	if eligibleCount == 0 {
+		res.Verdict = "inconclusive"
+		res.Reason = "no_eligible_inbound_with_complete_fresh_active_evidence"
+		return res
+	}
+	best := items[0]
+	res.BestTwinKey = best.rep.TwinKey
+	res.BestDisplayName = best.rep.DisplayName
+	if !best.rep.OwnershipVerified || len(res.IncompleteReasons) > 0 || eligibleCount < len(items) {
+		res.Verdict = "provisional_incomplete"
+		res.Reason = "partial_or_unattributed_measurements_prevent_unconditional_best_route_verdict"
+		return res
+	}
+	res.Verdict = "verified_best"
+	res.Reason = "all_candidates_measured_with_fresh_operational_active_evidence_and_verified_ownership"
+	return res
+}
+
+func dedupePerfStrings(in []string) []string {
+	if len(in) <= 1 {
+		return in
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
 	}
 	return out
 }

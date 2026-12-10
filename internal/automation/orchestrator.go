@@ -30,6 +30,8 @@ type CycleResult struct {
 	N8NDispatched  bool                               `json:"n8n_dispatched,omitempty"`
 	N8NWorkflow    string                             `json:"n8n_workflow,omitempty"`
 	N8NError       string                             `json:"n8n_error,omitempty"`
+	Reliability    *ReliabilityAssessment             `json:"reliability,omitempty"`
+	Supervision    *SupervisionReport                 `json:"supervision,omitempty"`
 }
 
 // Orchestrator ties unified incident detection, deterministic policy, persistent safety
@@ -484,6 +486,16 @@ func (o *Orchestrator) RunCycle(ctx context.Context) ([]CycleResult, error) {
 
 	var out []CycleResult
 	var evalErrs []error
+	nodesByID := map[string]storage.Node{}
+	localNodeID := ""
+	if o.cfg != nil {
+		localNodeID = o.cfg.Panel.NodeID
+	}
+	if nodes, nerr := o.store.Nodes(); nerr == nil {
+		for _, n := range nodes {
+			nodesByID[n.ID] = n
+		}
+	}
 	for _, ep := range eps {
 		obs, perr := o.prober.Observe(ctx, ep)
 		if perr != nil {
@@ -495,7 +507,16 @@ func (o *Orchestrator) RunCycle(ctx context.Context) ([]CycleResult, error) {
 				EvidenceRef:       "probe-err://" + ep.ServiceID,
 			}}
 		}
+		// Persisted probe samples are an independent source from a different
+		// time and process, so one live probe is no longer the only witness.
+		samples, _ := o.store.ListServiceProbeSamples(now.Add(-reliabilityProbeHistory), ep.ServiceID, 60)
+		if histObs, ok := latestProbeSampleObservation(samples, now); ok {
+			obs = append(obs, histObs)
+		}
+		extraObs, relAss := o.collectReliabilityEvidence(ep, now, nodesByID, localNodeID, samples)
+		obs = append(obs, extraObs...)
 		res, evalErr := o.EvaluateObservations(ctx, ep, obs, fr)
+		res.Reliability = &relAss
 		if evalErr != nil {
 			safeErr := orchestration.RedactString(evalErr.Error())
 			res.EvalError = safeErr
@@ -760,6 +781,13 @@ func (o *Orchestrator) EvaluateObservations(
 		res.N8NWorkflow = wfName
 	}
 
+	// Event-driven structured supervision: advisory only, deduplicated by
+	// diagnosis identity, and bounded per episode.
+	o.maybeAutoSupervise(ctx, inc, ep)
+	if rep, rerr := o.latestSupervisionReport(inc.IncidentID); rerr == nil && rep.IncidentID != "" {
+		res.Supervision = &rep
+	}
+
 	// Only controlled_auto + eligible low-risk + passing safety guard triggers autonomous execution.
 	if autoCfg.Mode != ModeControlledAuto {
 		res.SkippedReason = fmt.Sprintf("mode=%s does not auto-execute", autoCfg.Mode)
@@ -834,6 +862,9 @@ func (o *Orchestrator) RejectPlan(planID, actor, reason string) (storage.Recover
 	if err := o.store.UpsertRecoveryPlan(plan); err != nil {
 		return plan, err
 	}
+	if recErr := RecordPlanRejection(o.store, plan, actor, plan.RejectionReason, o.now().UTC()); recErr != nil {
+		return plan, recErr
+	}
 	_ = o.store.InsertAutomationAuditEvent(storage.AutomationAuditEvent{
 		EventID:    newID("aud"),
 		IncidentID: plan.IncidentID,
@@ -875,6 +906,14 @@ func (o *Orchestrator) ExecutePlan(ctx context.Context, planID, actor string) (s
 			RecordName: plan.TargetHostname,
 		}
 	}
+	if ierr != nil {
+		return storage.AutomationOperationRecord{}, fmt.Errorf("%w: incident %s unreadable: %v", ErrProductionMutationBlocked, plan.IncidentID, ierr)
+	}
+	// Closed-loop gate: ownership, authorization, allowlist, fresh evidence, and
+	// an independent verifier are mandatory before any production mutation.
+	if err := o.validateProductionMutation(plan, inc, ep, o.now().UTC()); err != nil {
+		return storage.AutomationOperationRecord{}, err
+	}
 
 	// Optional pre-execution n8n workflow orchestration (failures never block safe local recovery unless strict).
 	_, _, _ = o.dispatchEventEnvelope(ctx, orchestration.EventEnvelope{
@@ -899,6 +938,22 @@ func (o *Orchestrator) ExecutePlan(ctx context.Context, planID, actor string) (s
 	})
 
 	op, execErr := o.dns.ExecuteRecoveryPlan(ctx, plan, actor)
+	if op.OperationID != "" {
+		diagID := ""
+		if rep, rerr := o.latestSupervisionReport(plan.IncidentID); rerr == nil {
+			diagID = rep.AI.Diagnosis.DiagnosisID
+		}
+		if recErr := RecordPlanDecision(o.store, plan, inc, ep, op, diagID, o.now().UTC()); recErr != nil {
+			o.audit(storage.AutomationAuditEvent{
+				IncidentID: plan.IncidentID,
+				ServiceID:  plan.ServiceID,
+				Actor:      "decision-memory",
+				EventType:  "decision_memory_write_failed",
+				Summary:    recErr.Error(),
+			})
+			execErr = errors.Join(execErr, recErr)
+		}
+	}
 
 	// Notify n8n verification or failure report workflow based on verified outcome.
 	if execErr == nil && op.Status == storage.AutoStateRecovered {
@@ -950,6 +1005,9 @@ func (o *Orchestrator) RollbackOperation(ctx context.Context, opID, actor string
 	}
 	op, err := o.dns.RollbackOperation(ctx, opID, actor)
 	if err == nil {
+		if recErr := RecordRollbackDecision(o.store, op, o.now().UTC()); recErr != nil {
+			err = recErr
+		}
 		ep := storage.ServiceEndpointRecord{ServiceID: op.ServiceID}
 		if o.store != nil {
 			if sep, serr := o.store.GetServiceEndpoint(op.ServiceID); serr == nil {

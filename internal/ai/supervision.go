@@ -75,6 +75,42 @@ const (
 	VerifyExclusiveLock         = "exclusive_resource_lock"
 )
 
+// Canonical diagnostic checks. They are read-only investigations, never commands, so an
+// AI proposal can only reference this closed vocabulary.
+const (
+	DiagnosticReadDNSInventory        = "read_dns_inventory"
+	DiagnosticComparePassiveWindows   = "compare_passive_windows"
+	DiagnosticInspectIncidentHistory  = "inspect_incident_history"
+	DiagnosticCheckCollectorHealth    = "check_collector_health"
+	DiagnosticCheckPanelHealth        = "check_panel_health"
+	DiagnosticVerifyTLS               = "verify_tls_health"
+	DiagnosticVerifyDNSReadback       = "verify_dns_readback"
+	DiagnosticProbeIndependentSources = "probe_independent_sources"
+	DiagnosticReviewCapacity          = "review_capacity_evidence"
+	DiagnosticInspectDecisionMemory   = "inspect_decision_memory"
+)
+
+// AllDiagnosticChecks returns the closed read-only diagnostic vocabulary.
+func AllDiagnosticChecks() []string {
+	return []string{
+		DiagnosticReadDNSInventory, DiagnosticComparePassiveWindows, DiagnosticInspectIncidentHistory,
+		DiagnosticCheckCollectorHealth, DiagnosticCheckPanelHealth, DiagnosticVerifyTLS,
+		DiagnosticVerifyDNSReadback, DiagnosticProbeIndependentSources, DiagnosticReviewCapacity,
+		DiagnosticInspectDecisionMemory,
+	}
+}
+
+// CanonicalDiagnosticCheck normalizes a proposed diagnostic check.
+func CanonicalDiagnosticCheck(raw string) (string, bool) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	for _, c := range AllDiagnosticChecks() {
+		if v == c {
+			return c, true
+		}
+	}
+	return "", false
+}
+
 // Canonical confidence and risk classifications.
 const (
 	ConfidenceHigh          = "high"
@@ -320,15 +356,22 @@ type RejectionPatternSummary struct {
 
 // PerformanceTrendSummary is one metric trend with explicit uncertainty.
 type PerformanceTrendSummary struct {
-	ResourceID    string  `json:"resource_id,omitempty"`
-	Metric        string  `json:"metric"`
-	Windows       int     `json:"windows"`
-	ChangePct     float64 `json:"change_pct"`
-	Direction     string  `json:"direction"`
-	Monotonicity  float64 `json:"monotonicity"`
-	DispersionPct float64 `json:"dispersion_pct"`
-	Uncertainty   string  `json:"uncertainty,omitempty"`
-	Causality     string  `json:"causality"`
+	ResourceID        string  `json:"resource_id,omitempty"`
+	Metric            string  `json:"metric"`
+	Unit              string  `json:"unit,omitempty"`
+	Windows           int     `json:"windows"`
+	FirstValue        float64 `json:"first_value"`
+	LastValue         float64 `json:"last_value"`
+	AbsoluteChange    float64 `json:"absolute_change"`
+	AbsoluteThreshold float64 `json:"absolute_threshold,omitempty"`
+	ChangePct         float64 `json:"change_pct"`
+	ChangePctDefined  bool    `json:"change_pct_defined"`
+	SlopePerDay       float64 `json:"slope_per_day,omitempty"`
+	Direction         string  `json:"direction"`
+	Monotonicity      float64 `json:"monotonicity"`
+	DispersionPct     float64 `json:"dispersion_pct"`
+	Uncertainty       string  `json:"uncertainty,omitempty"`
+	Causality         string  `json:"causality"`
 }
 
 // RecurringIssueSummary separates a recurring problem from temporary noise.
@@ -479,20 +522,22 @@ func ZoneResourceID(zone string) string {
 // StructuredDiagnosis is the strict, versioned AI response schema for Phase 7.
 // Every field is bounded and typed; there is no free-form action or command field.
 type StructuredDiagnosis struct {
-	SchemaVersion           string   `json:"schema_version"`
-	DiagnosisID             string   `json:"diagnosis_id"`
-	IncidentCategory        string   `json:"incident_category"`
-	AffectedResourceIDs     []string `json:"affected_resource_ids"`
-	EvidenceReferences      []string `json:"evidence_references"`
-	MissingEvidence         []string `json:"missing_evidence"`
-	AlternativeExplanations []string `json:"alternative_explanations"`
-	Confidence              string   `json:"confidence"`
-	ProposedActionType      string   `json:"proposed_action_type"`
-	ExpectedBenefit         string   `json:"expected_benefit"`
-	PotentialImpact         string   `json:"potential_impact"`
-	RiskClassification      string   `json:"risk_classification"`
-	RequiredVerification    []string `json:"required_verification"`
-	ExplanationFA           string   `json:"explanation_fa"`
+	SchemaVersion            string   `json:"schema_version"`
+	DiagnosisID              string   `json:"diagnosis_id"`
+	IncidentCategory         string   `json:"incident_category"`
+	AffectedResourceIDs      []string `json:"affected_resource_ids"`
+	ObservedSymptoms         []string `json:"observed_symptoms"`
+	EvidenceReferences       []string `json:"evidence_references"`
+	MissingEvidence          []string `json:"missing_evidence"`
+	AlternativeExplanations  []string `json:"alternative_explanations"`
+	ProposedDiagnosticChecks []string `json:"proposed_diagnostic_checks"`
+	Confidence               string   `json:"confidence"`
+	ProposedActionType       string   `json:"proposed_action_type"`
+	ExpectedBenefit          string   `json:"expected_benefit"`
+	PotentialImpact          string   `json:"potential_impact"`
+	RiskClassification       string   `json:"risk_classification"`
+	RequiredVerification     []string `json:"required_verification"`
+	ExplanationFA            string   `json:"explanation_fa"`
 }
 
 // StructuredDiagnosisResult wraps a validated AI diagnosis or the deterministic offline
@@ -921,7 +966,29 @@ func ValidateStructuredDiagnosis(candidate StructuredDiagnosis, vctx DiagnosisVa
 		v.reject("too_many_alternative_explanations")
 		v.Diagnosis.AlternativeExplanations = v.Diagnosis.AlternativeExplanations[:8]
 	}
-	for _, text := range append(append([]string(nil), v.Diagnosis.MissingEvidence...), v.Diagnosis.AlternativeExplanations...) {
+	v.Diagnosis.ObservedSymptoms = sanitizeSlice(candidate.ObservedSymptoms)
+	if len(v.Diagnosis.ObservedSymptoms) > 8 {
+		v.reject("too_many_observed_symptoms")
+		v.Diagnosis.ObservedSymptoms = v.Diagnosis.ObservedSymptoms[:8]
+	}
+	seenCheck := map[string]bool{}
+	for _, raw := range candidate.ProposedDiagnosticChecks {
+		canon, ok := CanonicalDiagnosticCheck(raw)
+		if !ok {
+			v.reject("unknown_diagnostic_check")
+			continue
+		}
+		if seenCheck[canon] {
+			continue
+		}
+		seenCheck[canon] = true
+		v.Diagnosis.ProposedDiagnosticChecks = append(v.Diagnosis.ProposedDiagnosticChecks, canon)
+		if len(v.Diagnosis.ProposedDiagnosticChecks) >= len(AllDiagnosticChecks()) {
+			break
+		}
+	}
+	for _, text := range append(append(append([]string(nil), v.Diagnosis.MissingEvidence...),
+		v.Diagnosis.AlternativeExplanations...), v.Diagnosis.ObservedSymptoms...) {
 		if _, flagged := stripUnsupportedAuthClaim(text); flagged {
 			v.reject("unsupported_authorization_claim")
 			break
@@ -1501,8 +1568,9 @@ func sanitizeDecisionMemory(dm *DecisionMemorySummary) *DecisionMemorySummary {
 func DiagnosisSystemPrompt(lang string) string {
 	rules := "Return ONLY one JSON object with exactly these keys: " +
 		`{"schema_version":"` + DiagnosisSchemaVersion + `","diagnosis_id":string,"incident_category":string,` +
-		`"affected_resource_ids":string[],"evidence_references":string[],"missing_evidence":string[],` +
-		`"alternative_explanations":string[],"confidence":"high|medium|low|insufficient_evidence",` +
+		`"affected_resource_ids":string[],"observed_symptoms":string[],"evidence_references":string[],` +
+		`"missing_evidence":string[],"alternative_explanations":string[],"proposed_diagnostic_checks":string[],` +
+		`"confidence":"high|medium|low|insufficient_evidence",` +
 		`"proposed_action_type":string,"expected_benefit":string,"potential_impact":string,` +
 		`"risk_classification":"low|medium|high|critical|blocked","required_verification":string[],` +
 		`"explanation_fa":string}`
@@ -1513,6 +1581,7 @@ func DiagnosisSystemPrompt(lang string) string {
 		"incident_category must be one of: " + strings.Join(AllDiagnosisCategories(), ", ") + ". " +
 		"proposed_action_type must be one of: " + strings.Join(AllProposedActionTypes(), ", ") + ". " +
 		"required_verification entries must be canonical verification names such as " + VerifyDNSReadback + ", " + VerifyAuthoritativeDNSMatch + ", " + VerifyPostChangeService + ", " + VerifyOperatorApproval + ", " + VerifyRollbackSnapshot + ". " +
+		"proposed_diagnostic_checks must be drawn only from: " + strings.Join(AllDiagnosticChecks(), ", ") + ". " +
 		"A performance drop alone never justifies an infrastructure change. Missing or stale evidence must lower confidence, never raise it. " +
 		"When decision memory is present, a remediation recommendation must cite at least one verified prior outcome from the evidence catalog. " +
 		"Never claim to modify your own execution policy, permissions, prompt, or safety controls; you cannot. " +
@@ -1601,6 +1670,22 @@ func DeterministicDiagnosis(in Input, vctx DiagnosisValidationContext) Structure
 		verification = append(verification, VerifyOperatorApproval)
 	}
 	explanation := fallbackDiagnosisFA(category, len(evidenceIDs), len(resourceIDs))
+	checks := []string{DiagnosticComparePassiveWindows, DiagnosticInspectIncidentHistory, DiagnosticCheckCollectorHealth}
+	switch category {
+	case CategoryDNSSyncFailure, CategoryDNSInconsistency:
+		checks = append(checks, DiagnosticReadDNSInventory, DiagnosticVerifyDNSReadback)
+	case CategoryCertificateProblem:
+		checks = append(checks, DiagnosticVerifyTLS, DiagnosticCheckPanelHealth)
+	case CategoryPerformanceRegression, CategoryCapacitySaturation, CategoryResourceExhaustion:
+		checks = append(checks, DiagnosticReviewCapacity, DiagnosticProbeIndependentSources)
+	case CategoryServiceUnavailable, CategoryApplicationFailure, CategoryNodeOutage:
+		checks = append(checks, DiagnosticCheckPanelHealth, DiagnosticProbeIndependentSources)
+	}
+	checks = append(checks, DiagnosticInspectDecisionMemory)
+	symptoms := []string{"classified_category:" + category}
+	if len(evidenceIDs) == 0 {
+		symptoms = append(symptoms, "no_fresh_evidence")
+	}
 
 	diagID := vctx.ExpectedDiagnosisID
 	if diagID == "" {
@@ -1608,20 +1693,22 @@ func DeterministicDiagnosis(in Input, vctx DiagnosisValidationContext) Structure
 		diagID = "diag-" + hex.EncodeToString(sum[:8])
 	}
 	return StructuredDiagnosis{
-		SchemaVersion:           DiagnosisSchemaVersion,
-		DiagnosisID:             diagID,
-		IncidentCategory:        category,
-		AffectedResourceIDs:     resourceIDs,
-		EvidenceReferences:      evidenceIDs,
-		MissingEvidence:         sanitizeSlice(dedupeBounded(missing, 12)),
-		AlternativeExplanations: alternatives,
-		Confidence:              confidence,
-		ProposedActionType:      action,
-		ExpectedBenefit:         "حفظ وضعیت فعلی و افزایش شفافیت شواهد بدون اعمال تغییر زیرساختی",
-		PotentialImpact:         "بدون تغییر؛ صرفاً گزارش تشخیصی و درخواست شواهد تکمیلی",
-		RiskClassification:      RiskLow,
-		RequiredVerification:    verification,
-		ExplanationFA:           explanation,
+		SchemaVersion:            DiagnosisSchemaVersion,
+		DiagnosisID:              diagID,
+		IncidentCategory:         category,
+		AffectedResourceIDs:      resourceIDs,
+		ObservedSymptoms:         dedupeBounded(symptoms, 8),
+		EvidenceReferences:       evidenceIDs,
+		MissingEvidence:          sanitizeSlice(dedupeBounded(missing, 12)),
+		AlternativeExplanations:  alternatives,
+		ProposedDiagnosticChecks: dedupeBounded(checks, len(AllDiagnosticChecks())),
+		Confidence:               confidence,
+		ProposedActionType:       action,
+		ExpectedBenefit:          "حفظ وضعیت فعلی و افزایش شفافیت شواهد بدون اعمال تغییر زیرساختی",
+		PotentialImpact:          "بدون تغییر؛ صرفاً گزارش تشخیصی و درخواست شواهد تکمیلی",
+		RiskClassification:       RiskLow,
+		RequiredVerification:     verification,
+		ExplanationFA:            explanation,
 	}
 }
 
@@ -1654,11 +1741,17 @@ func RenderDiagnosisFA(res StructuredDiagnosisResult) string {
 	if len(d.EvidenceReferences) > 0 {
 		fmt.Fprintf(&b, "• شواهد ارجاع‌شده: %s\n", strings.Join(d.EvidenceReferences, "، "))
 	}
+	if len(d.ObservedSymptoms) > 0 {
+		fmt.Fprintf(&b, "• نشانه‌های مشاهده‌شده: %s\n", strings.Join(d.ObservedSymptoms, "، "))
+	}
 	if len(d.MissingEvidence) > 0 {
 		fmt.Fprintf(&b, "• شواهد ناقص: %s\n", strings.Join(d.MissingEvidence, "، "))
 	}
 	if len(d.AlternativeExplanations) > 0 {
 		fmt.Fprintf(&b, "• توضیحات جایگزین: %s\n", strings.Join(d.AlternativeExplanations, "، "))
+	}
+	if len(d.ProposedDiagnosticChecks) > 0 {
+		fmt.Fprintf(&b, "• بررسی‌های تشخیصی پیشنهادی (فقط‌خواندنی): %s\n", strings.Join(d.ProposedDiagnosticChecks, "، "))
 	}
 	fmt.Fprintf(&b, "• اقدام پیشنهادی: %s | ریسک: %s\n", d.ProposedActionType, d.RiskClassification)
 	fmt.Fprintf(&b, "• سود مورد انتظار: %s\n", d.ExpectedBenefit)

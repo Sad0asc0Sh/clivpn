@@ -34,6 +34,7 @@ func milestone5MenuKeyboard(lang string, state automation.SafetyState) *InlineKe
 		pN8NCB = "auto:resume:n8n"
 	}
 	return &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{
+		{button(localized(lang, "🛰️ مرکز کنترل پیوسته فاز ۱۱", "🛰️ Continuous Reliability Center"), "auto:phase11")},
 		{button(localized(lang, "🚨 حوادث باز", "🚨 Open Incidents"), "auto:incidents"), button(localized(lang, "📋 طرح‌های تایید و بازیابی", "📋 Recovery Plans"), "auto:plans")},
 		{button(localized(lang, "🌐 سلامت سرویس و DNS", "🌐 DNS & Endpoints"), "auto:dns"), button(localized(lang, "🔗 وضعیت n8n و گردش‌کار", "🔗 n8n Orchestration"), "auto:n8n")},
 		{button(localized(lang, "⚙️ حالت سیاست اتوماسیون", "⚙️ Policy Mode"), "auto:mode"), button(localized(lang, "📜 گزارش ممیزی و تاریخچه", "📜 Audit & Ops"), "auto:audit")},
@@ -59,6 +60,8 @@ func (b *Bot) handleMilestone5Callback(ctx context.Context, chatID int64, messag
 	switch {
 	case data == "auto:menu":
 		text, keyboard, err = b.autoMenuView(ctx)
+	case data == "auto:phase11":
+		text, keyboard, err = b.autoPhase11View(ctx)
 	case data == "auto:incidents":
 		text, keyboard, err = b.autoIncidentsView(ctx)
 	case data == "auto:plans":
@@ -356,6 +359,64 @@ func (b *Bot) autoMenuView(ctx context.Context) (string, *InlineKeyboardMarkup, 
 	}
 	if len(state.FrozenServices) > 0 {
 		fmt.Fprintf(&sb, "• سرویس‌های فریز شده: <code>%s</code>\n", html.EscapeString(strings.Join(state.FrozenServices, ", ")))
+	}
+
+	// Autopilot control-center summary: every line reports availability honestly.
+	sb.WriteString("\n<b>📊 مرکز کنترل Autopilot</b>\n")
+	if state.EmergencyStop {
+		fmt.Fprintf(&sb, "• ⛔ توقف اضطراری: <b>فعال</b> (توسط <code>%s</code> در %s) — %s\n",
+			html.EscapeString(nonEmptyStr(state.EmergencyStopBy, "unknown")),
+			html.EscapeString(formatSyncTimeLabel(b.cfg.Language, state.EmergencyStopAt)),
+			html.EscapeString(nonEmptyStr(state.EmergencyStopWhy, "-")))
+	} else {
+		sb.WriteString("• توقف اضطراری: غیرفعال\n")
+	}
+	if ws, err := b.deps.Store.LatestWindowStart(); err != nil {
+		sb.WriteString("• شواهد passive: <b>خواندن ناموفق</b>\n")
+	} else if ws.IsZero() {
+		sb.WriteString("• شواهد passive: <b>موجود نیست</b>\n")
+	} else {
+		fmt.Fprintf(&sb, "• تازه‌ترین پنجره passive: %s\n", html.EscapeString(formatSyncTimeLabel(b.cfg.Language, ws)))
+	}
+	if n, err := b.deps.Store.CountDecisionMemory(); err != nil {
+		sb.WriteString("• حافظه تصمیم: <b>خواندن ناموفق</b>\n")
+	} else {
+		fmt.Fprintf(&sb, "• حافظه تصمیم: %d تصمیم ثبت‌شده\n", n)
+	}
+	if last, err := b.deps.Store.LatestAIReport(""); err != nil {
+		sb.WriteString("• آخرین گزارش AI: موجود نیست (تحلیل قطعی آفلاین فعال است)\n")
+	} else {
+		fmt.Fprintf(&sb, "• آخرین گزارش AI: منبع=<code>%s</code> دلیل=<code>%s</code>\n",
+			html.EscapeString(last.Source), html.EscapeString(nonEmptyStr(last.FallbackReason, "ok")))
+	}
+	agentsAvailable := false
+	if agents, err := b.deps.Store.ListBenchmarkAgents(); err != nil {
+		sb.WriteString("• عامل‌های بنچمارک: <b>خواندن ناموفق</b>\n")
+	} else {
+		agentsAvailable = len(agents) > 0
+		fmt.Fprintf(&sb, "• عامل‌های بنچمارک: %d | آزمایشگاه ایزوله: %s\n",
+			len(agents), localizeYesNo(b.cfg.Language, b.deps.LabConfig.Enabled))
+	}
+	var blockers []string
+	if state.EmergencyStop {
+		blockers = append(blockers, "توقف اضطراری")
+	}
+	if state.GlobalPaused {
+		blockers = append(blockers, "اتوماسیون متوقف")
+	}
+	if strings.TrimSpace(b.deps.DNSConfig.Provider) == "" {
+		blockers = append(blockers, "ارائه‌دهنده DNS تنظیم نشده")
+	}
+	if !b.deps.AIConfig.Enabled {
+		blockers = append(blockers, "AI غیرفعال (گزارش قطعی جایگزین)")
+	}
+	if !agentsAvailable {
+		blockers = append(blockers, "شواهد میدانی ISP تایید نشده")
+	}
+	if len(blockers) > 0 {
+		fmt.Fprintf(&sb, "• موانع فعلی: %s\n", html.EscapeString(strings.Join(blockers, "، ")))
+	} else {
+		sb.WriteString("• مانع فعالی گزارش نشده است.\n")
 	}
 	sb.WriteString("\n🔒 پایش و گزارش فقط-خواندنی در زمان توقف نیز فعال می‌مانند و بازگشت دستی همواره در دسترس است.")
 	return sb.String(), milestone5MenuKeyboard(b.cfg.Language, state), nil
