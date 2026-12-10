@@ -455,9 +455,10 @@ func (b *Bot) dashboard(ctx context.Context) (string, *InlineKeyboardMarkup, err
 		return "", nil, err
 	}
 	online, direct := 0, 0
-	now := time.Now().Unix()
+	now := time.Now().UTC()
 	for _, node := range nodes {
-		if node.Online && now-node.LastHeartbeat.Unix() < 180 {
+		hb := storage.ResolveNodeHeartbeat(node, b.localNodeID(), now, storage.NodeStaleThreshold)
+		if !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent) {
 			online++
 		}
 	}
@@ -829,9 +830,10 @@ func (b *Bot) locations(ctx context.Context) (string, *InlineKeyboardMarkup, err
 	}
 	nodes, _ := b.deps.Store.Nodes()
 	nodeOnline := map[string]bool{}
-	nowUnix := time.Now().Unix()
+	nowTime := time.Now().UTC()
 	for _, n := range nodes {
-		nodeOnline[n.ID] = n.Online && nowUnix-n.LastHeartbeat.Unix() < 180
+		hb := storage.ResolveNodeHeartbeat(n, b.localNodeID(), nowTime, storage.NodeStaleThreshold)
+		nodeOnline[n.ID] = !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent)
 	}
 	direct := map[string]bool{}
 	secByKey := map[string]string{}
@@ -1140,19 +1142,21 @@ func (b *Bot) nodes(ctx context.Context) (string, *InlineKeyboardMarkup, error) 
 		out.WriteString("\n\n")
 		out.WriteString(localized(b.cfg.Language, "نودی ثبت نشده است؛ ابتدا 3x-ui را سینک کنید.", "No nodes registered. Sync 3x-ui first."))
 	}
-	now := time.Now().Unix()
+	now := time.Now().UTC()
 	for _, node := range nodes {
-		online := node.Online && now-node.LastHeartbeat.Unix() < 180
+		hb := storage.ResolveNodeHeartbeat(node, b.localNodeID(), now, storage.NodeStaleThreshold)
+		online := !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent)
 		status := localized(b.cfg.Language, "آفلاین", "offline")
 		if online {
 			status = localized(b.cfg.Language, "آنلاین", "online")
 		}
 		heartbeat := localized(b.cfg.Language, "هرگز", "never")
-		if node.LastHeartbeat.Unix() > 0 {
-			heartbeat = fmt.Sprintf("%ds", now-node.LastHeartbeat.Unix())
+		if hb.AgeSeconds >= 0 {
+			heartbeat = fmt.Sprintf("%s %ds", hb.HeartbeatSource, hb.AgeSeconds)
 		}
-		fmt.Fprintf(&out, "\n\n<b>%s</b> — %s\nHeartbeat: %s | Ports: %d | %.1f pkt/s | %s: %d\n%s",
-			html.EscapeString(b.nodeDisplay(node.ID)), status, heartbeat, node.PortsObserved, node.PPS,
+		fmt.Fprintf(&out, "\n\n<b>%s</b> — %s (role=%s)\nHeartbeat: %s | Ports: %d | %.1f pkt/s | %s: %d\n%s",
+			html.EscapeString(b.nodeDisplay(node.ID)), status, html.EscapeString(hb.Role), heartbeat,
+			node.PortsObserved, node.PPS,
 			localized(b.cfg.Language, "اسکنر فیلترشده", "Scanner filtered"), node.ScannerPacketsFiltered,
 			html.EscapeString(node.CollectorStatus))
 	}

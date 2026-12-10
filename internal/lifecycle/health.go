@@ -245,9 +245,13 @@ func EvaluatePlatformHealth(cfg *config.Config, st *storage.Store, version strin
 	for _, n := range nodes {
 		stName := n.Status
 		if stName == "" {
-			if n.Online && now.Sub(n.LastHeartbeat) < storage.NodeStaleThreshold {
+			hb := storage.ResolveNodeHeartbeat(n, cfg.Panel.NodeID, now, storage.NodeStaleThreshold)
+			switch {
+			case hb.Stale:
+				stName = storage.NodeStatusStale
+			case hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent:
 				stName = storage.NodeStatusOnline
-			} else {
+			default:
 				stName = storage.NodeStatusRegistered
 			}
 		}

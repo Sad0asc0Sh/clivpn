@@ -105,7 +105,11 @@ func BuildAIInputWithPolicy(store *storage.Store, cfg *config.Config, since time
 
 	enrichAIWithBenchmarks(store, &in, now)
 	enrichAIWithMilestone3(store, &in, now)
-	enrichAIWithControlPlane(store, &in, now)
+	localNodeID := ""
+	if cfg != nil {
+		localNodeID = cfg.Panel.NodeID
+	}
+	enrichAIWithControlPlane(store, &in, now, localNodeID)
 	enrichAIWithPerformanceIntelligence(store, &in, now)
 	enrichAIWithSupervisionContext(store, cfg, &in, now)
 	if len(in.BenchmarkEvidence) == 0 {
@@ -245,7 +249,7 @@ func enrichAIWithMilestone3(store *storage.Store, in *ai.Input, now time.Time) {
 	}
 }
 
-func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time) {
+func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time, localNodeID string) {
 	sh := &ai.ServiceHealthSummary{}
 	if nodes, err := store.Nodes(); err == nil {
 		sh.TotalServers = len(nodes)
@@ -253,7 +257,8 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time)
 		for _, n := range nodes {
 			sh.ObservedPorts += n.PortsObserved
 			sh.TotalNodePPS += n.PPS
-			if n.Online && now.Sub(n.LastHeartbeat) < 3*time.Minute {
+			hb := storage.ResolveNodeHeartbeat(n, localNodeID, now, storage.NodeStaleThreshold)
+			if !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent) {
 				sh.OnlineServers++
 			} else {
 				offline++
@@ -351,9 +356,13 @@ func enrichAIWithControlPlane(store *storage.Store, in *ai.Input, now time.Time)
 			}
 			st := n.Status
 			if st == "" {
-				if n.Online && now.Sub(n.LastHeartbeat) < storage.NodeStaleThreshold {
+				hb := storage.ResolveNodeHeartbeat(n, localNodeID, now, storage.NodeStaleThreshold)
+				switch {
+				case hb.Stale:
+					st = storage.NodeStatusStale
+				case hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent:
 					st = storage.NodeStatusOnline
-				} else {
+				default:
 					st = storage.NodeStatusRegistered
 				}
 			}

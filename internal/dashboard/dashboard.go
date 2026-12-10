@@ -269,6 +269,9 @@ type Sources struct {
 	Objective string
 	Now       func() time.Time
 	Store     *storage.Store
+	// LocalNodeID is the configured identity of the panel host, used to resolve
+	// role-aware heartbeat sources consistently.
+	LocalNodeID string
 	// TelemetryAt is the time of the latest real telemetry observation.
 	TelemetryAt func() (time.Time, bool)
 	Autopilot   AutopilotFacts
@@ -338,7 +341,7 @@ func Build(_ context.Context, src Sources) Model {
 	}
 	m.Evidence = append(m.Evidence, telemetry)
 
-	m.Servers, _ = buildServers(src.Store, now)
+	m.Servers, _ = buildServers(src.Store, src.LocalNodeID, now)
 	if m.Servers.State == StateDown {
 		m.Attention = append(m.Attention, Attention{Severity: "critical", Code: "servers_offline", Detail: m.Servers.Detail})
 	}
@@ -404,7 +407,7 @@ func ago(now, t time.Time) string {
 	}
 }
 
-func buildServers(st *storage.Store, now time.Time) (Component, []storage.Node) {
+func buildServers(st *storage.Store, localNodeID string, now time.Time) (Component, []storage.Node) {
 	if st == nil {
 		return Component{Name: "servers", State: StateUnknown, Detail: "state store unavailable"}, nil
 	}
@@ -417,7 +420,8 @@ func buildServers(st *storage.Store, now time.Time) (Component, []storage.Node) 
 	}
 	online := 0
 	for _, n := range nodes {
-		if n.Online && now.Sub(n.LastHeartbeat) < 3*time.Minute {
+		hb := storage.ResolveNodeHeartbeat(n, localNodeID, now, storage.NodeStaleThreshold)
+		if !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent) {
 			online++
 		}
 	}

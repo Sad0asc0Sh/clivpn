@@ -364,9 +364,16 @@ func (s *Store) SetNodeLifecycleStatus(nodeID, status, reason string, online boo
 	return nil
 }
 
-// SweepStaleNodes transitions nodes whose agent heartbeat exceeded staleAfter to
-// offline/stale and flags online agents running versions older than minCompatVersion.
+// SweepStaleNodes is the backward-compatible entry point used when no trusted local
+// role configuration is available. The daemon and CLI call SweepStaleNodesWithPolicy.
 func (s *Store) SweepStaleNodes(now time.Time, staleAfter time.Duration, minCompatVersion string) (int, error) {
+	return s.SweepStaleNodesWithPolicy(now, "", staleAfter, minCompatVersion)
+}
+
+// SweepStaleNodesWithPolicy evaluates lifecycle from the shared role-aware heartbeat
+// policy. Every write is conditional on the heartbeat that was evaluated, so a
+// concurrent fresh observation is never overwritten by an older sweep.
+func (s *Store) SweepStaleNodesWithPolicy(now time.Time, localNodeID string, staleAfter time.Duration, minCompatVersion string) (int, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -383,42 +390,73 @@ func (s *Store) SweepStaleNodes(now time.Time, staleAfter time.Duration, minComp
 		if n.Status == NodeStatusActionRequired || n.Status == NodeStatusRollback || n.Status == NodeStatusUpgrading {
 			continue
 		}
-		hb := n.LastAgentHeartbeat
-		hbSource := "agent"
-		if hb.IsZero() {
-			hb = n.LastHeartbeat
-			hbSource = "collector"
-		}
-		if hb.IsZero() {
+		hb := ResolveNodeHeartbeat(n, localNodeID, now, staleAfter)
+		if hb.Role != NodeRoleLocalPanel && hb.Role != NodeRoleRemoteAgent {
+			// Explicit unknown/conflict role: never flip lifecycle from an unrelated
+			// timestamp. Record why, conditionally.
+			if hb.Reason != "" && n.StatusReason != hb.Reason {
+				_, _ = s.db.Exec(`UPDATE nodes SET status_reason=? WHERE id=? AND COALESCE(status_reason,'')=?`,
+					hb.Reason, n.ID, n.StatusReason)
+			}
 			continue
 		}
-		age := now.Sub(hb)
-		if age > staleAfter {
-			if n.Online || n.Status != NodeStatusStale {
-				if _, uerr := s.db.Exec(`UPDATE nodes SET online=0, status=?, status_reason=? WHERE id=?`,
-					NodeStatusStale, fmt.Sprintf("%s heartbeat stale (%ds > %ds)", hbSource, int(age.Seconds()), int(staleAfter.Seconds())), n.ID); uerr != nil {
-					return updated, uerr
+
+		tsCond := "COALESCE(last_heartbeat,0)=?"
+		if hb.HeartbeatSource == HeartbeatSourceAuthenticatedAgent {
+			tsCond = "COALESCE(last_agent_heartbeat,0)=?"
+		}
+		ts := unixOrZero(hb.EffectiveAt)
+
+		if hb.Stale {
+			if hb.EffectiveAt.IsZero() {
+				// A node that has never heartbeated is not evidence of an outage; keep its
+				// lifecycle and record the missing observation instead.
+				reason := hb.HeartbeatSource + " heartbeat missing"
+				if n.StatusReason != reason {
+					_, _ = s.db.Exec(`UPDATE nodes SET status_reason=? WHERE id=? AND COALESCE(status_reason,'')=?`,
+						reason, n.ID, n.StatusReason)
 				}
+				continue
+			}
+			reason := fmt.Sprintf("%s heartbeat stale (%ds > %ds)", hb.HeartbeatSource, hb.AgeSeconds, int(staleAfter.Seconds()))
+			res, uerr := s.db.Exec(`UPDATE nodes SET online=0,status=?,status_reason=?
+				WHERE id=? AND status NOT IN (?,?,?) AND `+tsCond,
+				NodeStatusStale, reason, n.ID, NodeStatusActionRequired, NodeStatusRollback, NodeStatusUpgrading, ts)
+			if uerr != nil {
+				return updated, uerr
+			}
+			if rows, _ := res.RowsAffected(); rows > 0 {
 				updated++
 			}
 			continue
 		}
+
 		// Fresh evidence recovers a stale lifecycle state instead of leaving an
 		// obsolete stale reason attached to an online node.
 		if n.Status == NodeStatusStale {
-			if _, uerr := s.db.Exec(`UPDATE nodes SET online=1, status=?, status_reason='' WHERE id=?`, NodeStatusOnline, n.ID); uerr != nil {
+			res, uerr := s.db.Exec(`UPDATE nodes SET online=1,status=?,status_reason='' WHERE id=? AND status=? AND `+tsCond,
+				NodeStatusOnline, n.ID, NodeStatusStale, ts)
+			if uerr != nil {
 				return updated, uerr
 			}
-			updated++
+			if rows, _ := res.RowsAffected(); rows > 0 {
+				updated++
+			}
 		}
-		if minCompatVersion != "" && n.AgentVersion != "" && CompareSemver(n.AgentVersion, minCompatVersion) < 0 {
+
+		if minCompatVersion != "" && hb.Role == NodeRoleRemoteAgent && hb.AgentVersion != "" && CompareSemver(hb.AgentVersion, minCompatVersion) < 0 {
 			if n.Status != NodeStatusIncompatible {
-				if _, uerr := s.db.Exec(`UPDATE nodes SET status=?, min_compat_version=?, status_reason=? WHERE id=?`,
+				res, uerr := s.db.Exec(`UPDATE nodes SET status=?, min_compat_version=?, status_reason=?
+					WHERE id=? AND status NOT IN (?,?,?)`,
 					NodeStatusIncompatible, minCompatVersion,
-					fmt.Sprintf("agent %s < min compatible %s", n.AgentVersion, minCompatVersion), n.ID); uerr != nil {
+					fmt.Sprintf("agent %s < min compatible %s", hb.AgentVersion, minCompatVersion), n.ID,
+					NodeStatusActionRequired, NodeStatusRollback, NodeStatusUpgrading)
+				if uerr != nil {
 					return updated, uerr
 				}
-				updated++
+				if rows, _ := res.RowsAffected(); rows > 0 {
+					updated++
+				}
 			}
 		} else if minCompatVersion != "" && n.MinCompatVersion != minCompatVersion {
 			_, _ = s.db.Exec(`UPDATE nodes SET min_compat_version=? WHERE id=?`, minCompatVersion, n.ID)

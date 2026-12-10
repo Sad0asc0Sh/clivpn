@@ -1022,10 +1022,15 @@ func (o *Orchestrator) SummarizeIncidentReport(ctx context.Context, incidentID s
 	var nodeHealth []NodeStatusSnapshot
 	if nodes, err := o.store.Nodes(); err == nil {
 		now := o.now().UTC()
+		localNodeID := ""
+		if o.cfg != nil {
+			localNodeID = o.cfg.Panel.NodeID
+		}
 		for _, n := range nodes {
+			hb := storage.ResolveNodeHeartbeat(n, localNodeID, now, storage.NodeStaleThreshold)
 			nodeHealth = append(nodeHealth, NodeStatusSnapshot{
 				NodeID: n.ID,
-				Online: n.Online && now.Sub(n.LastHeartbeat) < storage.NodeStaleThreshold,
+				Online: !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent),
 			})
 		}
 	}

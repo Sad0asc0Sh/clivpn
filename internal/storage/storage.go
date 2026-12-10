@@ -296,7 +296,33 @@ func migrate(db *sql.DB) error {
 	if err := migrateCapacityHistory(db); err != nil {
 		return err
 	}
-	return migrateV110(db)
+	if err := migrateV110(db); err != nil {
+		return err
+	}
+	return migrateHeartbeatReconciliation(db)
+}
+
+// migrateHeartbeatReconciliation clears historical synthetic agent timestamps on
+// confirmed local panel-host nodes (addr=local, no enrollment, no agent version, and a
+// local heartbeat at least as recent). Remote agent metadata and every other table are
+// untouched. The statement is idempotent: after the first run no row matches.
+func migrateHeartbeatReconciliation(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE nodes SET
+		last_agent_heartbeat=0,
+		status_reason=CASE WHEN status_reason LIKE 'agent heartbeat stale%' THEN '' ELSE status_reason END
+		WHERE addr='local'
+		  AND COALESCE(enrolled_at,0)=0
+		  AND COALESCE(agent_version,'')=''
+		  AND COALESCE(last_agent_heartbeat,0)>0
+		  AND COALESCE(last_heartbeat,0)>=COALESCE(last_agent_heartbeat,0)`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // migrateRemediation adds the Milestone 1 remediation safety columns.

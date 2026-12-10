@@ -13,6 +13,7 @@ import (
 	"clivpn/internal/config"
 	"clivpn/internal/dashboard"
 	"clivpn/internal/orchestration"
+	"clivpn/internal/storage"
 )
 
 const settingOperatorObjective = "operator_performance_objective"
@@ -143,14 +144,19 @@ func (b *Bot) buildDashboardModel(ctx context.Context) dashboard.Model {
 		}
 	}
 
+	localNodeID := ""
+	if b.deps.Config != nil {
+		localNodeID = b.deps.Config.Panel.NodeID
+	}
 	return dashboard.Build(ctx, dashboard.Sources{
-		Version:   b.cfg.Version,
-		Mode:      autoFacts.Mode,
-		Objective: b.currentObjective(),
-		Store:     b.deps.Store,
-		Autopilot: autoFacts,
-		Readiness: readFacts,
-		N8N:       n8nFacts,
+		Version:     b.cfg.Version,
+		Mode:        autoFacts.Mode,
+		Objective:   b.currentObjective(),
+		Store:       b.deps.Store,
+		LocalNodeID: localNodeID,
+		Autopilot:   autoFacts,
+		Readiness:   readFacts,
+		N8N:         n8nFacts,
 		AI: dashboard.AIFacts{
 			Enabled:   b.deps.AIConfig.Enabled,
 			Provider:  b.deps.AIConfig.APIBaseURL,
@@ -532,9 +538,10 @@ func (b *Bot) uxInfraViewPage(ctx context.Context, page int) (string, *InlineKey
 	var sb strings.Builder
 	sb.WriteString(localized(b.cfg.Language, "<b>🖥️ اینباندها، سرورها و قفل‌های حفاظتی</b>\n\n", "<b>🖥️ Inbounds, Servers & Protection Locks</b>\n\n"))
 	online := 0
-	now := time.Now()
+	now := time.Now().UTC()
 	for _, n := range nodes {
-		if n.Online && now.Sub(n.LastHeartbeat) < 3*time.Minute {
+		hb := storage.ResolveNodeHeartbeat(n, b.localNodeID(), now, storage.NodeStaleThreshold)
+		if !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent) {
 			online++
 		}
 	}

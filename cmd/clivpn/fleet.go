@@ -75,7 +75,7 @@ func runFleetCLI(out io.Writer, args []string) error {
 	}
 	defer store.Close()
 	now := time.Now().UTC()
-	_, _ = store.SweepStaleNodes(now, storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion)
+	_, _ = store.SweepStaleNodesWithPolicy(now, cfg.Panel.NodeID, storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion)
 
 	switch sub {
 	case "status", "list":
@@ -95,43 +95,75 @@ func runFleetCLI(out io.Writer, args []string) error {
 			"action_required": 0,
 			"upgrading":       0,
 			"rollback":        0,
+			"unknown":         0,
+			"conflict":        0,
 		}
+		localNodeID := strings.TrimSpace(cfg.Panel.NodeID)
+		resolved := make([]storage.NodeHeartbeat, 0, len(nodes))
 		for _, n := range nodes {
-			st := n.Status
-			if st == "" {
-				if n.Online {
-					st = storage.NodeStatusOnline
-				} else {
-					st = storage.NodeStatusRegistered
-				}
+			hb := storage.ResolveNodeHeartbeat(n, localNodeID, now, storage.NodeStaleThreshold)
+			resolved = append(resolved, hb)
+			if n.Status != "" {
+				counts[n.Status]++
 			}
-			counts[st]++
+		}
+		// Lifecycle counts come from the shared resolved view, not from a second
+		// interpretation of raw timestamps.
+		counts["online"], counts["stale"], counts["unknown"], counts["conflict"] = 0, 0, 0, 0
+		for _, hb := range resolved {
+			switch {
+			case hb.Status == storage.NodeStatusActionRequired || hb.Status == storage.NodeStatusRollback || hb.Status == storage.NodeStatusUpgrading:
+			case hb.Role == storage.NodeRoleConflict:
+				counts["conflict"]++
+			case hb.Role == storage.NodeRoleUnknown:
+				counts["unknown"]++
+			case hb.Stale:
+				counts["stale"]++
+			default:
+				counts["online"]++
+			}
 		}
 		if *asJSON {
+			summaries := make([]storage.HeartbeatSummary, 0, len(resolved))
+			for _, hb := range resolved {
+				summaries = append(summaries, hb.Summary())
+			}
 			return json.NewEncoder(out).Encode(map[string]any{
-				"counts": counts,
-				"nodes":  nodes,
+				"counts":        counts,
+				"local_node_id": localNodeID,
+				"nodes":         summaries,
+				"inventory":     nodes,
 			})
 		}
-		fmt.Fprintf(out, "Fleet Status: total=%d online=%d registered=%d stale=%d incompatible=%d action_required=%d\n",
-			counts["total"], counts["online"], counts["registered"], counts["stale"], counts["incompatible"], counts["action_required"])
+		fmt.Fprintf(out, "Fleet Status: total=%d online=%d stale=%d unknown=%d conflict=%d incompatible=%d action_required=%d upgrading=%d rollback=%d\n",
+			counts["total"], counts["online"], counts["stale"], counts["unknown"], counts["conflict"],
+			counts["incompatible"], counts["action_required"], counts["upgrading"], counts["rollback"])
 		if len(nodes) == 0 {
 			fmt.Fprintln(out, "No nodes registered yet. Run 'clivpn sync' or issue an enrollment token with 'clivpn fleet enroll-token --node-id <id>'.")
 			return nil
 		}
-		for _, n := range nodes {
-			verStr := n.AgentVersion
+		age := func(at time.Time) string {
+			if at.IsZero() || at.Unix() <= 0 {
+				return "-"
+			}
+			return fmt.Sprintf("%ds", int(now.Sub(at).Seconds()))
+		}
+		for _, hb := range resolved {
+			ageStr := "never"
+			if hb.AgeSeconds >= 0 {
+				ageStr = fmt.Sprintf("%ds", hb.AgeSeconds)
+			}
+			verStr := hb.AgentVersion
 			if verStr == "" {
-				verStr = "-"
+				verStr = "unknown"
 			}
-			hbStr := "never"
-			if !n.LastAgentHeartbeat.IsZero() {
-				hbStr = fmt.Sprintf("%ds ago", int(now.Sub(n.LastAgentHeartbeat).Seconds()))
-			} else if !n.LastHeartbeat.IsZero() && n.LastHeartbeat.Unix() > 0 {
-				hbStr = fmt.Sprintf("%ds ago", int(now.Sub(n.LastHeartbeat).Seconds()))
+			reason := hb.StatusReason
+			if reason == "" {
+				reason = hb.Reason
 			}
-			fmt.Fprintf(out, "  %-16s status=%-15s version=%-10s hb=%-10s pps=%.1f ports=%d %s\n",
-				n.ID, n.Status, verStr, hbStr, n.PPS, n.PortsObserved, n.StatusReason)
+			fmt.Fprintf(out, "  %-16s role=%-13s source=%-19s age=%-8s status=%-15s collector=%-8s agent=%-8s panel=%-8s ver=%-10s %s\n",
+				hb.NodeID, hb.Role, hb.HeartbeatSource, ageStr, hb.Status,
+				age(hb.LocalCollectorAt), age(hb.AgentHeartbeatAt), age(hb.PanelSeenAt), verStr, reason)
 		}
 		return nil
 

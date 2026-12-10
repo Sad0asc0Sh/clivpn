@@ -1060,3 +1060,12 @@ func (b *Bot) aiResultView(report string) string {
 	}
 	return "<b>🤖 تحلیل هوش مصنوعی مسیرها و ضد-DPI</b>\n\n" + html.EscapeString(strings.TrimSpace(report))
 }
+
+// localNodeID returns the configured panel-host identity, if available. It is used to
+// resolve role-aware heartbeat sources consistently across every Telegram view.
+func (b *Bot) localNodeID() string {
+	if b.deps.Config != nil {
+		return strings.TrimSpace(b.deps.Config.Panel.NodeID)
+	}
+	return ""
+}

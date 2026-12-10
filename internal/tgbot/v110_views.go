@@ -436,24 +436,26 @@ func (b *Bot) uxFleetViewPage(ctx context.Context, page int) (string, *InlineKey
 			"No fleet nodes registered yet. Run <code>clivpn fleet enroll-token</code> on the panel."))
 	} else {
 		now := time.Now().UTC()
+		localNodeID := ""
+		if b.deps.Config != nil {
+			localNodeID = b.deps.Config.Panel.NodeID
+		}
 		for _, n := range nodes[startIdx:endIdx] {
-			stLabel := localizeNodeStatus(b.cfg.Language, n.Status, n.Online)
-			ver := nonEmptyStr(n.AgentVersion, "-")
-			hb := n.LastAgentHeartbeat
-			if hb.IsZero() {
-				hb = n.LastHeartbeat
-			}
+			hb := storage.ResolveNodeHeartbeat(n, localNodeID, now, storage.NodeStaleThreshold)
+			stLabel := localizeNodeStatus(b.cfg.Language, hb.Status, !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent))
+			ver := nonEmptyStr(hb.AgentVersion, localized(b.cfg.Language, "نامشخص", "unknown"))
 			hbStr := localized(b.cfg.Language, "هرگز", "never")
-			if !hb.IsZero() {
-				hbStr = fmt.Sprintf("%ds", int(now.Sub(hb).Seconds()))
+			if hb.AgeSeconds >= 0 {
+				hbStr = fmt.Sprintf("%s %ds", hb.HeartbeatSource, hb.AgeSeconds)
 			}
-			fmt.Fprintf(&sb, "• <b>%s</b> — %s\n  ver=<code>%s</code> | hb=%s",
-				html.EscapeString(b.nodeDisplay(n.ID)), html.EscapeString(stLabel), html.EscapeString(ver), html.EscapeString(hbStr))
+			fmt.Fprintf(&sb, "• <b>%s</b> — %s\n  role=<code>%s</code> | hb=%s | ver=<code>%s</code>",
+				html.EscapeString(b.nodeDisplay(n.ID)), html.EscapeString(stLabel), html.EscapeString(hb.Role),
+				html.EscapeString(hbStr), html.EscapeString(ver))
 			if n.DesiredVersion != "" && n.UpgradeState != "" {
 				fmt.Fprintf(&sb, " | upg=<code>%s→%s</code>", html.EscapeString(n.DesiredVersion), html.EscapeString(n.UpgradeState))
 			}
 			sb.WriteString("\n")
-			if reason := truncateField(n.StatusReason, 80); reason != "" {
+			if reason := truncateField(firstNonEmptyString(hb.StatusReason, hb.Reason), 80); reason != "" {
 				fmt.Fprintf(&sb, "  <i>%s</i>\n", html.EscapeString(reason))
 			}
 		}
@@ -687,7 +689,11 @@ func (b *Bot) runBuiltinRepair(_ context.Context, action, actor string) (string,
 		if b.deps.Store == nil {
 			return "", fmt.Errorf("panel store is unavailable")
 		}
-		n, err := b.deps.Store.SweepStaleNodes(time.Now().UTC(), storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion)
+		localNodeID := ""
+		if b.deps.Config != nil {
+			localNodeID = b.deps.Config.Panel.NodeID
+		}
+		n, err := b.deps.Store.SweepStaleNodesWithPolicy(time.Now().UTC(), localNodeID, storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion)
 		if err != nil {
 			return "", err
 		}

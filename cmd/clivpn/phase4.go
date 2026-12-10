@@ -50,10 +50,11 @@ func gatherStatus(cfg *config.Config) tui.StatusInfo {
 		}
 		if store, err := storage.Open(cfg.Storage.DBPath); err == nil {
 			nodes, _ := store.Nodes()
-			now := time.Now().Unix()
+			now := time.Now().UTC()
 			for _, n := range nodes {
 				info.NodesTotal++
-				if n.Online && now-n.LastHeartbeat.Unix() < 180 {
+				hb := storage.ResolveNodeHeartbeat(n, cfg.Panel.NodeID, now, storage.NodeStaleThreshold)
+				if !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent) {
 					info.NodesOnline++
 				}
 			}

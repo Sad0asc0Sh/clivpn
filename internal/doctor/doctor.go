@@ -228,9 +228,14 @@ func RunWithStore(ctx context.Context, cfg *config.Config, store *storage.Store,
 	if store != nil {
 		nodes, _ := store.Nodes()
 		online := 0
-		now := time.Now().Unix()
+		now := time.Now().UTC()
+		localNodeID := ""
+		if cfg != nil {
+			localNodeID = cfg.Panel.NodeID
+		}
 		for _, nd := range nodes {
-			if nd.Online && now-nd.LastHeartbeat.Unix() < 180 {
+			hb := storage.ResolveNodeHeartbeat(nd, localNodeID, now, storage.NodeStaleThreshold)
+			if !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent) {
 				online++
 			}
 		}

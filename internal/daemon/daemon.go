@@ -695,7 +695,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 					}
 					return fmt.Sprintf("mode=%s synchronized", ms.EffectiveMode), nil
 				case "sweep_nodes":
-					n, err := store.SweepStaleNodes(time.Now().UTC(), storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion)
+					n, err := store.SweepStaleNodesWithPolicy(time.Now().UTC(), nodeID, storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion)
 					if err != nil {
 						return "", err
 					}
@@ -816,7 +816,7 @@ func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions 
 			_, _ = MigrateLegacyNodeTokens(store)
 			api.SetTokens(loadTokens(store))
 		case <-staleTick.C:
-			_, _ = store.SweepStaleNodes(time.Now().UTC(), storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion)
+			_, _ = store.SweepStaleNodesWithPolicy(time.Now().UTC(), nodeID, storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion)
 			_ = store.PruneNodeNonces(time.Now().UTC())
 		case <-autoTick.C:
 			if cfg.Automation.Enabled && autoBusy.CompareAndSwap(false, true) {

@@ -388,7 +388,8 @@ func (rt *Runtime) BuildDashboard(ctx context.Context, version string) dashboard
 		now := time.Now().UTC()
 		if nodes, err := rt.Store.Nodes(); err == nil {
 			for _, n := range nodes {
-				if n.Online && now.Sub(n.LastHeartbeat) < 15*time.Minute {
+				hb := storage.ResolveNodeHeartbeat(n, rt.cfg.Panel.NodeID, now, storage.NodeStaleThreshold)
+				if !hb.Stale && (hb.Role == storage.NodeRoleLocalPanel || hb.Role == storage.NodeRoleRemoteAgent) {
 					truth.IntegrationsConnected++
 					break
 				}
@@ -418,16 +419,17 @@ func (rt *Runtime) BuildDashboard(ctx context.Context, version string) dashboard
 	}
 
 	return dashboard.Build(ctx, dashboard.Sources{
-		Version:   version,
-		Mode:      mode,
-		Objective: objective,
-		Store:     rt.Store,
-		Autopilot: autoFacts,
-		Readiness: readFacts,
-		N8N:       n8nFacts,
-		AI:        aiFacts,
-		DNS:       dnsFacts,
-		Truth:     truth,
+		Version:     version,
+		Mode:        mode,
+		Objective:   objective,
+		Store:       rt.Store,
+		LocalNodeID: rt.cfg.Panel.NodeID,
+		Autopilot:   autoFacts,
+		Readiness:   readFacts,
+		N8N:         n8nFacts,
+		AI:          aiFacts,
+		DNS:         dnsFacts,
+		Truth:       truth,
 	})
 }
 

@@ -176,7 +176,7 @@ func RunStartupReconciliation(
 	}
 
 	// 6. Sweep stale/incompatible node agents cleanly on startup.
-	if swept, serr := store.SweepStaleNodes(now, storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion); serr == nil {
+	if swept, serr := store.SweepStaleNodesWithPolicy(now, cfg.Panel.NodeID, storage.NodeStaleThreshold, xuisync.DefaultMinCompatibleNodeVersion); serr == nil {
 		sum.SweptNodes = swept
 	}
 
