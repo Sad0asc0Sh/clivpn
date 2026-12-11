@@ -371,7 +371,7 @@ func PanelExternalURL(cfg *config.Config) string {
 // RunPanel runs the master-panel daemon. The optional version is displayed in
 // the Telegram dashboard and defaults to the current release.
 func RunPanel(ctx context.Context, cfg *config.Config, cfgPath string, versions ...string) error {
-	panelVersion := "v1.10.0"
+	panelVersion := "v1.13.0"
 	if len(versions) > 0 && versions[0] != "" {
 		panelVersion = versions[0]
 	}
@@ -1031,7 +1031,7 @@ func StageNodeUpgrade(ctx context.Context, client *xuisync.NodeClient, d *xuisyn
 // bounded exponential backoff + jitter reconnects, signed health reporting, and
 // graceful shutdown flushing.
 func RunNode(ctx context.Context, cfg *config.Config, versions ...string) error {
-	nodeVer := "v1.10.0"
+	nodeVer := "v1.13.0"
 	if len(versions) > 0 && strings.TrimSpace(versions[0]) != "" {
 		nodeVer = strings.TrimSpace(versions[0])
 	}

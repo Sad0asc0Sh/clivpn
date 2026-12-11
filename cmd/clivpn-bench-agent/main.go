@@ -20,7 +20,7 @@ import (
 	"clivpn/internal/benchmark/endpoint"
 )
 
-var version = "v1.7.0"
+var version = "v1.13.0"
 
 func main() {
 	if err := runAgentCLI(os.Stdout, os.Args[1:]); err != nil {

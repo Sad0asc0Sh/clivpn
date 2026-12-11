@@ -34,7 +34,7 @@ const (
 	// MaxMessageBytes is Telegram's maximum UTF-8 message size.
 	MaxMessageBytes   = 4096
 	defaultAPIBase    = "https://api.telegram.org"
-	defaultVersion    = "v1.10.0"
+	defaultVersion    = "v1.13.0"
 	planTTL           = 15 * time.Minute
 	defaultPollSecond = 25
 )
