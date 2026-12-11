@@ -329,25 +329,25 @@ type SanitizedInboundSummary struct {
 	NodeAttribution       string   `json:"node_attribution,omitempty"`
 	NodeAttributionSource string   `json:"node_attribution_source,omitempty"`
 	InboundID             int      `json:"inbound_id"`
-	DisplayName        string   `json:"display_name,omitempty"`
-	Protocol           string   `json:"protocol"`
-	Transport          string   `json:"transport,omitempty"`
-	Security           string   `json:"security,omitempty"`
-	ListenerPort       int      `json:"listener_port"`
-	AdvertisedPort     int      `json:"advertised_port,omitempty"`
-	Enable             bool     `json:"enable"`
-	PresentUpstream    bool     `json:"present_upstream"`
-	Stale              bool     `json:"stale,omitempty"`
-	ObjectiveClass     string   `json:"objective_class"`
-	RevisionNumber     int64    `json:"revision_number"`
-	ConfigRevision     string   `json:"config_revision,omitempty"`
-	Protected          bool     `json:"protected,omitempty"`
-	Frozen             bool     `json:"frozen,omitempty"`
-	ClientCount        int      `json:"client_count,omitempty"`
-	ClientCountKnown   bool     `json:"client_count_known,omitempty"`
-	PublicHostnames    []string `json:"public_hostnames,omitempty"`
-	CertSNI            string   `json:"cert_sni,omitempty"`
-	RelatedRecordCount int      `json:"related_record_count,omitempty"`
+	DisplayName           string   `json:"display_name,omitempty"`
+	Protocol              string   `json:"protocol"`
+	Transport             string   `json:"transport,omitempty"`
+	Security              string   `json:"security,omitempty"`
+	ListenerPort          int      `json:"listener_port"`
+	AdvertisedPort        int      `json:"advertised_port,omitempty"`
+	Enable                bool     `json:"enable"`
+	PresentUpstream       bool     `json:"present_upstream"`
+	Stale                 bool     `json:"stale,omitempty"`
+	ObjectiveClass        string   `json:"objective_class"`
+	RevisionNumber        int64    `json:"revision_number"`
+	ConfigRevision        string   `json:"config_revision,omitempty"`
+	Protected             bool     `json:"protected,omitempty"`
+	Frozen                bool     `json:"frozen,omitempty"`
+	ClientCount           int      `json:"client_count,omitempty"`
+	ClientCountKnown      bool     `json:"client_count_known,omitempty"`
+	PublicHostnames       []string `json:"public_hostnames,omitempty"`
+	CertSNI               string   `json:"cert_sni,omitempty"`
+	RelatedRecordCount    int      `json:"related_record_count,omitempty"`
 }
 
 // SanitizedDependencyEdgeSummary exposes a redacted relationship in the infrastructure dependency graph.
