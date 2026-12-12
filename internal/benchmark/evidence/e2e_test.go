@@ -226,9 +226,17 @@ func TestEndToEndAgentEndpointEvidenceFlow(t *testing.T) {
 		t.Fatalf("unexpected AggregateToMeasurement projection: %+v", meas)
 	}
 
-	// Verify production inbound remained completely untouched.
+	// Verify production inbound remained completely untouched. Lifecycle
+	// bookkeeping (last_seen_at) is intentionally not part of the identity.
 	inbs, err := st.Inbounds()
-	if err != nil || len(inbs) != 1 || inbs[0] != origInbound {
-		t.Fatalf("production inbound mutated unexpectedly: got %+v err=%v", inbs, err)
+	if err != nil || len(inbs) != 1 {
+		t.Fatalf("production inbound missing: got %+v err=%v", inbs, err)
+	}
+	got := inbs[0]
+	if got.ID != origInbound.ID || got.NodeID != origInbound.NodeID || got.Port != origInbound.Port ||
+		got.Protocol != origInbound.Protocol || got.Transport != origInbound.Transport ||
+		got.Security != origInbound.Security || got.Tag != origInbound.Tag || got.Direct != origInbound.Direct ||
+		got.Stale {
+		t.Fatalf("production inbound mutated unexpectedly: got %+v want %+v", got, origInbound)
 	}
 }

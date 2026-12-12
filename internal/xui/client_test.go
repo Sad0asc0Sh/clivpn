@@ -82,6 +82,53 @@ func mockPanel(t *testing.T, requireToken string, slim bool) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
+func TestExcludeFromSubIsParsedOnlyWhenActuallyPresent(t *testing.T) {
+	mux := http.NewServeMux()
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": []map[string]any{
+			{"id": 1, "port": 1001, "protocol": "vless", "remark": "a", "enable": true, "exclude_from_sub": 1,
+				"streamSettings": map[string]any{"network": "tcp", "security": "none"}},
+			{"id": 2, "port": 1002, "protocol": "vless", "remark": "b", "enable": true, "excludeFromSub": true,
+				"streamSettings": map[string]any{"network": "tcp", "security": "none"}},
+			{"id": 3, "port": 1003, "protocol": "vless", "remark": "c", "enable": true,
+				"streamSettings": map[string]any{"network": "tcp", "security": "none"}},
+			{"id": 4, "port": 1004, "protocol": "vless", "remark": "d", "enable": true, "exclude_from_sub": "false",
+				"streamSettings": map[string]any{"network": "tcp", "security": "none"}},
+			{"id": 5, "port": 1005, "protocol": "vless", "remark": "e", "enable": true,
+				"settings":       map[string]any{"exclude_from_sub": true, "clients": []any{}},
+				"streamSettings": map[string]any{"network": "tcp", "security": "none"}},
+		}})
+	}
+	mux.HandleFunc("/panel/api/inbounds/list/slim", handler)
+	mux.HandleFunc("/panel/api/inbounds/list", handler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, _ := NewClient(srv.URL, "tok", "", "")
+	inbs, err := c.ListInbounds()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbs) != 5 {
+		t.Fatalf("got %d inbounds", len(inbs))
+	}
+	if !inbs[0].ExcludeFromSubKnown || !inbs[0].ExcludeFromSub {
+		t.Fatalf("numeric 1 must be known true: %+v", inbs[0])
+	}
+	if !inbs[1].ExcludeFromSubKnown || !inbs[1].ExcludeFromSub {
+		t.Fatalf("camelCase true must be known true: %+v", inbs[1])
+	}
+	if inbs[2].ExcludeFromSubKnown {
+		t.Fatalf("absent field must stay unknown, never guessed false: %+v", inbs[2])
+	}
+	if !inbs[3].ExcludeFromSubKnown || inbs[3].ExcludeFromSub {
+		t.Fatalf("string false must be known false: %+v", inbs[3])
+	}
+	if !inbs[4].ExcludeFromSubKnown || !inbs[4].ExcludeFromSub {
+		t.Fatalf("settings fallback must be known true: %+v", inbs[4])
+	}
+}
+
 func TestSlimEndpointPreferred(t *testing.T) {
 	var hitSlim, hitFull bool
 	mux := http.NewServeMux()

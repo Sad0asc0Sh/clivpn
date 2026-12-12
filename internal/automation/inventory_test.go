@@ -1,6 +1,7 @@
 package automation
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -222,5 +223,86 @@ func TestPhase2MultiNodeGraphObjectiveSeparationAndAIRedaction(t *testing.T) {
 		if strings.Contains(payload, secret) {
 			t.Fatalf("secret or raw IP %q leaked into AI payload:\n%s", secret, payload)
 		}
+	}
+}
+
+func TestInfraInventoryCountsSeparateStaleAndDuplicateNames(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "counts.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 8, 18, 0, 0, 0, time.UTC)
+
+	// 20 identities, only 14 distinct display names: ids 15..20 repeat 1..6.
+	// Among the 15 current: 7 disabled, 3 excluded from subscription, 5 eligible.
+	var all []storage.InboundDigitalTwinRecord
+	for id := 1; id <= 20; id++ {
+		enable := true
+		exclude := false
+		if id <= 7 {
+			enable = false
+		} else if id <= 10 {
+			exclude = true
+		}
+		all = append(all, BuildInboundDigitalTwin("panel-counts", "master", "Master", xui.Inbound{
+			ID: id, Port: uint16(20000 + id), Protocol: "vless", Transport: "tcp", Security: "tls",
+			Remark: fmt.Sprintf("🌐 Edge %d", ((id-1)%14)+1), Enable: enable,
+			ExcludeFromSub: exclude, ExcludeFromSubKnown: true,
+			ClientCount: 2, ClientCountKnown: true,
+		}))
+	}
+	if _, err := SyncMultiNodeXUIInventory(st, "panel-counts", all, true, now); err != nil {
+		t.Fatal(err)
+	}
+	// Upstream now exposes only 15: the other 5 become tombstones.
+	rep, err := SyncMultiNodeXUIInventory(st, "panel-counts", all[:15], true, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.InboundCount != 15 || rep.StaleInbounds != 5 || rep.TotalInboundRecords != 20 {
+		t.Fatalf("identity counts = current:%d stale:%d total:%d, want 15/5/20",
+			rep.InboundCount, rep.StaleInbounds, rep.TotalInboundRecords)
+	}
+	if rep.EnabledCount != 8 || rep.DisabledCount != 7 {
+		t.Fatalf("enabled/disabled = %d/%d, want 8/7", rep.EnabledCount, rep.DisabledCount)
+	}
+	if rep.SubEligibleInbounds != 5 || rep.SubExcludedInbounds != 3 || rep.SubEligibilityUnknown != 0 {
+		t.Fatalf("subscription split = eligible:%d excluded:%d unknown:%d, want 5/3/0",
+			rep.SubEligibleInbounds, rep.SubExcludedInbounds, rep.SubEligibilityUnknown)
+	}
+	if rep.ClientAttachments != 30 || rep.ClientAttachmentsKnown != 15 {
+		t.Fatalf("client attachments = %d in %d inbounds, want 30 in 15", rep.ClientAttachments, rep.ClientAttachmentsKnown)
+	}
+	if rep.UniqueInboundNames != 14 {
+		t.Fatalf("unique display names = %d, want 14", rep.UniqueInboundNames)
+	}
+	if rep.DuplicateInboundRows != 2 {
+		t.Fatalf("duplicate-name rows = %d, want 2", rep.DuplicateInboundRows)
+	}
+	// 14 is a name count, never an identity count: the current identity count is 15.
+	if rep.InboundCount == rep.UniqueInboundNames {
+		t.Fatalf("identity count %d must not collapse into the distinct-name count", rep.InboundCount)
+	}
+	if rep.UnmatchedInboundCnt != 15 || rep.StaleUnmatchedInboundCnt != 5 {
+		t.Fatalf("unmatched split = current:%d stale:%d, want 15/5",
+			rep.UnmatchedInboundCnt, rep.StaleUnmatchedInboundCnt)
+	}
+}
+
+func TestSubEligibilityIsUnknownWhenPanelFlagIsAbsent(t *testing.T) {
+	tw := BuildInboundDigitalTwin("panel-u", "master", "Master", xui.Inbound{
+		ID: 1, Port: 443, Protocol: "vless", Remark: "Unknown flag", Enable: true,
+	})
+	if tw.SubEligible || tw.SubExclusionReason != storage.SubExclusionUnknown {
+		t.Fatalf("absent exclude_from_sub must be explicit unknown, got eligible=%v reason=%q",
+			tw.SubEligible, tw.SubExclusionReason)
+	}
+	disabled := BuildInboundDigitalTwin("panel-u", "master", "Master", xui.Inbound{
+		ID: 2, Port: 8443, Protocol: "vless", Remark: "Disabled", Enable: false,
+		ExcludeFromSubKnown: false,
+	})
+	if disabled.SubEligible || disabled.SubExclusionReason != storage.SubExclusionDisabled {
+		t.Fatalf("disabled inbound must be reported disabled regardless of exclusion metadata: %+v", disabled)
 	}
 }

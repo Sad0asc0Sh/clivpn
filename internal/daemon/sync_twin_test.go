@@ -80,14 +80,23 @@ func TestSyncOncePopulatesTwinsAndPreservesSnapshotOnPanelFailure(t *testing.T) 
 		t.Fatalf("expected dependency edges after SyncOnce, got len=%d err=%v", len(edges), err)
 	}
 
-	// Simulate panel downtime: existing twin must be retained and marked stale (no silent deletion).
+	// Simulate panel downtime: the last-known-good twin is retained as current;
+	// the failure is reported through sync status, not by pretending the inbound vanished.
 	failMode.Store(true)
 	if _, err := SyncOnce(cfg, st); err == nil {
 		t.Fatal("expected SyncOnce error when panel is unavailable")
 	}
 	twAfterErr, ok, err := st.GetInboundDigitalTwin("master", 1)
-	if err != nil || !ok || !twAfterErr.Stale {
-		t.Fatalf("expected retained stale twin after panel error: ok=%v err=%v tw=%+v", ok, err, twAfterErr)
+	if err != nil || !ok || twAfterErr.Stale || !twAfterErr.PresentUpstream {
+		t.Fatalf("expected retained last-known-good twin after panel error: ok=%v err=%v tw=%+v", ok, err, twAfterErr)
+	}
+	// Current-filtered queries must still include it, while the panel status is unavailable.
+	if list, _ := st.ListInboundDigitalTwins(storage.InboundTwinFilter{}); len(list) != 1 {
+		t.Fatalf("last-known-good twin disappeared from current list: %+v", list)
+	}
+	statuses, _ := st.ListInfraSyncStatuses(storage.InfraSyncTargetPanel)
+	if len(statuses) != 1 || statuses[0].Status != storage.InfraSyncStatusUnavailable || statuses[0].LastSuccessAt.IsZero() {
+		t.Fatalf("panel failure not reflected in sync status: %+v", statuses)
 	}
 	if writes.Load() != 0 {
 		t.Fatalf("expected zero panel writes, got %d", writes.Load())

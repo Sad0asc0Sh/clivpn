@@ -39,21 +39,29 @@ type SyncOptions struct {
 	Zones        []string      // optional zone filter (defaults to dns_manager.allowed_zones)
 	ForceFullDNS bool          // bypass DNS change-event fast-path when true
 	Timeout      time.Duration // optional per-pass timeout bound
+	// DryRun previews panel reconciliation and never writes inventory or sync status.
+	DryRun bool
 }
 
 // SyncTargetOutcome captures the read-only synchronization result for one subsystem target.
 type SyncTargetOutcome struct {
-	TargetKey        string    `json:"target_key"`
-	TargetType       string    `json:"target_type"`
-	ProviderName     string    `json:"provider_name"`
-	SyncMode         string    `json:"sync_mode"`
-	Status           string    `json:"status"`
-	RecordsObserved  int       `json:"records_observed"`
-	DriftDetected    int       `json:"drift_detected"`
-	SkippedNoChanges bool      `json:"skipped_no_changes,omitempty"`
-	Error            string    `json:"error,omitempty"`
-	DurationMs       int64     `json:"duration_ms"`
-	LastSuccessAt    time.Time `json:"last_success_at,omitempty"`
+	TargetKey         string                           `json:"target_key"`
+	TargetType        string                           `json:"target_type"`
+	ProviderName      string                           `json:"provider_name"`
+	SyncMode          string                           `json:"sync_mode"`
+	Status            string                           `json:"status"`
+	RecordsObserved   int                              `json:"records_observed"`
+	CurrentRecords    int                              `json:"current_records"`
+	StaleRecords      int                              `json:"stale_records"`
+	PrunedRecords     int                              `json:"pruned_records"`
+	DriftDetected     int                              `json:"drift_detected"`
+	SkippedNoChanges  bool                             `json:"skipped_no_changes,omitempty"`
+	DryRun            bool                             `json:"dry_run,omitempty"`
+	TwinsWouldBeStale int                              `json:"twins_would_be_stale,omitempty"`
+	Preview           *storage.InboundReconcilePreview `json:"preview,omitempty"`
+	Error             string                           `json:"error,omitempty"`
+	DurationMs        int64                            `json:"duration_ms"`
+	LastSuccessAt     time.Time                        `json:"last_success_at,omitempty"`
 }
 
 // SyncAllResult summarizes a unified live synchronization pass across panel, DNS, graph, and health.
@@ -329,6 +337,13 @@ func (s *SyncCoordinator) syncAllInner(ctx context.Context, opts SyncOptions) (S
 	runCtx, cancel := s.withTimeout(ctx, maxSyncDuration(timeout, 45*time.Second))
 	defer cancel()
 
+	if opts.DryRun {
+		po, _, perr := s.syncPanelDirect(runCtx, opts, trigger, runID)
+		out.PanelOutcome = &po
+		out.CompletedAt = s.now().UTC()
+		return out, perr
+	}
+
 	sem := make(chan struct{}, s.concurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -353,7 +368,7 @@ func (s *SyncCoordinator) syncAllInner(ctx context.Context, opts SyncOptions) (S
 			mu.Unlock()
 			return
 		}
-		po, drifts, perr := s.syncPanelDirect(runCtx, trigger, runID)
+		po, drifts, perr := s.syncPanelDirect(runCtx, opts, trigger, runID)
 		mu.Lock()
 		out.PanelOutcome = &po
 		out.DriftEvents = append(out.DriftEvents, drifts...)
@@ -459,8 +474,10 @@ func (s *SyncCoordinator) SyncPanel(ctx context.Context, opts SyncOptions) (Sync
 
 		runID := newID("sync-panel")
 		trigger := firstNonEmpty(opts.Trigger, "periodic")
-		o, _, serr := s.syncPanelDirect(runCtx, trigger, runID)
-		_, _, _ = s.rebuildGraphWithDrift(runID, s.now().UTC())
+		o, _, serr := s.syncPanelDirect(runCtx, opts, trigger, runID)
+		if !opts.DryRun {
+			_, _, _ = s.rebuildGraphWithDrift(runID, s.now().UTC())
+		}
 		return o, serr
 	})
 	if err != nil && raw == nil {
@@ -523,7 +540,7 @@ func (s *SyncCoordinator) SyncServiceHealth(ctx context.Context, trigger string)
 	return o, err
 }
 
-func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID string) (SyncTargetOutcome, []storage.InfraDriftEventRecord, error) {
+func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, opts SyncOptions, trigger, runID string) (SyncTargetOutcome, []storage.InfraDriftEventRecord, error) {
 	start := s.now().UTC()
 	client, err := s.panelFactory(s.cfg)
 	if err != nil {
@@ -543,7 +560,9 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 
 	panelID := client.PanelIdentity()
 	targetKey := "panel:" + panelID
-	_ = s.store.BeginInfraSyncAttempt(targetKey, storage.InfraSyncTargetPanel, "3x-ui", "3x-ui "+panelID, trigger, start)
+	if !opts.DryRun {
+		_ = s.store.BeginInfraSyncAttempt(targetKey, storage.InfraSyncTargetPanel, "3x-ui", "3x-ui "+panelID, trigger, start)
+	}
 
 	prevStatus, hasPrevStatus, _ := s.store.GetInfraSyncStatus(targetKey)
 	prevTwins, _ := s.store.ListInboundDigitalTwins(storage.InboundTwinFilter{PanelID: panelID, IncludeStale: true})
@@ -551,7 +570,9 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 
 	if err := client.LoginContext(ctx); err != nil {
 		now := s.now().UTC()
-		_ = s.store.MarkPanelTwinsStale(panelID, now)
+		// A transport/auth failure is not evidence that an inbound disappeared.
+		// Keep the last-known-good twins current and expose the failure through
+		// infra_sync_status (unavailable + preserved last_success_at) instead.
 		msg := redactErr(err)
 		dur := elapsedMs(start, now)
 		_ = s.store.FinishInfraSyncFailure(targetKey, storage.InfraSyncTargetPanel, "3x-ui", "3x-ui "+panelID, "polling_fallback", storage.InfraSyncStatusUnavailable, msg, dur, now)
@@ -567,6 +588,19 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 		}, nil, err
 	}
 
+	// Separate current identities from tombstones once: a stale twin is never a
+	// current record even when the upstream change feed reports no changes.
+	prevCurrent, prevStale, prevTotal := 0, 0, len(prevTwins)
+	for _, tw := range prevTwins {
+		if tw.Stale || !tw.PresentUpstream {
+			prevStale++
+		} else {
+			prevCurrent++
+		}
+	}
+	if c, st, tot, cerr := CountInboundIdentities(s.store); cerr == nil {
+		prevCurrent, prevStale, prevTotal = c, st, tot
+	}
 	// Check change-event stream if enabled and panel already has a known good baseline (not on initial startup).
 	syncMode := "polling_fallback"
 	supportsEvents := false
@@ -591,10 +625,12 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 					SyncMode:              syncMode,
 					Status:                storage.InfraSyncStatusOK,
 					SupportsEvents:        true,
-					RecordsObserved:       len(prevTwins),
+					RecordsObserved:       prevCurrent,
+					CurrentRecords:        prevCurrent,
+					StaleRecords:          prevStale,
 					LastCursor:            nextCursor,
 					LastKnownGoodRevision: prevStatus.LastKnownGoodRevision,
-					LastKnownGoodSummary:  prevStatus.LastKnownGoodSummary,
+					LastKnownGoodSummary:  fmt.Sprintf("inbounds=%d current=%d stale=%d total=%d nodes=%d", prevCurrent, prevCurrent, prevStale, prevTotal, len(prevNodes)),
 					LastDurationMs:        dur,
 					LastAttemptAt:         now,
 					LastSuccessAt:         now,
@@ -606,7 +642,9 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 					ProviderName:     "3x-ui",
 					SyncMode:         syncMode,
 					Status:           storage.InfraSyncStatusOK,
-					RecordsObserved:  len(prevTwins),
+					RecordsObserved:  prevCurrent,
+					CurrentRecords:   prevCurrent,
+					StaleRecords:     prevStale,
 					SkippedNoChanges: true,
 					DurationMs:       dur,
 					LastSuccessAt:    now,
@@ -618,7 +656,8 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 	inbs, err := client.ListInboundsContext(ctx)
 	if err != nil {
 		now := s.now().UTC()
-		_ = s.store.MarkPanelTwinsStale(panelID, now)
+		// Preserve the last successful snapshot; a failed fetch proves nothing
+		// about upstream presence.
 		msg := redactErr(err)
 		dur := elapsedMs(start, now)
 		_ = s.store.FinishInfraSyncFailure(targetKey, storage.InfraSyncTargetPanel, "3x-ui", "3x-ui "+panelID, syncMode, storage.InfraSyncStatusUnavailable, msg, dur, now)
@@ -637,7 +676,7 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 	nodes, nerr := client.ListNodesContext(ctx)
 	if nerr != nil {
 		now := s.now().UTC()
-		_ = s.store.MarkPanelTwinsStale(panelID, now)
+		// Same as inbound fetch failure: retain last-known-good twins.
 		msg := redactErr(nerr)
 		dur := elapsedMs(start, now)
 		_ = s.store.FinishInfraSyncFailure(targetKey, storage.InfraSyncTargetPanel, "3x-ui", "3x-ui "+panelID, syncMode, storage.InfraSyncStatusDegraded, msg, dur, now)
@@ -733,11 +772,45 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 			break
 		}
 	}
-	if err := s.store.ReconcileInbounds(storage.InboundReconcileScope{
+	scope := storage.InboundReconcileScope{
 		SourceKey:   "panel:" + panelID,
 		Complete:    snapshotComplete,
 		AdoptLegacy: true,
-	}, sinbs); err != nil {
+	}
+	if opts.DryRun {
+		preview, perr := s.store.PreviewInboundReconcile(scope, sinbs)
+		if perr != nil {
+			return SyncTargetOutcome{TargetKey: targetKey, Status: storage.InfraSyncStatusError, Error: redactErr(perr)}, nil, perr
+		}
+		observedIDs := map[int]bool{}
+		for _, tw := range twins {
+			observedIDs[tw.InboundID] = true
+		}
+		twinsWouldBeStale := 0
+		if existing, lerr := s.store.ListInboundDigitalTwins(storage.InboundTwinFilter{PanelID: panelID, IncludeStale: true}); lerr == nil {
+			for _, tw := range existing {
+				if (tw.Stale || !tw.PresentUpstream) || observedIDs[tw.InboundID] {
+					continue
+				}
+				twinsWouldBeStale++
+			}
+		}
+		return SyncTargetOutcome{
+			TargetKey:         targetKey,
+			TargetType:        storage.InfraSyncTargetPanel,
+			ProviderName:      "3x-ui",
+			SyncMode:          trigger,
+			Status:            storage.InfraSyncStatusOK,
+			RecordsObserved:   len(inbs),
+			CurrentRecords:    prevCurrent,
+			StaleRecords:      preview.Stale,
+			DryRun:            true,
+			TwinsWouldBeStale: twinsWouldBeStale,
+			Preview:           &preview,
+			LastSuccessAt:     prevStatus.LastSuccessAt,
+		}, nil, nil
+	}
+	if err := s.store.ReconcileInbounds(scope, sinbs); err != nil {
 		return SyncTargetOutcome{TargetKey: targetKey, Status: storage.InfraSyncStatusError, Error: redactErr(err)}, nil, err
 	}
 	for _, n := range nodes {
@@ -752,6 +825,17 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 
 	afterNodes, _ := s.store.Nodes()
 	allTwinsAfter, _ := s.store.ListInboundDigitalTwins(storage.InboundTwinFilter{PanelID: panelID, IncludeStale: true})
+	currentTwins, staleTwins, totalTwins := 0, 0, len(allTwinsAfter)
+	for _, tw := range allTwinsAfter {
+		if tw.Stale || !tw.PresentUpstream {
+			staleTwins++
+		} else {
+			currentTwins++
+		}
+	}
+	if c, st, tot, cerr := CountInboundIdentities(s.store); cerr == nil {
+		currentTwins, staleTwins, totalTwins = c, st, tot
+	}
 	drifts := detectInboundAndNodeDrift(runID, panelID, prevTwins, allTwinsAfter, prevNodes, afterNodes, nodes, s.store, now)
 	if len(drifts) > 0 {
 		_ = s.store.RecordInfraDriftEvents(drifts)
@@ -767,11 +851,14 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 		SyncMode:              syncMode,
 		Status:                storage.InfraSyncStatusOK,
 		SupportsEvents:        supportsEvents,
-		RecordsObserved:       len(persistedTwins),
+		RecordsObserved:       len(inbs),
+		CurrentRecords:        currentTwins,
+		StaleRecords:          staleTwins,
+		PrunedRecords:         0,
 		DriftDetectedCount:    len(drifts),
 		LastCursor:            nextCursor,
 		LastKnownGoodRevision: lkgRev,
-		LastKnownGoodSummary:  fmt.Sprintf("inbounds=%d nodes=%d", len(persistedTwins), len(nodes)),
+		LastKnownGoodSummary:  fmt.Sprintf("inbounds=%d current=%d stale=%d total=%d nodes=%d", len(persistedTwins), currentTwins, staleTwins, totalTwins, len(nodes)),
 		LastDurationMs:        dur,
 		LastAttemptAt:         now,
 		LastSuccessAt:         now,
@@ -804,7 +891,10 @@ func (s *SyncCoordinator) syncPanelDirect(ctx context.Context, trigger, runID st
 		ProviderName:    "3x-ui",
 		SyncMode:        syncMode,
 		Status:          storage.InfraSyncStatusOK,
-		RecordsObserved: len(persistedTwins),
+		RecordsObserved: len(inbs),
+		CurrentRecords:  currentTwins,
+		StaleRecords:    staleTwins,
+		PrunedRecords:   0,
 		DriftDetected:   len(drifts),
 		DurationMs:      dur,
 		LastSuccessAt:   now,

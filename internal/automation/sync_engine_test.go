@@ -412,6 +412,11 @@ func TestPhase3SyncDriftDetectionNoAutoRevertAndActorAttribution(t *testing.T) {
 	if err != nil || oRefreshed.SkippedNoChanges || oRefreshed.DriftDetected == 0 {
 		t.Fatalf("expected change event to trigger refresh & detect drift (prevCalls=%d), got %+v err=%v", callsBefore, oRefreshed, err)
 	}
+	// The persisted panel status must not claim zero drift after real drift was detected.
+	panelStatuses, _ := st.ListInfraSyncStatuses(storage.InfraSyncTargetPanel)
+	if len(panelStatuses) != 1 || panelStatuses[0].DriftDetectedCount == 0 {
+		t.Fatalf("panel status hid detected drift: %+v", panelStatuses)
+	}
 	_ = res2
 }
 
@@ -464,7 +469,8 @@ func TestPhase3SyncFailureStaleSingleFlightTimeoutAndRestartRecovery(t *testing.
 		t.Fatalf("expected OK panel sync status, got %+v", stPanelOK)
 	}
 
-	// 2. Simulate panel & DNS outages: snapshots MUST be preserved and marked stale, not erased to zero.
+	// 2. Simulate panel & DNS outages: snapshots MUST be preserved. The panel twin
+	// stays last-known-good current (failure is in sync status); DNS keeps its stale mark.
 	pState.mu.Lock()
 	pState.failHTTP = true
 	pState.mu.Unlock()
@@ -476,8 +482,8 @@ func TestPhase3SyncFailureStaleSingleFlightTimeoutAndRestartRecovery(t *testing.
 	}
 	tws, _ := st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
 	dnsRecs, _ := st.ListDiscoveredDNSRecords(storage.DiscoveredDNSFilter{IncludeMissingUpstream: true})
-	if len(tws) != 1 || !tws[0].Stale || len(dnsRecs) != 1 || !dnsRecs[0].Stale {
-		t.Fatalf("expected stale snapshots preserved on outage, got tws=%+v dns=%+v", tws, dnsRecs)
+	if len(tws) != 1 || tws[0].Stale || !tws[0].PresentUpstream || len(dnsRecs) != 1 || !dnsRecs[0].Stale {
+		t.Fatalf("expected preserved snapshots on outage (panel LKG current, DNS stale), got tws=%+v dns=%+v", tws, dnsRecs)
 	}
 	stPanelFail, _, _ := st.GetInfraSyncStatus(stPanelOK.TargetKey)
 	if stPanelFail.ConsecutiveFailures != 1 || stPanelFail.LastSuccessAt.IsZero() {
@@ -638,6 +644,182 @@ func TestPhase6SyncCoordinatorEmitsAsyncAIIEvents(t *testing.T) {
 	} {
 		if !seen[want] {
 			t.Fatalf("expected async outbox event %q from SyncCoordinator, got %v", want, seen)
+		}
+	}
+}
+
+func TestSyncPanelDryRunNeverWritesInventoryOrStatus(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "dry-run.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 8, 21, 0, 0, 0, time.UTC)
+	for id := 1; id <= 20; id++ {
+		if err := st.UpsertInbounds([]storage.Inbound{{ID: id, NodeID: "master", Port: uint16(10000 + id), Protocol: "vless"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := &phase3MockPanelState{}
+	for id := 1; id <= 15; id++ {
+		state.inbounds = append(state.inbounds, map[string]any{
+			"id": id, "port": 10000 + id, "listen": "0.0.0.0", "protocol": "vless",
+			"remark": fmt.Sprintf("Edge %d", id), "enable": true,
+		})
+	}
+	srv := newPhase3MockPanel(t, state)
+	defer srv.Close()
+	cfg := config.Default()
+	cfg.Panel.XUIURL = srv.URL
+	cfg.Panel.APIToken = "tok"
+	coord := NewSyncCoordinator(cfg, st, nil, nil, nil, func() time.Time { return now })
+
+	out, err := coord.SyncPanel(context.Background(), SyncOptions{Trigger: "cli", DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.DryRun || out.Preview == nil {
+		t.Fatalf("dry-run outcome missing preview: %+v", out)
+	}
+	if out.Preview.Current != 15 || out.Preview.Stale != 5 || out.Preview.Total != 20 {
+		t.Fatalf("preview = %+v, want current=15 stale=5 total=20", out.Preview)
+	}
+	if out.Preview.TombstonedByReason[storage.InboundStaleMissingUpstream] != 5 {
+		t.Fatalf("preview reasons = %v, want 5 missing_upstream", out.Preview.TombstonedByReason)
+	}
+	// Nothing from the preview may persist: no tombstones, no claims, no status, no twins.
+	counts, _ := st.InboundCounts()
+	if counts.Current != 20 || counts.Stale != 0 {
+		t.Fatalf("dry-run changed inventory: %+v", counts)
+	}
+	if statuses, _ := st.ListInfraSyncStatuses(storage.InfraSyncTargetPanel); len(statuses) != 0 {
+		t.Fatalf("dry-run wrote sync status: %+v", statuses)
+	}
+	if twins, _ := st.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true}); len(twins) != 0 {
+		t.Fatalf("dry-run wrote twins: %+v", twins)
+	}
+}
+
+func TestSyncPanelTombstonesLegacyInboundsAndIsIdempotent(t *testing.T) {
+	st, err := storage.Open(filepath.Join(t.TempDir(), "legacy-tombstones.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 8, 20, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	// Legacy pre-source-scoped inventory: 20 identities, 14 distinct names.
+	for id := 1; id <= 20; id++ {
+		if err := st.UpsertInbounds([]storage.Inbound{{
+			ID: id, NodeID: "master", Port: uint16(10000 + id), Protocol: "vless",
+			Transport: "tcp", Security: "tls", Tag: fmt.Sprintf("Edge %d", ((id-1)%14)+1),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No separate panel node identities: the panel is the single local identity, so
+	// observed inbounds are attributed to master exactly like the legacy rows.
+	state := &phase3MockPanelState{}
+	for id := 1; id <= 15; id++ {
+		state.inbounds = append(state.inbounds, map[string]any{
+			"id": id, "port": 10000 + id, "listen": "0.0.0.0", "protocol": "vless",
+			"remark": fmt.Sprintf("Edge %d", ((id-1)%14)+1), "tag": fmt.Sprintf("tag-%d", id), "enable": true,
+		})
+	}
+	srv := newPhase3MockPanel(t, state)
+	defer srv.Close()
+
+	cfg := config.Default()
+	cfg.Panel.XUIURL = srv.URL
+	cfg.Panel.APIToken = "panel-token-not-secret"
+	cfg.Panel.NodeID = "master"
+	cfg.DNSManager.PreferChangeEvents = true
+	coord := NewSyncCoordinator(cfg, st, nil, nil, nil, nowFn)
+
+	if _, err := coord.SyncPanel(context.Background(), SyncOptions{Trigger: "startup"}); err != nil {
+		t.Fatalf("initial SyncPanel: %v", err)
+	}
+	counts, err := st.InboundCounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts.Current != 15 || counts.Stale != 5 || counts.Total != 20 {
+		t.Fatalf("after sync counts = %+v, want current=15 stale=5 total=20", counts)
+	}
+	if counts.StaleMissingUpstream != 5 || counts.StaleSuperseded != 0 {
+		t.Fatalf("tombstone reasons = missing:%d superseded:%d, want 5/0", counts.StaleMissingUpstream, counts.StaleSuperseded)
+	}
+	// Inventory sync is read-only against x-ui: subscription/inbound configuration
+	// is never rewritten from CliVPN.
+	if writes := state.writeCalls.Load(); writes != 0 {
+		t.Fatalf("sync issued %d panel write(s)", writes)
+	}
+	rep, err := BuildInfraInventoryReport(st, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 14 is the distinct display-name count over 15 current twins; it is not an
+	// inbound identity count. The 5 retired rows live in the legacy inbounds table.
+	if rep.InboundCount != 15 || rep.StaleInbounds != 0 || rep.TotalInboundRecords != 15 || rep.UniqueInboundNames != 14 {
+		t.Fatalf("report = current:%d stale:%d total:%d unique_names:%d, want 15/0/15/14",
+			rep.InboundCount, rep.StaleInbounds, rep.TotalInboundRecords, rep.UniqueInboundNames)
+	}
+	if rep.DuplicateInboundRows != 2 {
+		t.Fatalf("duplicate-name rows = %d, want 2", rep.DuplicateInboundRows)
+	}
+	statuses, err := st.ListInfraSyncStatuses(storage.InfraSyncTargetPanel)
+	if err != nil || len(statuses) != 1 {
+		t.Fatalf("panel sync status: len=%d err=%v", len(statuses), err)
+	}
+	if statuses[0].RecordsObserved != 15 || statuses[0].CurrentRecords != 15 || statuses[0].StaleRecords != 5 || statuses[0].PrunedRecords != 0 {
+		t.Fatalf("sync status = obs:%d current:%d stale:%d pruned:%d, want 15/15/5/0",
+			statuses[0].RecordsObserved, statuses[0].CurrentRecords, statuses[0].StaleRecords, statuses[0].PrunedRecords)
+	}
+	if !strings.Contains(statuses[0].LastKnownGoodSummary, "stale=5") || !strings.Contains(statuses[0].LastKnownGoodSummary, "total=20") {
+		t.Fatalf("sync summary does not expose stale/total drift: %q", statuses[0].LastKnownGoodSummary)
+	}
+
+	// The change-event no-op path must report current/tombstone counts, not all
+	// rows as "observed".
+	state.eventsFeed = true
+	state.eventsDirty = false
+	noChange, err := coord.SyncPanel(context.Background(), SyncOptions{Trigger: "periodic"})
+	if err != nil {
+		t.Fatalf("change-event no-op SyncPanel: %v", err)
+	}
+	if !noChange.SkippedNoChanges || noChange.RecordsObserved != 15 || noChange.StaleRecords != 5 {
+		t.Fatalf("no-change outcome = skipped:%v obs:%d stale:%d, want true/15/5",
+			noChange.SkippedNoChanges, noChange.RecordsObserved, noChange.StaleRecords)
+	}
+	state.eventsFeed = false
+
+	all, _ := st.InboundsIncludingStale()
+	staleSince := map[int]time.Time{}
+	for _, in := range all {
+		if in.Stale {
+			staleSince[in.ID] = in.StaleSince
+		}
+	}
+
+	// A second identical pass must not duplicate rows or rewrite tombstone times.
+	now = now.Add(time.Minute)
+	if _, err := coord.SyncPanel(context.Background(), SyncOptions{Trigger: "periodic"}); err != nil {
+		t.Fatalf("second SyncPanel: %v", err)
+	}
+	counts2, _ := st.InboundCounts()
+	if counts2 != counts {
+		t.Fatalf("second sync changed counts: %+v -> %+v", counts, counts2)
+	}
+	all2, _ := st.InboundsIncludingStale()
+	if len(all2) != 20 {
+		t.Fatalf("second sync duplicated inbounds: %d", len(all2))
+	}
+	for _, in := range all2 {
+		if ts, ok := staleSince[in.ID]; ok && !ts.Equal(in.StaleSince) {
+			t.Fatalf("tombstone %d rewritten on idempotent sync: %s -> %s", in.ID, ts, in.StaleSince)
 		}
 	}
 }

@@ -20,32 +20,36 @@ type ExternalEndpointSpec struct {
 
 // InboundRevisionSummary carries a redacted, non-credential summary of an inbound revision.
 type InboundRevisionSummary struct {
-	Tag                string   `json:"tag,omitempty"`
-	OriginalRemark     string   `json:"original_remark,omitempty"`
-	DisplayName        string   `json:"display_name,omitempty"`
-	Enable             bool     `json:"enable"`
-	Direct             bool     `json:"direct"`
-	ListenAddr         string   `json:"listen_addr,omitempty"`
-	ListenerPort       uint16   `json:"listener_port"`
-	AdvertisedPort     uint16   `json:"advertised_port,omitempty"`
-	Protocol           string   `json:"protocol"`
-	Transport          string   `json:"transport"`
-	Security           string   `json:"security"`
-	PublicHostnames    []string `json:"public_hostnames,omitempty"`
-	CertSNI            string   `json:"cert_sni,omitempty"`
-	CertNames          []string `json:"cert_names,omitempty"`
-	CertALPN           []string `json:"cert_alpn,omitempty"`
-	HasCertFile        bool     `json:"has_cert_file,omitempty"`
-	RealityServerNames []string `json:"reality_server_names,omitempty"`
-	RealityTarget      string   `json:"reality_target,omitempty"`
-	TransportHost      string   `json:"transport_host,omitempty"`
-	TransportPath      string   `json:"transport_path,omitempty"`
-	TransportMode      string   `json:"transport_mode,omitempty"`
-	ServiceName        string   `json:"service_name,omitempty"`
-	SniffingEnabled    bool     `json:"sniffing_enabled,omitempty"`
-	ObjectiveClass     string   `json:"objective_class"`
-	PresentUpstream    bool     `json:"present_upstream"`
-	MetadataIncomplete bool     `json:"metadata_incomplete,omitempty"`
+	Tag                 string   `json:"tag,omitempty"`
+	OriginalRemark      string   `json:"original_remark,omitempty"`
+	DisplayName         string   `json:"display_name,omitempty"`
+	Enable              bool     `json:"enable"`
+	ExcludeFromSub      bool     `json:"exclude_from_sub,omitempty"`
+	ExcludeFromSubKnown bool     `json:"exclude_from_sub_known,omitempty"`
+	SubEligible         bool     `json:"sub_eligible,omitempty"`
+	SubExclusionReason  string   `json:"sub_exclusion_reason,omitempty"`
+	Direct              bool     `json:"direct"`
+	ListenAddr          string   `json:"listen_addr,omitempty"`
+	ListenerPort        uint16   `json:"listener_port"`
+	AdvertisedPort      uint16   `json:"advertised_port,omitempty"`
+	Protocol            string   `json:"protocol"`
+	Transport           string   `json:"transport"`
+	Security            string   `json:"security"`
+	PublicHostnames     []string `json:"public_hostnames,omitempty"`
+	CertSNI             string   `json:"cert_sni,omitempty"`
+	CertNames           []string `json:"cert_names,omitempty"`
+	CertALPN            []string `json:"cert_alpn,omitempty"`
+	HasCertFile         bool     `json:"has_cert_file,omitempty"`
+	RealityServerNames  []string `json:"reality_server_names,omitempty"`
+	RealityTarget       string   `json:"reality_target,omitempty"`
+	TransportHost       string   `json:"transport_host,omitempty"`
+	TransportPath       string   `json:"transport_path,omitempty"`
+	TransportMode       string   `json:"transport_mode,omitempty"`
+	ServiceName         string   `json:"service_name,omitempty"`
+	SniffingEnabled     bool     `json:"sniffing_enabled,omitempty"`
+	ObjectiveClass      string   `json:"objective_class"`
+	PresentUpstream     bool     `json:"present_upstream"`
+	MetadataIncomplete  bool     `json:"metadata_incomplete,omitempty"`
 }
 
 // InboundDigitalTwinRecord persists one versioned normalized inbound digital twin in SQLite.
@@ -59,56 +63,63 @@ type InboundDigitalTwinRecord struct {
 	NodeID      string `json:"node_id"`
 	// NodeAttribution records whether the node was resolved from authoritative panel
 	// metadata or is explicitly unresolved. It is never guessed from a remark or tag.
-	NodeAttribution       string                 `json:"node_attribution,omitempty"`
-	NodeAttributionSource string                 `json:"node_attribution_source,omitempty"`
-	ServerName            string                 `json:"server_name,omitempty"`
-	InboundID             int                    `json:"inbound_id"`
-	Tag                   string                 `json:"tag,omitempty"`
-	OriginalRemark        string                 `json:"original_remark,omitempty"`
-	DisplayName           string                 `json:"display_name,omitempty"`
-	Enable                bool                   `json:"enable"`
-	Direct                bool                   `json:"direct"`
-	ListenAddr            string                 `json:"listen_addr,omitempty"`
-	ListenerPort          uint16                 `json:"listener_port"`
-	AdvertisedPort        uint16                 `json:"advertised_port,omitempty"`
-	Protocol              string                 `json:"protocol"`
-	Transport             string                 `json:"transport"`
-	Security              string                 `json:"security"`
-	PublicHostnames       []string               `json:"public_hostnames,omitempty"`
-	ExternalEndpoints     []ExternalEndpointSpec `json:"external_endpoints,omitempty"`
-	CertSNI               string                 `json:"cert_sni,omitempty"`
-	CertNames             []string               `json:"cert_names,omitempty"`
-	CertALPN              []string               `json:"cert_alpn,omitempty"`
-	HasCertFile           bool                   `json:"has_cert_file,omitempty"`
-	RealityServerNames    []string               `json:"reality_server_names,omitempty"`
-	RealityTarget         string                 `json:"reality_target,omitempty"`
-	TransportHost         string                 `json:"transport_host,omitempty"`
-	TransportPath         string                 `json:"transport_path,omitempty"`
-	TransportMode         string                 `json:"transport_mode,omitempty"`
-	ServiceName           string                 `json:"service_name,omitempty"`
-	SniffingEnabled       bool                   `json:"sniffing_enabled,omitempty"`
-	ObjectiveClass        string                 `json:"objective_class"`
-	ConfigRevision        string                 `json:"config_revision"`
-	RevisionNumber        int                    `json:"revision_number"`
-	PresentUpstream       bool                   `json:"present_upstream"`
-	Stale                 bool                   `json:"stale"`
-	MetadataIncomplete    bool                   `json:"metadata_incomplete,omitempty"`
-	ParseWarnings         []string               `json:"parse_warnings,omitempty"`
-	ClientCount           int                    `json:"client_count,omitempty"`
-	ActiveClientCount     int                    `json:"active_client_count,omitempty"`
-	ClientCountKnown      bool                   `json:"client_count_known,omitempty"`
-	UpBytes               int64                  `json:"up_bytes,omitempty"`
-	DownBytes             int64                  `json:"down_bytes,omitempty"`
-	TotalBytesLimit       int64                  `json:"total_bytes_limit,omitempty"`
-	ExpiryTimeUnix        int64                  `json:"expiry_time_unix,omitempty"`
-	TrafficCountersKnown  bool                   `json:"traffic_counters_known,omitempty"`
-	Protected             bool                   `json:"protected"`
-	Frozen                bool                   `json:"frozen"`
-	RelatedRecordKeys     []string               `json:"related_record_keys,omitempty"`
-	FirstSeenAt           time.Time              `json:"first_seen_at"`
-	LastSyncedAt          time.Time              `json:"last_synced_at"`
-	LastChangedAt         time.Time              `json:"last_changed_at"`
-	UpdatedAt             time.Time              `json:"updated_at"`
+	NodeAttribution       string `json:"node_attribution,omitempty"`
+	NodeAttributionSource string `json:"node_attribution_source,omitempty"`
+	ServerName            string `json:"server_name,omitempty"`
+	InboundID             int    `json:"inbound_id"`
+	Tag                   string `json:"tag,omitempty"`
+	OriginalRemark        string `json:"original_remark,omitempty"`
+	DisplayName           string `json:"display_name,omitempty"`
+	Enable                bool   `json:"enable"`
+	// ExcludeFromSub mirrors the panel flag only when the panel reported it.
+	// SubEligible is derived, never guessed: unknown metadata yields an explicit
+	// "eligibility_unknown" reason instead of an optimistic true.
+	ExcludeFromSub       bool                   `json:"exclude_from_sub,omitempty"`
+	ExcludeFromSubKnown  bool                   `json:"exclude_from_sub_known,omitempty"`
+	SubEligible          bool                   `json:"sub_eligible,omitempty"`
+	SubExclusionReason   string                 `json:"sub_exclusion_reason,omitempty"`
+	Direct               bool                   `json:"direct"`
+	ListenAddr           string                 `json:"listen_addr,omitempty"`
+	ListenerPort         uint16                 `json:"listener_port"`
+	AdvertisedPort       uint16                 `json:"advertised_port,omitempty"`
+	Protocol             string                 `json:"protocol"`
+	Transport            string                 `json:"transport"`
+	Security             string                 `json:"security"`
+	PublicHostnames      []string               `json:"public_hostnames,omitempty"`
+	ExternalEndpoints    []ExternalEndpointSpec `json:"external_endpoints,omitempty"`
+	CertSNI              string                 `json:"cert_sni,omitempty"`
+	CertNames            []string               `json:"cert_names,omitempty"`
+	CertALPN             []string               `json:"cert_alpn,omitempty"`
+	HasCertFile          bool                   `json:"has_cert_file,omitempty"`
+	RealityServerNames   []string               `json:"reality_server_names,omitempty"`
+	RealityTarget        string                 `json:"reality_target,omitempty"`
+	TransportHost        string                 `json:"transport_host,omitempty"`
+	TransportPath        string                 `json:"transport_path,omitempty"`
+	TransportMode        string                 `json:"transport_mode,omitempty"`
+	ServiceName          string                 `json:"service_name,omitempty"`
+	SniffingEnabled      bool                   `json:"sniffing_enabled,omitempty"`
+	ObjectiveClass       string                 `json:"objective_class"`
+	ConfigRevision       string                 `json:"config_revision"`
+	RevisionNumber       int                    `json:"revision_number"`
+	PresentUpstream      bool                   `json:"present_upstream"`
+	Stale                bool                   `json:"stale"`
+	MetadataIncomplete   bool                   `json:"metadata_incomplete,omitempty"`
+	ParseWarnings        []string               `json:"parse_warnings,omitempty"`
+	ClientCount          int                    `json:"client_count,omitempty"`
+	ActiveClientCount    int                    `json:"active_client_count,omitempty"`
+	ClientCountKnown     bool                   `json:"client_count_known,omitempty"`
+	UpBytes              int64                  `json:"up_bytes,omitempty"`
+	DownBytes            int64                  `json:"down_bytes,omitempty"`
+	TotalBytesLimit      int64                  `json:"total_bytes_limit,omitempty"`
+	ExpiryTimeUnix       int64                  `json:"expiry_time_unix,omitempty"`
+	TrafficCountersKnown bool                   `json:"traffic_counters_known,omitempty"`
+	Protected            bool                   `json:"protected"`
+	Frozen               bool                   `json:"frozen"`
+	RelatedRecordKeys    []string               `json:"related_record_keys,omitempty"`
+	FirstSeenAt          time.Time              `json:"first_seen_at"`
+	LastSyncedAt         time.Time              `json:"last_synced_at"`
+	LastChangedAt        time.Time              `json:"last_changed_at"`
+	UpdatedAt            time.Time              `json:"updated_at"`
 }
 
 // Canonical node attribution states.
@@ -118,6 +129,14 @@ const (
 	// NodeUnresolved is the explicit sentinel used when panel metadata cannot attribute
 	// an inbound to a node. It is never treated as a real node identity.
 	NodeUnresolved = "unresolved"
+)
+
+// Canonical subscription-exclusion reasons. Unknown is explicit: absence of panel
+// metadata is never interpreted as "not excluded".
+const (
+	SubExclusionDisabled = "disabled"
+	SubExclusionExcluded = "excluded"
+	SubExclusionUnknown  = "eligibility_unknown"
 )
 
 // InboundTwinKey returns the stable identity for one inbound twin that survives remark and port changes.
@@ -152,32 +171,36 @@ func (t InboundDigitalTwinRecord) Summary() InboundRevisionSummary {
 	realNames := append([]string(nil), t.RealityServerNames...)
 	sort.Strings(realNames)
 	return InboundRevisionSummary{
-		Tag:                strings.TrimSpace(t.Tag),
-		OriginalRemark:     strings.TrimSpace(t.OriginalRemark),
-		DisplayName:        strings.TrimSpace(t.DisplayName),
-		Enable:             t.Enable,
-		Direct:             t.Direct,
-		ListenAddr:         strings.TrimSpace(t.ListenAddr),
-		ListenerPort:       t.ListenerPort,
-		AdvertisedPort:     t.AdvertisedPort,
-		Protocol:           strings.ToLower(strings.TrimSpace(t.Protocol)),
-		Transport:          strings.ToLower(strings.TrimSpace(t.Transport)),
-		Security:           strings.ToLower(strings.TrimSpace(t.Security)),
-		PublicHostnames:    pubHosts,
-		CertSNI:            strings.ToLower(strings.TrimSpace(t.CertSNI)),
-		CertNames:          certNames,
-		CertALPN:           certALPN,
-		HasCertFile:        t.HasCertFile,
-		RealityServerNames: realNames,
-		RealityTarget:      strings.TrimSpace(t.RealityTarget),
-		TransportHost:      strings.ToLower(strings.TrimSpace(t.TransportHost)),
-		TransportPath:      strings.TrimSpace(t.TransportPath),
-		TransportMode:      strings.ToLower(strings.TrimSpace(t.TransportMode)),
-		ServiceName:        strings.TrimSpace(t.ServiceName),
-		SniffingEnabled:    t.SniffingEnabled,
-		ObjectiveClass:     strings.ToLower(strings.TrimSpace(t.ObjectiveClass)),
-		PresentUpstream:    t.PresentUpstream,
-		MetadataIncomplete: t.MetadataIncomplete,
+		Tag:                 strings.TrimSpace(t.Tag),
+		OriginalRemark:      strings.TrimSpace(t.OriginalRemark),
+		DisplayName:         strings.TrimSpace(t.DisplayName),
+		Enable:              t.Enable,
+		ExcludeFromSub:      t.ExcludeFromSub,
+		ExcludeFromSubKnown: t.ExcludeFromSubKnown,
+		SubEligible:         t.SubEligible,
+		SubExclusionReason:  strings.TrimSpace(t.SubExclusionReason),
+		Direct:              t.Direct,
+		ListenAddr:          strings.TrimSpace(t.ListenAddr),
+		ListenerPort:        t.ListenerPort,
+		AdvertisedPort:      t.AdvertisedPort,
+		Protocol:            strings.ToLower(strings.TrimSpace(t.Protocol)),
+		Transport:           strings.ToLower(strings.TrimSpace(t.Transport)),
+		Security:            strings.ToLower(strings.TrimSpace(t.Security)),
+		PublicHostnames:     pubHosts,
+		CertSNI:             strings.ToLower(strings.TrimSpace(t.CertSNI)),
+		CertNames:           certNames,
+		CertALPN:            certALPN,
+		HasCertFile:         t.HasCertFile,
+		RealityServerNames:  realNames,
+		RealityTarget:       strings.TrimSpace(t.RealityTarget),
+		TransportHost:       strings.ToLower(strings.TrimSpace(t.TransportHost)),
+		TransportPath:       strings.TrimSpace(t.TransportPath),
+		TransportMode:       strings.ToLower(strings.TrimSpace(t.TransportMode)),
+		ServiceName:         strings.TrimSpace(t.ServiceName),
+		SniffingEnabled:     t.SniffingEnabled,
+		ObjectiveClass:      strings.ToLower(strings.TrimSpace(t.ObjectiveClass)),
+		PresentUpstream:     t.PresentUpstream,
+		MetadataIncomplete:  t.MetadataIncomplete,
 	}
 }
 
@@ -265,6 +288,10 @@ func migrateInfraInventory(db *sql.DB) error {
 			original_remark TEXT NOT NULL DEFAULT '',
 			display_name TEXT NOT NULL DEFAULT '',
 			enable INTEGER NOT NULL DEFAULT 1,
+			exclude_from_sub INTEGER NOT NULL DEFAULT 0,
+			exclude_from_sub_known INTEGER NOT NULL DEFAULT 0,
+			sub_eligible INTEGER NOT NULL DEFAULT 0,
+			sub_exclusion_reason TEXT NOT NULL DEFAULT '',
 			direct INTEGER NOT NULL DEFAULT 0,
 			listen_addr TEXT NOT NULL DEFAULT '',
 			listener_port INTEGER NOT NULL DEFAULT 0,
@@ -372,6 +399,10 @@ func migrateInfraInventory(db *sql.DB) error {
 		{name: "identity_key", ddl: "TEXT NOT NULL DEFAULT ''"},
 		{name: "node_attribution", ddl: "TEXT NOT NULL DEFAULT 'resolved'"},
 		{name: "node_attribution_source", ddl: "TEXT NOT NULL DEFAULT 'legacy'"},
+		{name: "exclude_from_sub", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "exclude_from_sub_known", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "sub_eligible", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "sub_exclusion_reason", ddl: "TEXT NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
 	}
@@ -385,7 +416,7 @@ func migrateInfraInventory(db *sql.DB) error {
 }
 
 const twinSelectCols = `twin_key,identity_key,panel_id,node_id,node_attribution,node_attribution_source,server_name,inbound_id,tag,original_remark,display_name,
-	enable,direct,listen_addr,listener_port,advertised_port,protocol,transport,security,
+	enable,exclude_from_sub,exclude_from_sub_known,sub_eligible,sub_exclusion_reason,direct,listen_addr,listener_port,advertised_port,protocol,transport,security,
 	public_hostnames_json,external_endpoints_json,cert_sni,cert_names_json,cert_alpn_json,has_cert_file,
 	reality_server_names_json,reality_target,transport_host,transport_path,transport_mode,service_name,
 	sniffing_enabled,objective_class,config_revision,revision_number,present_upstream,stale,
@@ -395,14 +426,15 @@ const twinSelectCols = `twin_key,identity_key,panel_id,node_id,node_attribution,
 
 func scanTwinRow(scanner interface{ Scan(...any) error }) (InboundDigitalTwinRecord, error) {
 	var r InboundDigitalTwinRecord
-	var enable, direct, hasCert, sniff, present, stale, incomplete, clientKnown, trafficKnown int
+	var enable, exclude, excludeKnown, subEligible, direct, hasCert, sniff, present, stale, incomplete, clientKnown, trafficKnown int
 	var lPort, aPort uint16
 	var pubJSON, extJSON, certNamesJSON, alpnJSON, realNamesJSON, warnJSON, relKeysJSON string
 	var firstAt, syncAt, chgAt, updAt int64
 	if err := scanner.Scan(
 		&r.TwinKey, &r.IdentityKey, &r.PanelID, &r.NodeID, &r.NodeAttribution, &r.NodeAttributionSource,
 		&r.ServerName, &r.InboundID, &r.Tag, &r.OriginalRemark, &r.DisplayName,
-		&enable, &direct, &r.ListenAddr, &lPort, &aPort, &r.Protocol, &r.Transport, &r.Security,
+		&enable, &exclude, &excludeKnown, &subEligible, &r.SubExclusionReason, &direct,
+		&r.ListenAddr, &lPort, &aPort, &r.Protocol, &r.Transport, &r.Security,
 		&pubJSON, &extJSON, &r.CertSNI, &certNamesJSON, &alpnJSON, &hasCert,
 		&realNamesJSON, &r.RealityTarget, &r.TransportHost, &r.TransportPath, &r.TransportMode, &r.ServiceName,
 		&sniff, &r.ObjectiveClass, &r.ConfigRevision, &r.RevisionNumber, &present, &stale,
@@ -413,6 +445,9 @@ func scanTwinRow(scanner interface{ Scan(...any) error }) (InboundDigitalTwinRec
 		return InboundDigitalTwinRecord{}, err
 	}
 	r.Enable = enable == 1
+	r.ExcludeFromSub = exclude == 1
+	r.ExcludeFromSubKnown = excludeKnown == 1
+	r.SubEligible = subEligible == 1
 	r.Direct = direct == 1
 	r.ListenerPort = lPort
 	r.AdvertisedPort = aPort
@@ -686,8 +721,9 @@ func upsertInboundTwinTx(tx *sql.Tx, r InboundDigitalTwinRecord) error {
 		sniffing_enabled,objective_class,config_revision,revision_number,present_upstream,stale,
 		metadata_incomplete,parse_warnings_json,client_count,active_client_count,client_count_known,
 		up_bytes,down_bytes,total_bytes_limit,expiry_time_unix,traffic_counters_known,related_record_keys_json,
-		first_seen_at,last_synced_at,last_changed_at,updated_at
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		first_seen_at,last_synced_at,last_changed_at,updated_at,
+		exclude_from_sub,exclude_from_sub_known,sub_eligible,sub_exclusion_reason
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(twin_key) DO UPDATE SET
 			identity_key=excluded.identity_key,
 			node_id=excluded.node_id,
@@ -737,7 +773,11 @@ func upsertInboundTwinTx(tx *sql.Tx, r InboundDigitalTwinRecord) error {
 			first_seen_at=CASE WHEN inbound_digital_twins.first_seen_at > 0 THEN inbound_digital_twins.first_seen_at ELSE excluded.first_seen_at END,
 			last_synced_at=excluded.last_synced_at,
 			last_changed_at=excluded.last_changed_at,
-			updated_at=excluded.updated_at`,
+			updated_at=excluded.updated_at,
+			exclude_from_sub=excluded.exclude_from_sub,
+			exclude_from_sub_known=excluded.exclude_from_sub_known,
+			sub_eligible=excluded.sub_eligible,
+			sub_exclusion_reason=excluded.sub_exclusion_reason`,
 		r.TwinKey, r.IdentityKey, r.PanelID, r.NodeID, r.NodeAttribution, r.NodeAttributionSource,
 		r.ServerName, r.InboundID, r.Tag, r.OriginalRemark, r.DisplayName,
 		boolInt(r.Enable), boolInt(r.Direct), r.ListenAddr, r.ListenerPort, r.AdvertisedPort, r.Protocol, r.Transport, r.Security,
@@ -747,6 +787,7 @@ func upsertInboundTwinTx(tx *sql.Tx, r InboundDigitalTwinRecord) error {
 		boolInt(r.MetadataIncomplete), string(warnJSON), r.ClientCount, r.ActiveClientCount, boolInt(r.ClientCountKnown),
 		r.UpBytes, r.DownBytes, r.TotalBytesLimit, r.ExpiryTimeUnix, boolInt(r.TrafficCountersKnown), string(relJSON),
 		unixOrZero(r.FirstSeenAt), unixOrZero(r.LastSyncedAt), unixOrZero(r.LastChangedAt), unixOrZero(r.UpdatedAt),
+		boolInt(r.ExcludeFromSub), boolInt(r.ExcludeFromSubKnown), boolInt(r.SubEligible), r.SubExclusionReason,
 	)
 	return err
 }
@@ -782,6 +823,12 @@ func diffTwinSummaries(prev, next InboundDigitalTwinRecord) (string, []string) {
 	}
 	if ps.Enable != ns.Enable {
 		fields = append(fields, "enable")
+	}
+	if ps.ExcludeFromSub != ns.ExcludeFromSub || ps.ExcludeFromSubKnown != ns.ExcludeFromSubKnown {
+		fields = append(fields, "exclude_from_sub")
+	}
+	if ps.SubEligible != ns.SubEligible || ps.SubExclusionReason != ns.SubExclusionReason {
+		fields = append(fields, "sub_eligibility")
 	}
 	if ps.Protocol != ns.Protocol {
 		fields = append(fields, "protocol")
@@ -836,6 +883,9 @@ func diffTwinSummaries(prev, next InboundDigitalTwinRecord) (string, []string) {
 		return "disabled", fields
 	case !ps.Enable && ns.Enable:
 		return "enabled", fields
+	case ps.ExcludeFromSub != ns.ExcludeFromSub || ps.ExcludeFromSubKnown != ns.ExcludeFromSubKnown ||
+		ps.SubEligible != ns.SubEligible || ps.SubExclusionReason != ns.SubExclusionReason:
+		return "sub_eligibility_changed", fields
 	case ps.ListenerPort != ns.ListenerPort || ps.AdvertisedPort != ns.AdvertisedPort:
 		return "port_changed", fields
 	case ps.OriginalRemark != ns.OriginalRemark || ps.Tag != ns.Tag:
@@ -946,7 +996,9 @@ func (s *Store) ListInboundDigitalTwins(f InboundTwinFilter) ([]InboundDigitalTw
 		args = append(args, obj)
 	}
 	if !f.IncludeStale {
-		where = append(where, "present_upstream=1")
+		// present_upstream alone is insufficient: a panel failure marks a twin
+		// stale without clearing its last-known-good presence.
+		where = append(where, "present_upstream=1", "stale=0")
 	}
 
 	q := `SELECT ` + twinSelectCols + ` FROM inbound_digital_twins`

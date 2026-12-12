@@ -104,7 +104,22 @@ type Inbound struct {
 	// SourceKey identifies the authoritative snapshot that observed this row. Empty on
 	// legacy rows written before source-scoped reconciliation.
 	SourceKey string `json:"source_key,omitempty"`
+	// Stale marks a tombstoned inventory row that no authoritative source currently
+	// observes. Tombstones keep identity and history; current queries exclude them.
+	Stale       bool      `json:"stale,omitempty"`
+	StaleSince  time.Time `json:"stale_since,omitempty"`
+	StaleReason string    `json:"stale_reason,omitempty"`
+	LastSeenAt  time.Time `json:"last_seen_at,omitempty"`
 }
+
+// Canonical tombstone reasons. A superseded row is a retired identity for an
+// inbound ID that is still current elsewhere, never a missing inbound.
+const (
+	InboundStaleMissingUpstream  = "missing_upstream"
+	InboundStaleSuperseded       = "superseded"
+	InboundStaleOrphanedClaim    = "orphaned_claim"
+	InboundStaleLegacyUnverified = "legacy_unverified"
+)
 
 // InboundReconcileScope bounds reconciliation to one authoritative source and to a
 // snapshot the caller can prove is complete.
@@ -115,7 +130,15 @@ type InboundReconcileScope struct {
 	// AdoptLegacy allows pre-source rows for observed IDs to be assigned to this source.
 	// It is only honored while no other source exists.
 	AdoptLegacy bool
+	// StaleAfter retires unobserved rows whose newest source claim is older than this
+	// retention window. Zero uses DefaultInboundClaimRetention. Retired rows are
+	// tombstoned, never hard-deleted.
+	StaleAfter time.Duration
 }
+
+// DefaultInboundClaimRetention is how long an unrefreshed source claim keeps an
+// inbound row current. Older claims become tombstones, never hard deletes.
+const DefaultInboundClaimRetention = 7 * 24 * time.Hour
 
 const schema = `
 CREATE TABLE IF NOT EXISTS nodes (
@@ -127,6 +150,8 @@ CREATE TABLE IF NOT EXISTS nodes (
 CREATE TABLE IF NOT EXISTS inbounds (
 	id INTEGER, node_id TEXT, port INTEGER, protocol TEXT, transport TEXT,
 	security TEXT, tag TEXT, direct INTEGER, source_key TEXT NOT NULL DEFAULT '',
+	stale INTEGER NOT NULL DEFAULT 0, stale_since INTEGER NOT NULL DEFAULT 0,
+	stale_reason TEXT NOT NULL DEFAULT '', last_seen_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (id, node_id)
 );
 CREATE TABLE IF NOT EXISTS route_metrics_5m (
@@ -206,6 +231,13 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("schema: %w", err)
 	}
+	// The inbound lifecycle migration is additive, but it still rewrites
+	// tombstones and sync counters. Keep one consistent pre-migration snapshot so
+	// an operator can roll back by restoring the file.
+	if err := backupBeforeLifecycleMigration(db, path); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("pre-migration backup: %w", err)
+	}
 	if err := migrate(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
@@ -220,6 +252,62 @@ func Open(path string) (*Store, error) {
 type colDef struct {
 	name string
 	ddl  string
+}
+
+// backupBeforeLifecycleMigration creates one consistent SQLite snapshot before
+// additive lifecycle columns are applied to an existing database. Fresh databases
+// already have the columns and need no backup. Rollback is restoring the file.
+func backupBeforeLifecycleMigration(db *sql.DB, path string) error {
+	if db == nil || strings.TrimSpace(path) == "" || path == ":memory:" || strings.Contains(path, "mode=memory") {
+		return nil
+	}
+	needed := false
+	for _, req := range []struct{ table, column string }{
+		{"inbounds", "stale"},
+		{"inbound_digital_twins", "exclude_from_sub_known"},
+		{"infra_sync_status", "stale_records"},
+	} {
+		exists, has := tableHasColumn(db, req.table, req.column)
+		if exists && !has {
+			needed = true
+			break
+		}
+	}
+	if !needed {
+		return nil
+	}
+	backup := path + ".pre-lifecycle.bak"
+	if _, err := os.Stat(backup); err == nil {
+		return nil // keep the first rollback point
+	}
+	if _, err := os.Stat(path); err != nil {
+		return nil
+	}
+	escaped := strings.ReplaceAll(backup, "'", "''")
+	_, err := db.Exec(`VACUUM INTO '` + escaped + `'`)
+	return err
+}
+
+func tableHasColumn(db *sql.DB, table, column string) (exists, has bool) {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false, false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return true, false
+		}
+		exists = true
+		if name == column {
+			has = true
+		}
+	}
+	return exists, has
 }
 
 func migrate(db *sql.DB) error {
@@ -249,7 +337,14 @@ func migrate(db *sql.DB) error {
 	}
 	if err := ensureColumns(db, "inbounds", []colDef{
 		{name: "source_key", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "stale", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "stale_since", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "stale_reason", ddl: "TEXT NOT NULL DEFAULT ''"},
+		{name: "last_seen_at", ddl: "INTEGER NOT NULL DEFAULT 0"},
 	}); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_inbounds_current ON inbounds (stale, node_id, id)`); err != nil {
 		return err
 	}
 	if err := ensureColumns(db, "route_metrics_5m", []colDef{
@@ -683,17 +778,30 @@ func (s *Store) UpsertNode(n Node) error {
 	return err
 }
 
-func upsertInboundTx(tx *sql.Tx, i Inbound) error {
+func upsertInboundTx(tx *sql.Tx, i Inbound, now time.Time) error {
 	d := 0
 	if i.Direct {
 		d = 1
 	}
-	_, err := tx.Exec(`INSERT INTO inbounds (id,node_id,port,protocol,transport,security,tag,direct,source_key)
-		VALUES (?,?,?,?,?,?,?,?,?)
+	stale := 0
+	if i.Stale {
+		stale = 1
+	}
+	lastSeen := i.LastSeenAt
+	if lastSeen.IsZero() {
+		lastSeen = now
+	}
+	_, err := tx.Exec(`INSERT INTO inbounds (
+			id,node_id,port,protocol,transport,security,tag,direct,source_key,
+			stale,stale_since,stale_reason,last_seen_at
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id,node_id) DO UPDATE SET port=excluded.port, protocol=excluded.protocol,
 		transport=excluded.transport, security=excluded.security, tag=excluded.tag, direct=excluded.direct,
-		source_key=CASE WHEN excluded.source_key!='' THEN excluded.source_key ELSE inbounds.source_key END`,
-		i.ID, i.NodeID, i.Port, i.Protocol, i.Transport, i.Security, i.Tag, d, i.SourceKey)
+		source_key=CASE WHEN excluded.source_key!='' THEN excluded.source_key ELSE inbounds.source_key END,
+		stale=excluded.stale, stale_since=excluded.stale_since, stale_reason=excluded.stale_reason,
+		last_seen_at=excluded.last_seen_at`,
+		i.ID, i.NodeID, i.Port, i.Protocol, i.Transport, i.Security, i.Tag, d, i.SourceKey,
+		stale, unixOrZero(i.StaleSince), i.StaleReason, unixOrZero(lastSeen))
 	return err
 }
 
@@ -705,28 +813,37 @@ func (s *Store) UpsertInbounds(inbs []Inbound) error {
 		return err
 	}
 	defer tx.Rollback()
+	now := time.Now().UTC()
 	for _, i := range inbs {
-		if err := upsertInboundTx(tx, i); err != nil {
+		if err := upsertInboundTx(tx, i, now); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-// ReconcileInbounds upserts one source's snapshot and, only when the snapshot is complete,
-// removes that source's obsolete rows for observed inbound IDs. Rows belonging to another
-// source are never deleted because they are absent from this observation.
+// ReconcileInbounds upserts one source's complete snapshot and tombstones rows that no
+// longer have fresh evidence. A row is never hard-deleted: stale rows keep their
+// identity, last observation time, and source attribution for history and rollback.
+// Rows still claimed by another source (or claimed within the retention window) stay
+// current because they are absent only from this observation.
 func (s *Store) ReconcileInbounds(scope InboundReconcileScope, inbs []Inbound) error {
-	source := strings.TrimSpace(scope.SourceKey)
-	if source == "" {
-		return errors.New("inbound reconcile source key is required")
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := reconcileInboundsTx(tx, scope, inbs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func reconcileInboundsTx(tx *sql.Tx, scope InboundReconcileScope, inbs []Inbound) error {
+	source := strings.TrimSpace(scope.SourceKey)
+	if source == "" {
+		return errors.New("inbound reconcile source key is required")
+	}
 	observed := map[int]map[string]bool{}
 	for _, i := range inbs {
 		if observed[i.ID] == nil {
@@ -734,14 +851,26 @@ func (s *Store) ReconcileInbounds(scope InboundReconcileScope, inbs []Inbound) e
 		}
 		observed[i.ID][i.NodeID] = true
 	}
-	nowUnix := unixOrZero(time.Now().UTC())
+	now := time.Now().UTC()
+	nowUnix := unixOrZero(now)
+	retention := scope.StaleAfter
+	if retention <= 0 {
+		retention = DefaultInboundClaimRetention
+	}
+	retentionCutoff := nowUnix - int64(retention/time.Second)
+	adoptLegacy := false
 	if scope.Complete {
 		if scope.AdoptLegacy {
-			var otherSources int
-			if err := tx.QueryRow(`SELECT COUNT(DISTINCT source_key) FROM inbounds WHERE source_key <> ''`).Scan(&otherSources); err != nil {
+			// Only another panel snapshot makes legacy ownership ambiguous.
+			// Node-agent sources are monitoring claims, not inbound configuration
+			// authorities, so they must not block adoption or tombstoning.
+			var otherPanelSources int
+			if err := tx.QueryRow(`SELECT COUNT(DISTINCT source_key) FROM inbounds
+				WHERE source_key <> '' AND source_key <> ? AND source_key LIKE 'panel:%'`, source).Scan(&otherPanelSources); err != nil {
 				return err
 			}
-			if otherSources == 0 {
+			adoptLegacy = otherPanelSources == 0
+			if adoptLegacy {
 				rows, err := tx.Query(`SELECT id,node_id FROM inbounds WHERE source_key=''`)
 				if err != nil {
 					return err
@@ -778,8 +907,9 @@ func (s *Store) ReconcileInbounds(scope InboundReconcileScope, inbs []Inbound) e
 				}
 			}
 		}
-		// Retire only this source's claims that a complete snapshot no longer contains.
-		// A shared (id,node) row survives while any other source still claims it.
+		// Retire this source's claims that a complete snapshot no longer contains.
+		// The inbound row itself is tombstoned later, never deleted: a shared
+		// (id,node) row survives while another source still claims it.
 		rows, err := tx.Query(`SELECT id,node_id FROM inbound_claims WHERE source_key=?`, source)
 		if err != nil {
 			return err
@@ -809,17 +939,9 @@ func (s *Store) ReconcileInbounds(scope InboundReconcileScope, inbs []Inbound) e
 			if _, err := tx.Exec(`DELETE FROM inbound_claims WHERE source_key=? AND id=? AND node_id=?`, source, p.id, p.node); err != nil {
 				return err
 			}
-			var remaining int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM inbound_claims WHERE id=? AND node_id=?`, p.id, p.node).Scan(&remaining); err != nil {
-				return err
-			}
-			if remaining == 0 {
-				if _, err := tx.Exec(`DELETE FROM inbounds WHERE id=? AND node_id=?`, p.id, p.node); err != nil {
-					return err
-				}
-			}
 		}
 	}
+	// Refresh claims for the observed snapshot before deciding what is stale.
 	for _, i := range inbs {
 		if _, err := tx.Exec(`INSERT INTO inbound_claims (source_key,id,node_id,observed_at) VALUES (?,?,?,?)
 			ON CONFLICT(source_key,id,node_id) DO UPDATE SET observed_at=excluded.observed_at`,
@@ -829,11 +951,180 @@ func (s *Store) ReconcileInbounds(scope InboundReconcileScope, inbs []Inbound) e
 	}
 	for _, i := range inbs {
 		i.SourceKey = source
-		if err := upsertInboundTx(tx, i); err != nil {
+		i.Stale = false
+		i.StaleSince = time.Time{}
+		if i.LastSeenAt.IsZero() {
+			i.LastSeenAt = now
+		}
+		if err := upsertInboundTx(tx, i, now); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if scope.Complete {
+		// Tombstone rows without a fresh claim. Historical data is preserved in place;
+		// current queries filter stale=0. The three retire reasons are:
+		//   1. this source no longer observes the row,
+		//   2. an adopted legacy row is absent from the authoritative snapshot,
+		//   3. every remaining claim is older than the retention window.
+		if _, err := tx.Exec(`UPDATE inbounds SET
+			stale=1,
+			stale_since=CASE WHEN stale_since>0 THEN stale_since ELSE ? END
+			WHERE stale=0
+			  AND NOT EXISTS (
+				SELECT 1 FROM inbound_claims c
+				WHERE c.id=inbounds.id AND c.node_id=inbounds.node_id AND c.observed_at>=?
+			  )
+			  AND (
+				source_key=?
+				OR (source_key='' AND ?)
+				OR EXISTS (SELECT 1 FROM inbound_claims c WHERE c.id=inbounds.id AND c.node_id=inbounds.node_id)
+			  )`, nowUnix, retentionCutoff, source, boolInt(adoptLegacy)); err != nil {
+			return err
+		}
+		if err := classifyInboundTombstonesTx(tx, source, observed, adoptLegacy); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// InboundReconcilePreview is the read-only result of applying one snapshot inside a
+// rolled-back transaction. It reports exactly what would be tombstoned and what stays.
+type InboundReconcilePreview struct {
+	Current            int            `json:"current"`
+	Stale              int            `json:"stale"`
+	Total              int            `json:"total"`
+	PreservedCurrent   int            `json:"preserved_current"`
+	NewlyTombstoned    []Inbound      `json:"newly_tombstoned,omitempty"`
+	TombstonedByReason map[string]int `json:"tombstoned_by_reason,omitempty"`
+}
+
+// PreviewInboundReconcile runs the real reconciliation inside a transaction and rolls
+// it back, so the dry-run can never change inventory, claims, or history.
+func (s *Store) PreviewInboundReconcile(scope InboundReconcileScope, inbs []Inbound) (InboundReconcilePreview, error) {
+	var out InboundReconcilePreview
+	if s == nil || s.db == nil {
+		return out, errors.New("storage is not initialized")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback()
+
+	beforeCurrent, err := inboundKeySetTx(tx, false)
+	if err != nil {
+		return out, err
+	}
+	beforeStale, err := inboundKeySetTx(tx, true)
+	if err != nil {
+		return out, err
+	}
+	if err := reconcileInboundsTx(tx, scope, inbs); err != nil {
+		return out, err
+	}
+	rows, err := tx.Query(`SELECT ` + inboundSelectCols + ` FROM inbounds WHERE stale=1 ORDER BY node_id,id`)
+	if err != nil {
+		return out, err
+	}
+	afterStale, err := scanInboundRows(rows)
+	if err != nil {
+		return out, err
+	}
+	afterCurrent, err := inboundKeySetTx(tx, false)
+	if err != nil {
+		return out, err
+	}
+	out.TombstonedByReason = map[string]int{}
+	for _, r := range afterStale {
+		k := fmt.Sprintf("%s|%d", r.NodeID, r.ID)
+		if !beforeStale[k] {
+			out.NewlyTombstoned = append(out.NewlyTombstoned, r)
+			out.TombstonedByReason[firstNonEmptyStr(r.StaleReason, "unclassified")]++
+		}
+	}
+	for k := range beforeCurrent {
+		if afterCurrent[k] {
+			out.PreservedCurrent++
+		}
+	}
+	out.Current = len(afterCurrent)
+	out.Stale = len(afterStale)
+	out.Total = out.Current + out.Stale
+	return out, nil
+}
+
+func inboundKeySetTx(tx *sql.Tx, stale bool) (map[string]bool, error) {
+	rows, err := tx.Query(`SELECT id,node_id FROM inbounds WHERE stale=?`, boolInt(stale))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id int
+		var node string
+		if err := rows.Scan(&id, &node); err != nil {
+			return nil, err
+		}
+		out[fmt.Sprintf("%s|%d", node, id)] = true
+	}
+	return out, rows.Err()
+}
+
+// classifyInboundTombstonesTx labels why a row was retired. The label is what
+// keeps a superseded identity (same inbound still current under another node
+// attribution) from being reported as a missing inbound.
+func classifyInboundTombstonesTx(tx *sql.Tx, source string, observed map[int]map[string]bool, adoptLegacy bool) error {
+	rows, err := tx.Query(`SELECT id,node_id,source_key,COALESCE(stale_reason,'') FROM inbounds WHERE stale=1`)
+	if err != nil {
+		return err
+	}
+	type tomb struct {
+		node, src, reason string
+		inboundID         int
+	}
+	var todos []tomb
+	for rows.Next() {
+		var t tomb
+		if err := rows.Scan(&t.inboundID, &t.node, &t.src, &t.reason); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		next := t.reason
+		switch {
+		case observed[t.inboundID] != nil:
+			next = InboundStaleSuperseded
+		case next == "":
+			switch {
+			case t.src == source:
+				next = InboundStaleMissingUpstream
+			case t.src == "" && adoptLegacy:
+				// The authoritative source has adopted the legacy namespace, so an
+				// absent legacy ID is a genuine missing upstream record.
+				next = InboundStaleMissingUpstream
+			case t.src == "":
+				next = InboundStaleLegacyUnverified
+			default:
+				next = InboundStaleOrphanedClaim
+			}
+		}
+		if next != t.reason {
+			t.reason = next
+			todos = append(todos, t)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	for _, t := range todos {
+		if _, err := tx.Exec(`UPDATE inbounds SET stale_reason=? WHERE id=? AND node_id=?`, t.reason, t.inboundID, t.node); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func migrateInboundClaims(db *sql.DB) error {
@@ -867,23 +1158,46 @@ func (s *Store) Nodes() ([]Node, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) Inbounds() ([]Inbound, error) {
-	rows, err := s.db.Query(`SELECT id,node_id,port,protocol,transport,security,tag,direct,COALESCE(source_key,'') FROM inbounds ORDER BY node_id,id`)
-	if err != nil {
-		return nil, err
-	}
+const inboundSelectCols = `id,node_id,port,protocol,transport,security,tag,direct,COALESCE(source_key,''),
+	stale,stale_since,COALESCE(stale_reason,''),last_seen_at`
+
+func scanInboundRows(rows *sql.Rows) ([]Inbound, error) {
 	defer rows.Close()
 	var out []Inbound
 	for rows.Next() {
 		var i Inbound
-		var d int
-		if err := rows.Scan(&i.ID, &i.NodeID, &i.Port, &i.Protocol, &i.Transport, &i.Security, &i.Tag, &d, &i.SourceKey); err != nil {
+		var d, stale int
+		var staleSince, lastSeen int64
+		if err := rows.Scan(&i.ID, &i.NodeID, &i.Port, &i.Protocol, &i.Transport, &i.Security,
+			&i.Tag, &d, &i.SourceKey, &stale, &staleSince, &i.StaleReason, &lastSeen); err != nil {
 			return nil, err
 		}
 		i.Direct = d == 1
+		i.Stale = stale == 1
+		i.StaleSince = timeFromUnix(staleSince)
+		i.LastSeenAt = timeFromUnix(lastSeen)
 		out = append(out, i)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) scanInbounds(query string, args ...any) ([]Inbound, error) {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return scanInboundRows(rows)
+}
+
+// Inbounds returns current (non-tombstoned) inbound inventory rows.
+func (s *Store) Inbounds() ([]Inbound, error) {
+	return s.scanInbounds(`SELECT ` + inboundSelectCols + ` FROM inbounds WHERE stale=0 ORDER BY node_id,id`)
+}
+
+// InboundsIncludingStale returns every inventory row, including tombstones kept for
+// history. Use it only for diagnostics, never for live matching or current counts.
+func (s *Store) InboundsIncludingStale() ([]Inbound, error) {
+	return s.scanInbounds(`SELECT ` + inboundSelectCols + ` FROM inbounds ORDER BY node_id,id`)
 }
 
 // Cell is one ISP x Inbound aggregation for the health matrix.

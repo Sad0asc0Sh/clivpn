@@ -19,30 +19,42 @@ import (
 // InfraInventoryReport captures the unified persisted digital twin inventory, dependency graph,
 // unmatched entities, and ambiguous associations for operator CLI and diagnostics.
 type InfraInventoryReport struct {
-	GeneratedAt         time.Time                           `json:"generated_at"`
-	PanelCount          int                                 `json:"panel_count"`
-	NodeCount           int                                 `json:"node_count"`
-	InboundCount        int                                 `json:"inbound_count"`
-	EnabledCount        int                                 `json:"enabled_count"`
-	DisabledCount       int                                 `json:"disabled_count"`
-	StaleInbounds       int                                 `json:"stale_inbounds"`
-	ProtectedInbounds   int                                 `json:"protected_inbounds"`
-	FrozenInbounds      int                                 `json:"frozen_inbounds"`
-	SpeedInbounds       int                                 `json:"speed_inbounds"`
-	GamingInbounds      int                                 `json:"gaming_inbounds"`
-	UnknownObjectiveCnt int                                 `json:"unknown_objective_inbounds"`
-	EdgeCount           int                                 `json:"edge_count"`
-	VerifiedEdges       int                                 `json:"verified_edges"`
-	UnmatchedDNSCount   int                                 `json:"unmatched_dns_count"`
-	UnmatchedInboundCnt int                                 `json:"unmatched_inbound_count"`
-	AmbiguousCount      int                                 `json:"ambiguous_count"`
-	Diagnostics         []InventoryDiagnostic               `json:"diagnostics,omitempty"`
-	DiagnosticCounts    map[string]int                      `json:"diagnostic_counts,omitempty"`
-	Inbounds            []storage.InboundDigitalTwinRecord  `json:"inbounds"`
-	Edges               []storage.InfraDependencyEdgeRecord `json:"edges"`
-	UnmatchedDNSRecords []storage.DiscoveredDNSRecord       `json:"unmatched_dns_records"`
-	UnmatchedInbounds   []storage.InboundDigitalTwinRecord  `json:"unmatched_inbounds"`
-	AmbiguousEdges      []storage.InfraDependencyEdgeRecord `json:"ambiguous_edges"`
+	GeneratedAt time.Time `json:"generated_at"`
+	PanelCount  int       `json:"panel_count"`
+	NodeCount   int       `json:"node_count"`
+	// InboundCount is the number of current inbound identities. StaleInbounds and
+	// TotalInboundRecords are reported separately so a tombstone or a repeated display
+	// name can never be mistaken for a live inbound.
+	InboundCount             int                                 `json:"inbound_count"`
+	EnabledCount             int                                 `json:"enabled_count"`
+	DisabledCount            int                                 `json:"disabled_count"`
+	StaleInbounds            int                                 `json:"stale_inbounds"`
+	TotalInboundRecords      int                                 `json:"total_inbound_records"`
+	UniqueInboundNames       int                                 `json:"unique_inbound_names"`
+	DuplicateInboundRows     int                                 `json:"duplicate_inbound_rows"`
+	ProtectedInbounds        int                                 `json:"protected_inbounds"`
+	FrozenInbounds           int                                 `json:"frozen_inbounds"`
+	SpeedInbounds            int                                 `json:"speed_inbounds"`
+	GamingInbounds           int                                 `json:"gaming_inbounds"`
+	UnknownObjectiveCnt      int                                 `json:"unknown_objective_inbounds"`
+	SubEligibleInbounds      int                                 `json:"sub_eligible_inbounds"`
+	SubExcludedInbounds      int                                 `json:"sub_excluded_inbounds"`
+	SubEligibilityUnknown    int                                 `json:"sub_eligibility_unknown"`
+	ClientAttachments        int                                 `json:"client_attachments"`
+	ClientAttachmentsKnown   int                                 `json:"client_attachments_known"`
+	EdgeCount                int                                 `json:"edge_count"`
+	VerifiedEdges            int                                 `json:"verified_edges"`
+	UnmatchedDNSCount        int                                 `json:"unmatched_dns_count"`
+	UnmatchedInboundCnt      int                                 `json:"unmatched_inbound_count"`
+	StaleUnmatchedInboundCnt int                                 `json:"stale_unmatched_inbound_count"`
+	AmbiguousCount           int                                 `json:"ambiguous_count"`
+	Diagnostics              []InventoryDiagnostic               `json:"diagnostics,omitempty"`
+	DiagnosticCounts         map[string]int                      `json:"diagnostic_counts,omitempty"`
+	Inbounds                 []storage.InboundDigitalTwinRecord  `json:"inbounds"`
+	Edges                    []storage.InfraDependencyEdgeRecord `json:"edges"`
+	UnmatchedDNSRecords      []storage.DiscoveredDNSRecord       `json:"unmatched_dns_records"`
+	UnmatchedInbounds        []storage.InboundDigitalTwinRecord  `json:"unmatched_inbounds"`
+	AmbiguousEdges           []storage.InfraDependencyEdgeRecord `json:"ambiguous_edges"`
 }
 
 // InventoryDiagnostic explains why one resource remains unmatched, ambiguous, stale, or
@@ -109,6 +121,8 @@ func BuildInboundDigitalTwinWithAttribution(panelID, nodeID, serverName string, 
 		OriginalRemark:        remark,
 		DisplayName:           displayName,
 		Enable:                inb.Enable,
+		ExcludeFromSub:        inb.ExcludeFromSub,
+		ExcludeFromSubKnown:   inb.ExcludeFromSubKnown,
 		Direct:                inb.Direct,
 		ListenAddr:            strings.TrimSpace(inb.Listen),
 		ListenerPort:          inb.Port,
@@ -141,6 +155,18 @@ func BuildInboundDigitalTwinWithAttribution(panelID, nodeID, serverName string, 
 		TotalBytesLimit:       inb.TotalBytesLimit,
 		ExpiryTimeUnix:        inb.ExpiryTimeUnix,
 		TrafficCountersKnown:  inb.TrafficCountersKnown,
+	}
+	switch {
+	case !inb.Enable:
+		tw.SubExclusionReason = storage.SubExclusionDisabled
+	case !inb.ExcludeFromSubKnown:
+		// Absence of the panel flag is explicit uncertainty, never an
+		// optimistic "eligible".
+		tw.SubExclusionReason = storage.SubExclusionUnknown
+	case inb.ExcludeFromSub:
+		tw.SubExclusionReason = storage.SubExclusionExcluded
+	default:
+		tw.SubEligible = true
 	}
 	tw.ConfigRevision = storage.ComputeInboundConfigRevision(tw)
 	return tw
@@ -1066,16 +1092,42 @@ func BuildInfraInventoryReport(store *storage.Store, now time.Time) (InfraInvent
 	}
 	twinByKey := make(map[string]storage.InboundDigitalTwinRecord, len(twins))
 	panelSet := make(map[string]bool)
+	allNames := make(map[string]bool)
+	currentRowsByName := make(map[string]int)
 	for _, tw := range twins {
 		twinByKey[tw.TwinKey] = tw
 		panelSet[tw.PanelID] = true
+		name := strings.TrimSpace(tw.DisplayName)
+		if name != "" {
+			allNames[name] = true
+		}
+		if tw.Stale || !tw.PresentUpstream {
+			// A tombstone is counted only as stale. It never contributes to enabled,
+			// objective, protection, or frozen counters for the live inventory.
+			rep.StaleInbounds++
+			continue
+		}
+		rep.InboundCount++
+		if name != "" {
+			currentRowsByName[name]++
+		}
 		if tw.Enable {
 			rep.EnabledCount++
 		} else {
 			rep.DisabledCount++
 		}
-		if tw.Stale || !tw.PresentUpstream {
-			rep.StaleInbounds++
+		if tw.SubEligible {
+			rep.SubEligibleInbounds++
+		}
+		switch tw.SubExclusionReason {
+		case storage.SubExclusionExcluded:
+			rep.SubExcludedInbounds++
+		case storage.SubExclusionUnknown:
+			rep.SubEligibilityUnknown++
+		}
+		if tw.ClientCountKnown {
+			rep.ClientAttachments += tw.ClientCount
+			rep.ClientAttachmentsKnown++
 		}
 		if tw.Protected {
 			rep.ProtectedInbounds++
@@ -1094,7 +1146,13 @@ func BuildInfraInventoryReport(store *storage.Store, now time.Time) (InfraInvent
 		}
 	}
 	rep.PanelCount = len(panelSet)
-	rep.InboundCount = len(twins)
+	rep.TotalInboundRecords = len(twins)
+	rep.UniqueInboundNames = len(allNames)
+	for _, n := range currentRowsByName {
+		if n > 1 {
+			rep.DuplicateInboundRows += n
+		}
+	}
 	rep.Inbounds = twins
 	rep.Edges = edges
 	rep.EdgeCount = len(edges)
@@ -1122,7 +1180,13 @@ func BuildInfraInventoryReport(store *storage.Store, now time.Time) (InfraInvent
 		}
 	}
 	rep.UnmatchedDNSCount = len(rep.UnmatchedDNSRecords)
-	rep.UnmatchedInboundCnt = len(rep.UnmatchedInbounds)
+	for _, tw := range rep.UnmatchedInbounds {
+		if tw.Stale || !tw.PresentUpstream {
+			rep.StaleUnmatchedInboundCnt++
+		} else {
+			rep.UnmatchedInboundCnt++
+		}
+	}
 	rep.AmbiguousCount = len(rep.AmbiguousEdges)
 	rep.Diagnostics = buildInventoryDiagnostics(twins, edges, dnsRecs)
 	rep.DiagnosticCounts = map[string]int{}
@@ -1130,6 +1194,74 @@ func BuildInfraInventoryReport(store *storage.Store, now time.Time) (InfraInvent
 		rep.DiagnosticCounts[d.Classification]++
 	}
 	return rep, nil
+}
+
+// CountInboundIdentities returns the union of current and tombstoned panel inbound
+// identities across the legacy inbounds table and the digital twin table. Identity is
+// panel-scoped inbound ID (source_key/panel_id + inbound ID), never a node label or a
+// display name: node attribution can change while the inbound stays the same. A row
+// retired in one table is not stale while the other table still observes the identity.
+func CountInboundIdentities(store *storage.Store) (current, stale, total int, err error) {
+	if store == nil {
+		return 0, 0, 0, errors.New("storage is not initialized")
+	}
+	currentSet := map[string]bool{}
+	staleSet := map[string]bool{}
+	twins, err := store.ListInboundDigitalTwins(storage.InboundTwinFilter{IncludeStale: true})
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	panelIDs := map[string]bool{}
+	for _, tw := range twins {
+		if p := strings.TrimSpace(tw.PanelID); p != "" {
+			panelIDs[p] = true
+		}
+	}
+	// With one panel, unattributed legacy rows belong to that panel's identity
+	// namespace. With several panels they stay explicitly unattributed.
+	legacyPanel := ""
+	if len(panelIDs) == 1 {
+		for p := range panelIDs {
+			legacyPanel = p
+		}
+	}
+	legacy, err := store.InboundsIncludingStale()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	for _, i := range legacy {
+		k := inboundLogicalKey(i.SourceKey, legacyPanel, i.ID)
+		if i.Stale {
+			staleSet[k] = true
+		} else {
+			currentSet[k] = true
+		}
+	}
+	for _, tw := range twins {
+		k := inboundLogicalKey("", tw.PanelID, tw.InboundID)
+		if tw.Stale || !tw.PresentUpstream {
+			staleSet[k] = true
+		} else {
+			currentSet[k] = true
+		}
+	}
+	for k := range currentSet {
+		delete(staleSet, k)
+	}
+	current = len(currentSet)
+	stale = len(staleSet)
+	return current, stale, current + stale, nil
+}
+
+func inboundLogicalKey(sourceKey, panelID string, inboundID int) string {
+	src := strings.TrimPrefix(strings.TrimSpace(sourceKey), "panel:")
+	if src == "" {
+		src = strings.TrimSpace(panelID)
+	}
+	if src == "" {
+		src = "legacy"
+	}
+	return fmt.Sprintf("%s|%d", src, inboundID)
 }
 
 // buildInventoryDiagnostics explains each unresolved or uncertain association. It is

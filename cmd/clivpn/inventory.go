@@ -19,7 +19,8 @@ const inventoryCLIUsage = `Usage: clivpn inventory <subcommand> [options]
 
 Subcommands:
   status                            Show digital twin, DNS discovery, sync status, and dependency graph summary
-  sync                              Trigger read-only on-demand synchronization (panel, DNS, health, graph)
+  sync [--dry-run]                  Trigger read-only on-demand synchronization (panel, DNS, health, graph);
+                                    --dry-run previews panel tombstones without writing
   drift                             Inspect detected configuration and dependency drift history
   inbounds                          List versioned inbound digital twins across panels and nodes
   inbound --node NODE --id ID       Inspect one inbound digital twin, edges, and revision history
@@ -133,14 +134,14 @@ func runInventoryStatusCLI(out io.Writer, args []string) error {
 		return writeJSONOut(out, map[string]any{
 			"generated_at":         now,
 			"discovery_executed":   len(dnsZones) > 0,
-			"twin_sync_executed":   rep.InboundCount > 0,
+			"twin_sync_executed":   rep.TotalInboundRecords > 0,
 			"discovered_dns_count": len(dnsRecs),
 			"dns_zones":            dnsZones,
 			"inventory":            rep,
 		})
 	}
 	fmt.Fprintf(out, "Infrastructure Inventory Status (%s)\n", now.Format(time.RFC3339))
-	if rep.InboundCount == 0 && len(dnsZones) == 0 {
+	if rep.TotalInboundRecords == 0 && len(dnsZones) == 0 {
 		fmt.Fprintln(out, "  State: discovery and inbound twin sync have not persisted records yet")
 		return nil
 	}
@@ -168,15 +169,19 @@ func runInventoryStatusCLI(out io.Writer, args []string) error {
 		}
 	}
 	fmt.Fprintf(out, "  Panels/Nodes:         panels=%d nodes=%d\n", rep.PanelCount, rep.NodeCount)
-	fmt.Fprintf(out, "  Inbound Twins:        total=%d enabled=%d disabled=%d stale=%d protected=%d frozen=%d\n",
-		rep.InboundCount, rep.EnabledCount, rep.DisabledCount, rep.StaleInbounds, rep.ProtectedInbounds, rep.FrozenInbounds)
+	fmt.Fprintf(out, "  Inbound Twins:        current=%d total=%d enabled=%d disabled=%d stale=%d unique_names=%d duplicate_name_rows=%d protected=%d frozen=%d\n",
+		rep.InboundCount, rep.TotalInboundRecords, rep.EnabledCount, rep.DisabledCount, rep.StaleInbounds,
+		rep.UniqueInboundNames, rep.DuplicateInboundRows, rep.ProtectedInbounds, rep.FrozenInbounds)
+	fmt.Fprintf(out, "  Subscription:         eligible=%d excluded=%d disabled=%d unknown=%d | client attachments=%d in %d inbounds (per-inbound, unique clients unknown)\n",
+		rep.SubEligibleInbounds, rep.SubExcludedInbounds, rep.DisabledCount, rep.SubEligibilityUnknown,
+		rep.ClientAttachments, rep.ClientAttachmentsKnown)
 	fmt.Fprintf(out, "  Objective Split:      speed=%d gaming=%d unknown=%d\n", rep.SpeedInbounds, rep.GamingInbounds, rep.UnknownObjectiveCnt)
 	fmt.Fprintf(out, "  DNS Discovery:        zones=%d records=%d record_level_unmatched=%d ambiguous=%d missing_upstream=%d\n",
 		len(dnsZones), len(dnsRecs), zoneUnmatched, zoneAmbiguous, zoneMissing)
 	fmt.Fprintf(out, "  Registry Reconciliation: endpoints=%d authorized=%d ownership_verified=%d managed_records=%d\n",
 		len(eps), authorized, ownershipVerified, len(managedRecs))
-	fmt.Fprintf(out, "  Graph Association:    edges=%d graph_verified=%d ambiguous=%d unmatched_dns=%d unmatched_inbounds=%d\n",
-		rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount, rep.UnmatchedDNSCount, rep.UnmatchedInboundCnt)
+	fmt.Fprintf(out, "  Graph Association:    edges=%d graph_verified=%d ambiguous=%d unmatched_dns=%d unmatched_inbounds=%d unmatched_stale=%d\n",
+		rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount, rep.UnmatchedDNSCount, rep.UnmatchedInboundCnt, rep.StaleUnmatchedInboundCnt)
 	fmt.Fprintf(out, "  Authorized Resources: protected_inbounds=%d frozen_services=%d\n", rep.ProtectedInbounds, rep.FrozenInbounds)
 	fmt.Fprintln(out, "  Note: graph_verified counts evidence-backed dependency edges, not verified service ownership; authorization is reported under Registry Reconciliation.")
 	for _, z := range dnsZones {
@@ -747,8 +752,9 @@ func runInventorySyncCLI(out io.Writer, args []string) error {
 	cfgPath := fs.String("config", "", "config path")
 	scope := fs.String("scope", "all", "sync scope (all|panel|dns|health)")
 	forceFull := fs.Bool("force-full", false, "force full DNS discovery bypassing change-event cache")
+	dryRun := fs.Bool("dry-run", false, "preview panel lifecycle reconciliation without writing")
 	jsonOut := fs.Bool("json", false, "output json")
-	usageText := "Usage: clivpn inventory sync [--scope all|panel|dns|health] [--force-full] [--config PATH] [--json]\n"
+	usageText := "Usage: clivpn inventory sync [--scope all|panel|dns|health] [--force-full] [--dry-run] [--config PATH] [--json]\n"
 	if shown, err := parseFlagsOrHelp(fs, reorderFlagsAndPositional(args, inventoryValueFlags), out, usageText); err != nil {
 		return err
 	} else if shown {
@@ -770,9 +776,14 @@ func runInventorySyncCLI(out io.Writer, args []string) error {
 		Trigger:      "cli",
 		ForceFullDNS: *forceFull,
 		Timeout:      45 * time.Second,
+		DryRun:       *dryRun,
+	}
+	normScope := strings.ToLower(strings.TrimSpace(*scope))
+	if *dryRun && normScope != "" && normScope != "all" && normScope != "panel" {
+		return fmt.Errorf("--dry-run supports only --scope all|panel (no side effects on dns/health)")
 	}
 	ctx := context.Background()
-	switch strings.ToLower(strings.TrimSpace(*scope)) {
+	switch normScope {
 	case "", "all":
 		res, serr := rt.SyncAll(ctx, opts)
 		if *jsonOut {
@@ -781,8 +792,11 @@ func runInventorySyncCLI(out io.Writer, args []string) error {
 		}
 		fmt.Fprintf(out, "Synchronization Complete (run=%s):\n", res.SyncRunID)
 		if res.PanelOutcome != nil {
-			fmt.Fprintf(out, "  Panel:  status=%s mode=%s records=%d drift=%d err=%s\n",
-				res.PanelOutcome.Status, res.PanelOutcome.SyncMode, res.PanelOutcome.RecordsObserved, res.PanelOutcome.DriftDetected, invOrDash(res.PanelOutcome.Error))
+			fmt.Fprintf(out, "  Panel:  status=%s mode=%s records=%d current=%d stale=%d pruned=%d drift=%d err=%s\n",
+				res.PanelOutcome.Status, res.PanelOutcome.SyncMode, res.PanelOutcome.RecordsObserved,
+				res.PanelOutcome.CurrentRecords, res.PanelOutcome.StaleRecords, res.PanelOutcome.PrunedRecords,
+				res.PanelOutcome.DriftDetected, invOrDash(res.PanelOutcome.Error))
+			printPanelPreview(out, res.PanelOutcome)
 		}
 		if res.DNSOutcome != nil {
 			fmt.Fprintf(out, "  DNS:    status=%s mode=%s records=%d drift=%d err=%s\n",
@@ -800,7 +814,9 @@ func runInventorySyncCLI(out io.Writer, args []string) error {
 			_ = writeJSONOut(out, o)
 			return serr
 		}
-		fmt.Fprintf(out, "Panel Sync: status=%s mode=%s records=%d drift=%d\n", o.Status, o.SyncMode, o.RecordsObserved, o.DriftDetected)
+		fmt.Fprintf(out, "Panel Sync: status=%s mode=%s records=%d current=%d stale=%d pruned=%d drift=%d\n",
+			o.Status, o.SyncMode, o.RecordsObserved, o.CurrentRecords, o.StaleRecords, o.PrunedRecords, o.DriftDetected)
+		printPanelPreview(out, &o)
 		return serr
 	case "dns":
 		o, serr := rt.Sync.SyncDNS(ctx, opts)
@@ -820,6 +836,31 @@ func runInventorySyncCLI(out io.Writer, args []string) error {
 		return serr
 	default:
 		return fmt.Errorf("invalid --scope %q (want all|panel|dns|health)", *scope)
+	}
+}
+
+func printPanelPreview(out io.Writer, o *automation.SyncTargetOutcome) {
+	if o == nil || !o.DryRun || o.Preview == nil {
+		return
+	}
+	p := o.Preview
+	fmt.Fprintf(out, "  Dry-run (no writes): current=%d stale=%d total=%d preserved_current=%d twins_would_be_stale=%d\n",
+		p.Current, p.Stale, p.Total, p.PreservedCurrent, o.TwinsWouldBeStale)
+	reasons := make([]string, 0, len(p.TombstonedByReason))
+	for reason := range p.TombstonedByReason {
+		reasons = append(reasons, reason)
+	}
+	sort.Strings(reasons)
+	for _, reason := range reasons {
+		fmt.Fprintf(out, "    would tombstone by reason %s=%d\n", reason, p.TombstonedByReason[reason])
+	}
+	for i, in := range p.NewlyTombstoned {
+		if i >= 50 {
+			fmt.Fprintf(out, "    … (%d more)\n", len(p.NewlyTombstoned)-i)
+			break
+		}
+		fmt.Fprintf(out, "    would tombstone: %s/%d tag=%q stale_since=%s\n",
+			in.NodeID, in.ID, in.Tag, in.StaleSince.Format(time.RFC3339))
 	}
 }
 

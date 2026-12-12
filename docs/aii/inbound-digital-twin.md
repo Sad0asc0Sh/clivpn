@@ -12,6 +12,7 @@ Implemented in `internal/xui/client.go` (`Inbound`, `PanelIdentity`, `parseStrea
   - `RealityTarget`, `RealityServerNames`: Reality decoy destination (`target`/`dest`) and `serverNames`—kept strictly separate from `PublicHostnames` and never storing private/shortId secrets.
   - `TransportHost`, `TransportPath`, `TransportMode`, `ServiceName`: Transport-level headers/paths (`wsSettings`, `httpupgradeSettings`, `xhttpSettings`/`splithttpSettings`, `grpcSettings`).
 - **Aggregate-only counters & credential redaction**: Extracts only `ClientCount`, `ActiveClientCount`, `ClientCountKnown`, `UpBytes`, `DownBytes`, `TotalBytesLimit`, `ExpiryTimeUnix`, and `TrafficCountersKnown`. Client UUIDs, passwords, Reality private keys, subscription tokens, and raw `settings`/`streamSettings` blobs are never persisted in `inbound_digital_twins`.
+- **Subscription eligibility is evidence, not a guess**: `exclude_from_sub`/`excludeFromSub` is read only when the panel actually sends it (top-level or inside `settings`). A twin is `SubEligible` only when `enable=true` and the flag is known false; otherwise `SubExclusionReason` is `disabled`, `excluded`, or `eligibility_unknown`. `ClientCount` is a per-inbound attachment aggregate, never a unique-client claim.
 
 ## 3. Versioned SQLite Digital Twin & Rollback Strategy
 Implemented via additive `migrateInfraInventory(db)` in `internal/storage/infra_inventory.go`:
@@ -19,7 +20,9 @@ Implemented via additive `migrateInfraInventory(db)` in `internal/storage/infra_
 - **`inbound_revision_history`**: Appends immutable transition rows (`initial`, `config_changed`, `missing_upstream`, `restored`) whenever structural `ConfigRevision` changes (excluding volatile traffic counters), recording `ChangedFields`, `PreviousSummaryJSON`, and `CurrentSummaryJSON`.
 - **Stale vs Deletion semantics**:
   - `ReconcileInboundTwinsSnapshot` marks missing inbounds `present_upstream = 0`, `stale = 1` ONLY on complete panel snapshots and preserves historical twin and revision rows.
-  - `MarkPanelTwinsStale` preserves prior successful twins when panel sync fails or times out.
+  - A failed panel fetch/login does not mark twins stale: the last-known-good snapshot stays current and the failure is recorded in `infra_sync_status` (`unavailable`, preserved `last_success_at`/cursor/summary). `MarkPanelTwinsStale` remains available for explicit operator/diagnostic use. Current queries filter both `present_upstream = 1` and `stale = 0`.
+  - Legacy `inbounds` rows are source-scoped and tombstoned (`stale = 1`, `stale_since`, `stale_reason`) instead of hard-deleted. `Inbounds()` returns only current rows; `InboundsIncludingStale()` is diagnostic-only. A complete snapshot retires this source's claims and adopted legacy rows, and claims older than the 7-day retention window are retired too (`InboundReconcileScope.StaleAfter` overrides it).
+  - `stale_reason` separates `missing_upstream`, `superseded` (the inbound ID is still current under another node attribution), `orphaned_claim`, and `legacy_unverified`. Counts report current identities, tombstones, total records, and distinct display names separately: a display name is never an inbound identity.
 - **Objective classification**: Assigns `ObjectiveClass` (`speed` vs `gaming`) via `optimizer.PurposeFromTitle`.
 - **Rollback**: Existing `inbounds`, `nodes`, `service_endpoints`, and `inbound_protections` tables remain untouched and continue synchronizing normally; downgrading safely ignores the three additive inventory tables (`inbound_digital_twins`, `inbound_revision_history`, `infra_dependency_edges`).
 

@@ -43,6 +43,10 @@ type Inbound struct {
 	Remark    string `json:"remark"`
 	Enable    bool   `json:"enable"`
 	Direct    bool   `json:"direct"`
+	// ExcludeFromSub is the panel's subscription-exclusion flag. Known is false when
+	// the upstream response did not carry the field at all; it is never guessed.
+	ExcludeFromSub      bool `json:"exclude_from_sub,omitempty"`
+	ExcludeFromSubKnown bool `json:"exclude_from_sub_known,omitempty"`
 
 	PanelID string `json:"panel_id,omitempty"`
 	// PanelNodeID is the authoritative node association reported by the panel, if any.
@@ -383,6 +387,8 @@ func (c *Client) parseInboundsBody(body []byte) ([]Inbound, error) {
 		Tag            string          `json:"tag"`
 		Remark         string          `json:"remark"`
 		Enable         bool            `json:"enable"`
+		ExcludeFromSub json.RawMessage `json:"exclude_from_sub"`
+		ExcludeAlt     json.RawMessage `json:"excludeFromSub"`
 		Up             *int64          `json:"up"`
 		Down           *int64          `json:"down"`
 		Total          *int64          `json:"total"`
@@ -425,6 +431,12 @@ func (c *Client) parseInboundsBody(body []byte) ([]Inbound, error) {
 		parseStreamMetadata(r.StreamSettings, &i)
 		parseSettingsMetadata(r.Settings, &i)
 		parseSniffingMetadata(r.Sniffing, &i)
+		if raw, ok := firstRawValue(r.ExcludeFromSub, r.ExcludeAlt); ok && !i.ExcludeFromSubKnown {
+			if v, ok := parseRawBool(raw); ok {
+				i.ExcludeFromSub = v
+				i.ExcludeFromSubKnown = true
+			}
+		}
 		if len(bytes.TrimSpace(r.ExternalProxy)) > 0 {
 			mergeExternalProxies(r.ExternalProxy, &i)
 		}
@@ -698,6 +710,58 @@ func parseSettingsMetadata(raw json.RawMessage, dst *Inbound) {
 		}
 		dst.ActiveClientCount = active
 	}
+	if !dst.ExcludeFromSubKnown {
+		for _, key := range []string{"exclude_from_sub", "excludeFromSub"} {
+			if v, ok := obj[key]; ok {
+				if b, ok := v.(bool); ok {
+					dst.ExcludeFromSub = b
+					dst.ExcludeFromSubKnown = true
+					break
+				}
+			}
+		}
+	}
+}
+
+func firstRawValue(raws ...json.RawMessage) (json.RawMessage, bool) {
+	for _, raw := range raws {
+		if t := bytes.TrimSpace(raw); len(t) > 0 && !bytes.Equal(t, []byte("null")) {
+			return raw, true
+		}
+	}
+	return nil, false
+}
+
+// parseRawBool accepts the JSON shapes panels use for boolean columns (bool,
+// 0/1 number, and "true"/"1" strings) without ever treating absence as false.
+func parseRawBool(raw json.RawMessage) (bool, bool) {
+	t := bytes.TrimSpace(raw)
+	if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+		return false, false
+	}
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(t))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return false, false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case json.Number:
+		n, err := x.Int64()
+		return err == nil && n != 0, err == nil
+	case float64:
+		return x != 0, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(x)) {
+		case "1", "true", "yes", "on":
+			return true, true
+		case "0", "false", "no", "off":
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func parseSniffingMetadata(raw json.RawMessage, dst *Inbound) {

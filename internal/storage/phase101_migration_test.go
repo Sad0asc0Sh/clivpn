@@ -59,12 +59,23 @@ func TestV1111LegacyInboundFixtureReconcilesAttribution(t *testing.T) {
 	if got := countInboundID(inbs, 1); got != 1 {
 		t.Fatalf("expected exactly one row for inbound 1 after re-attribution, got %d: %+v", got, inbs)
 	}
-	if got := countInboundID(inbs, 2); got != 1 {
-		t.Fatalf("unobserved inbound 2 must be preserved, got %d: %+v", got, inbs)
+	// Inbound 2 is absent from the authoritative snapshot: it is tombstoned for
+	// current views but never deleted from history.
+	if got := countInboundID(inbs, 2); got != 0 {
+		t.Fatalf("unobserved inbound 2 must not remain current, got %d: %+v", got, inbs)
 	}
 	for _, in := range inbs {
 		if in.ID == 1 && in.NodeID != NodeUnresolved {
-			t.Fatalf("obsolete attribution row survived: %+v", in)
+			t.Fatalf("obsolete attribution row survived as current: %+v", in)
+		}
+	}
+	all, _ := st.InboundsIncludingStale()
+	if got := countInboundID(all, 2); got != 1 {
+		t.Fatalf("unobserved inbound 2 must be preserved as a tombstone, got %d: %+v", got, all)
+	}
+	for _, in := range all {
+		if in.ID == 2 && !in.Stale {
+			t.Fatalf("inbound 2 must be marked stale: %+v", in)
 		}
 	}
 

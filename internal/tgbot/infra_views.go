@@ -272,16 +272,22 @@ func (b *Bot) autoInventoryView(_ context.Context) (string, *InlineKeyboardMarku
 	}
 
 	if isEN {
-		fmt.Fprintf(&sb, "• <b>Inbounds:</b> <b>%d</b> (matched=<b>%d</b>, unmatched=<b>%d</b>, enabled=%d, stale=%d, protected=%d, frozen=%d)\n",
-			rep.InboundCount, matchedInbounds, rep.UnmatchedInboundCnt, rep.EnabledCount, rep.StaleInbounds, rep.ProtectedInbounds, rep.FrozenInbounds)
+		fmt.Fprintf(&sb, "• <b>Inbounds:</b> current=<b>%d</b> (matched=<b>%d</b>, unmatched=<b>%d</b>, stale_unmatched=%d, enabled=%d, stale=%d, total records=%d, unique names=%d, duplicate-name rows=%d, sub_eligible=%d, sub_excluded=%d, sub_unknown=%d, client_attachments=%d in %d inbounds, protected=%d, frozen=%d)\n",
+			rep.InboundCount, matchedInbounds, rep.UnmatchedInboundCnt, rep.StaleUnmatchedInboundCnt, rep.EnabledCount, rep.StaleInbounds,
+			rep.TotalInboundRecords, rep.UniqueInboundNames, rep.DuplicateInboundRows,
+			rep.SubEligibleInbounds, rep.SubExcludedInbounds, rep.SubEligibilityUnknown,
+			rep.ClientAttachments, rep.ClientAttachmentsKnown, rep.ProtectedInbounds, rep.FrozenInbounds)
 		fmt.Fprintf(&sb, "• <b>Objectives &amp; Graph:</b> Speed=%d | Gaming=%d | Unknown=%d | Edges=<b>%d</b> (verified=%d, ambiguous=<b>%d</b>)\n",
 			rep.SpeedInbounds, rep.GamingInbounds, rep.UnknownObjectiveCnt, rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount)
 		fmt.Fprintf(&sb, "• <b>Drift Events (24h):</b> <b>%d</b>\n", driftCount)
 		fmt.Fprintf(&sb, "• <b>Diagnostics:</b> %d (details: <code>clivpn inventory diagnose</code>)\n", len(rep.Diagnostics))
 		sb.WriteString("• <b>Provider &amp; Panel Connectivity:</b>\n")
 	} else {
-		fmt.Fprintf(&sb, "• <b>اینباندها:</b> <b>%d</b> (تطبیق‌یافته=<b>%d</b>، بدون‌نگاشت=<b>%d</b>، فعال=%d، کهنه=%d، قفل=%d، فریز=%d)\n",
-			rep.InboundCount, matchedInbounds, rep.UnmatchedInboundCnt, rep.EnabledCount, rep.StaleInbounds, rep.ProtectedInbounds, rep.FrozenInbounds)
+		fmt.Fprintf(&sb, "• <b>اینباندها:</b> جاری=<b>%d</b> (تطبیق‌یافته=<b>%d</b>، بدون‌نگاشت=<b>%d</b>، بدون‌نگاشت کهنه=%d، فعال=%d، کهنه=%d، کل رکورد=%d، نام یکتا=%d، رکورد با نام تکراری=%d، واجد ساب=%d، مستثنا=%d، نامشخص=%d، اتصال کلاینت=%d در %d اینباند، قفل=%d، فریز=%d)\n",
+			rep.InboundCount, matchedInbounds, rep.UnmatchedInboundCnt, rep.StaleUnmatchedInboundCnt, rep.EnabledCount, rep.StaleInbounds,
+			rep.TotalInboundRecords, rep.UniqueInboundNames, rep.DuplicateInboundRows,
+			rep.SubEligibleInbounds, rep.SubExcludedInbounds, rep.SubEligibilityUnknown,
+			rep.ClientAttachments, rep.ClientAttachmentsKnown, rep.ProtectedInbounds, rep.FrozenInbounds)
 		fmt.Fprintf(&sb, "• <b>اهداف و گراف:</b> Speed=%d | Gaming=%d | نامشخص=%d | یال=<b>%d</b> (تایید=%d، مبهم=<b>%d</b>)\n",
 			rep.SpeedInbounds, rep.GamingInbounds, rep.UnknownObjectiveCnt, rep.EdgeCount, rep.VerifiedEdges, rep.AmbiguousCount)
 		fmt.Fprintf(&sb, "• <b>تغییرات پیکربندی (۲۴ساعت):</b> <b>%d</b>\n", driftCount)
@@ -296,11 +302,11 @@ func (b *Bot) autoInventoryView(_ context.Context) (string, *InlineKeyboardMarku
 	} else {
 		for _, ss := range syncStatuses {
 			modeTxt := nonEmptyStr(ss.SyncMode, "-")
-			fmt.Fprintf(&sb, "  ↳ <code>%s</code>: <b>%s</b> (mode=%s, obs=%d, last=%s)\n",
+			fmt.Fprintf(&sb, "  ↳ <code>%s</code>: <b>%s</b> (mode=%s, obs=%d, current=%d, stale=%d, pruned=%d, drift=%d, last=%s)\n",
 				html.EscapeString(sanitizeTGText(ss.ProviderName+"/"+ss.TargetType)),
 				html.EscapeString(localizeSyncStatus(b.cfg.Language, ss.Status)),
 				html.EscapeString(modeTxt),
-				ss.RecordsObserved,
+				ss.RecordsObserved, ss.CurrentRecords, ss.StaleRecords, ss.PrunedRecords, ss.DriftDetectedCount,
 				html.EscapeString(formatSyncTimeLabel(b.cfg.Language, ss.LastSuccessAt)))
 		}
 	}
@@ -369,10 +375,11 @@ func (b *Bot) infraSyncNowView(ctx context.Context) (string, *InlineKeyboardMark
 			sb.WriteString("<b>🔄 همگام‌سازی زنده فقط‌خواندنی زیرساخت</b>\n\n")
 		}
 		if res.PanelOutcome != nil {
-			fmt.Fprintf(&sb, "• Panel (3x-ui): <b>%s</b> (mode=%s, inbounds=%d, drift=%d)\n",
+			fmt.Fprintf(&sb, "• Panel (3x-ui): <b>%s</b> (mode=%s, observed=%d, current=%d, stale=%d, pruned=%d, drift=%d)\n",
 				html.EscapeString(localizeSyncStatus(b.cfg.Language, res.PanelOutcome.Status)),
 				html.EscapeString(res.PanelOutcome.SyncMode),
-				res.PanelOutcome.RecordsObserved, res.PanelOutcome.DriftDetected)
+				res.PanelOutcome.RecordsObserved, res.PanelOutcome.CurrentRecords, res.PanelOutcome.StaleRecords,
+				res.PanelOutcome.PrunedRecords, res.PanelOutcome.DriftDetected)
 			if res.PanelOutcome.Error != "" {
 				fmt.Fprintf(&sb, "  ⚠️ %s\n", html.EscapeString(sanitizeTGText(res.PanelOutcome.Error)))
 			}
@@ -576,12 +583,13 @@ func (b *Bot) infraInboundsViewPage(_ context.Context, page int) (string, *Inlin
 			} else if !tw.Enable {
 				stateTag = "disabled"
 			}
-			fmt.Fprintf(&sb, "• <code>%s/%d</code> <b>%s</b> [%s/%s/%s]\n  port=%s obj=%s state=%s prot=%v auth=%s sub=%s\n",
+			fmt.Fprintf(&sb, "• <code>%s/%d</code> <b>%s</b> [%s/%s/%s]\n  port=%s obj=%s state=%s prot=%v auth=%s sub_eligible=%v sub_reason=%s clients=%d hosts=%s\n",
 				html.EscapeString(sanitizeTGText(tw.NodeID)), tw.InboundID,
 				html.EscapeString(sanitizeTGText(tw.DisplayName)),
 				html.EscapeString(tw.Protocol), html.EscapeString(nonEmptyStr(tw.Transport, "-")), html.EscapeString(nonEmptyStr(tw.Security, "-")),
 				html.EscapeString(ports), html.EscapeString(tw.ObjectiveClass), html.EscapeString(stateTag),
-				tw.Protected, html.EscapeString(authSt), html.EscapeString(hosts))
+				tw.Protected, html.EscapeString(authSt), tw.SubEligible, html.EscapeString(nonEmptyStr(tw.SubExclusionReason, "-")),
+				tw.ClientCount, html.EscapeString(hosts))
 			lbl := fmt.Sprintf("🔍 %s/%d %s", sanitizeTGText(tw.NodeID), tw.InboundID, truncateField(sanitizeTGText(tw.DisplayName), 20))
 			rows = append(rows, []InlineKeyboardButton{
 				button(lbl, fmt.Sprintf("infra:d:%s:%d", shortInfraRef(tw.TwinKey), safePage)),

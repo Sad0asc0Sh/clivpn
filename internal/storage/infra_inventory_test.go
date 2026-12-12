@@ -150,6 +150,26 @@ func TestInboundDigitalTwinMigrationVersioningAndProtections(t *testing.T) {
 		t.Fatalf("expected node-2/1 retained as stale+missing_upstream, got ok=%v tw=%+v", ok, tw2Missing)
 	}
 
+	// Re-appearing upstream restores the same identity without deleting history or
+	// losing operator frozen state.
+	if _, err := st.ReconcileInboundTwinsSnapshot("panel-main", true, []InboundDigitalTwinRecord{tMaster1Renamed, tNode2_1}, now.Add(4*time.Minute+30*time.Second)); err != nil {
+		t.Fatalf("restore reconcile: %v", err)
+	}
+	tw2Restored, ok, _ := st.GetInboundDigitalTwin("node-2", 1)
+	if !ok || !tw2Restored.PresentUpstream || tw2Restored.Stale || !tw2Restored.Frozen || tw2Restored.RevisionNumber != 3 {
+		t.Fatalf("expected node-2/1 restored with frozen state and revision 3, got ok=%v tw=%+v", ok, tw2Restored)
+	}
+	restoredHist, _ := st.ListInboundRevisionHistory(tw2Restored.TwinKey, 10)
+	sawRestored := false
+	for _, h := range restoredHist {
+		if h.ChangeKind == "restored" {
+			sawRestored = true
+		}
+	}
+	if !sawRestored {
+		t.Fatalf("restore transition not recorded: %+v", restoredHist)
+	}
+
 	// Sync error marks remaining active twins stale without deleting them.
 	if err := st.MarkPanelTwinsStale("panel-main", now.Add(5*time.Minute)); err != nil {
 		t.Fatalf("MarkPanelTwinsStale: %v", err)
@@ -157,6 +177,45 @@ func TestInboundDigitalTwinMigrationVersioningAndProtections(t *testing.T) {
 	tw1Stale, _, _ := st.GetInboundDigitalTwin("master", 1)
 	if !tw1Stale.Stale {
 		t.Fatalf("expected master/1 marked stale on panel error")
+	}
+	if tw1Stale.ClientCount != 20 || !tw1Stale.ClientCountKnown {
+		t.Fatalf("client attachment aggregate lost on tombstone: %+v", tw1Stale)
+	}
+	// A stale twin must never be returned as current: present_upstream can still be
+	// 1 from the last known good snapshot.
+	active, err := st.ListInboundDigitalTwins(InboundTwinFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tw := range active {
+		if tw.Stale {
+			t.Fatalf("stale twin returned by current filter: %+v", tw)
+		}
+	}
+	if len(active) != 0 {
+		t.Fatalf("expected no current twins after panel-wide stale mark, got %d", len(active))
+	}
+
+	// Same inbound ID and same port on different nodes must stay two identities.
+	samePortA := InboundDigitalTwinRecord{TwinKey: InboundTwinKey("panel-main", "master", 7), PanelID: "panel-main", NodeID: "master", InboundID: 7, ListenerPort: 443, Protocol: "vless", PresentUpstream: true}
+	samePortB := InboundDigitalTwinRecord{TwinKey: InboundTwinKey("panel-main", "node-2", 7), PanelID: "panel-main", NodeID: "node-2", InboundID: 7, ListenerPort: 443, Protocol: "vless", PresentUpstream: true}
+	samePortA.ConfigRevision = ComputeInboundConfigRevision(samePortA)
+	samePortB.ConfigRevision = ComputeInboundConfigRevision(samePortB)
+	if _, err := st.ReconcileInboundTwinsSnapshot("panel-main", true, []InboundDigitalTwinRecord{samePortA, samePortB}, now.Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ReconcileInboundTwinsSnapshot("panel-main", true, []InboundDigitalTwinRecord{samePortA, samePortB}, now.Add(7*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	allTwins, _ := st.ListInboundDigitalTwins(InboundTwinFilter{IncludeStale: true})
+	samePort := 0
+	for _, tw := range allTwins {
+		if tw.InboundID == 7 && tw.ListenerPort == 443 {
+			samePort++
+		}
+	}
+	if samePort != 2 {
+		t.Fatalf("same id+port on different nodes was merged: %d", samePort)
 	}
 
 	// Ensure schema contains zero secret columns or leakage.

@@ -45,6 +45,9 @@ type InfraSyncStatusRecord struct {
 	SupportsEvents        bool      `json:"supports_events"`
 	ConsecutiveFailures   int       `json:"consecutive_failures"`
 	RecordsObserved       int       `json:"records_observed"`
+	CurrentRecords        int       `json:"current_records"`
+	StaleRecords          int       `json:"stale_records"`
+	PrunedRecords         int       `json:"pruned_records"`
 	DriftDetectedCount    int       `json:"drift_detected_count"`
 	LastCursor            string    `json:"last_cursor,omitempty"`
 	LastKnownGoodRevision string    `json:"last_known_good_revision,omitempty"`
@@ -106,6 +109,9 @@ func migrateInfraSync(db *sql.DB) error {
 			supports_events INTEGER NOT NULL DEFAULT 0,
 			consecutive_failures INTEGER NOT NULL DEFAULT 0,
 			records_observed INTEGER NOT NULL DEFAULT 0,
+			current_records INTEGER NOT NULL DEFAULT 0,
+			stale_records INTEGER NOT NULL DEFAULT 0,
+			pruned_records INTEGER NOT NULL DEFAULT 0,
 			drift_detected_count INTEGER NOT NULL DEFAULT 0,
 			last_cursor TEXT NOT NULL DEFAULT '',
 			last_known_good_revision TEXT NOT NULL DEFAULT '',
@@ -148,6 +154,13 @@ func migrateInfraSync(db *sql.DB) error {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
 		}
+	}
+	if err := ensureColumns(db, "infra_sync_status", []colDef{
+		{name: "current_records", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "stale_records", ddl: "INTEGER NOT NULL DEFAULT 0"},
+		{name: "pruned_records", ddl: "INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		return err
 	}
 	return ensureColumns(db, "infra_drift_events", []colDef{
 		{name: "change_origin", ddl: "TEXT NOT NULL DEFAULT 'unknown'"},
@@ -203,10 +216,10 @@ func (s *Store) FinishInfraSyncSuccess(rec InfraSyncStatusRecord) error {
 	status := firstNonEmptyStr(rec.Status, InfraSyncStatusOK)
 	_, err := s.db.Exec(`INSERT INTO infra_sync_status (
 		target_key,target_type,provider_name,display_name,sync_mode,status,in_progress,supports_events,
-		consecutive_failures,records_observed,drift_detected_count,last_cursor,
+		consecutive_failures,records_observed,current_records,stale_records,pruned_records,drift_detected_count,last_cursor,
 		last_known_good_revision,last_known_good_summary,last_error,last_duration_ms,
 		last_attempt_at,last_success_at,updated_at
-	) VALUES (?,?,?,?,?,?,0,?,0,?,?,?,?,?,'',?,?,?,?)
+	) VALUES (?,?,?,?,?,?,0,?,0,?,?,?,?,?,?,?,?,'',?,?,?,?)
 		ON CONFLICT(target_key) DO UPDATE SET
 			target_type=CASE WHEN excluded.target_type<>'' THEN excluded.target_type ELSE infra_sync_status.target_type END,
 			provider_name=CASE WHEN excluded.provider_name<>'' THEN excluded.provider_name ELSE infra_sync_status.provider_name END,
@@ -217,6 +230,9 @@ func (s *Store) FinishInfraSyncSuccess(rec InfraSyncStatusRecord) error {
 			supports_events=excluded.supports_events,
 			consecutive_failures=0,
 			records_observed=excluded.records_observed,
+			current_records=excluded.current_records,
+			stale_records=excluded.stale_records,
+			pruned_records=excluded.pruned_records,
 			drift_detected_count=excluded.drift_detected_count,
 			last_cursor=CASE WHEN excluded.last_cursor<>'' THEN excluded.last_cursor ELSE infra_sync_status.last_cursor END,
 			last_known_good_revision=CASE WHEN excluded.last_known_good_revision<>'' THEN excluded.last_known_good_revision ELSE infra_sync_status.last_known_good_revision END,
@@ -228,7 +244,7 @@ func (s *Store) FinishInfraSyncSuccess(rec InfraSyncStatusRecord) error {
 			updated_at=excluded.updated_at`,
 		strings.TrimSpace(rec.TargetKey), strings.TrimSpace(rec.TargetType), strings.TrimSpace(rec.ProviderName),
 		strings.TrimSpace(rec.DisplayName), strings.TrimSpace(rec.SyncMode), status, boolInt(rec.SupportsEvents),
-		rec.RecordsObserved, rec.DriftDetectedCount, rec.LastCursor,
+		rec.RecordsObserved, rec.CurrentRecords, rec.StaleRecords, rec.PrunedRecords, rec.DriftDetectedCount, rec.LastCursor,
 		rec.LastKnownGoodRevision, rec.LastKnownGoodSummary, rec.LastDurationMs,
 		unixOrZero(rec.LastAttemptAt), unixOrZero(rec.LastSuccessAt), unixOrZero(rec.UpdatedAt),
 	)
@@ -298,7 +314,8 @@ func scanInfraSyncStatusRow(scanner interface{ Scan(...any) error }) (InfraSyncS
 	var attemptAt, successAt, updAt int64
 	if err := scanner.Scan(
 		&r.TargetKey, &r.TargetType, &r.ProviderName, &r.DisplayName, &r.SyncMode, &r.Status,
-		&inProg, &supEvents, &r.ConsecutiveFailures, &r.RecordsObserved, &r.DriftDetectedCount,
+		&inProg, &supEvents, &r.ConsecutiveFailures, &r.RecordsObserved, &r.CurrentRecords,
+		&r.StaleRecords, &r.PrunedRecords, &r.DriftDetectedCount,
 		&r.LastCursor, &r.LastKnownGoodRevision, &r.LastKnownGoodSummary, &r.LastError, &r.LastDurationMs,
 		&attemptAt, &successAt, &updAt,
 	); err != nil {
@@ -313,7 +330,7 @@ func scanInfraSyncStatusRow(scanner interface{ Scan(...any) error }) (InfraSyncS
 }
 
 const infraSyncSelectCols = `target_key,target_type,provider_name,display_name,sync_mode,status,
-	in_progress,supports_events,consecutive_failures,records_observed,drift_detected_count,last_cursor,
+	in_progress,supports_events,consecutive_failures,records_observed,current_records,stale_records,pruned_records,drift_detected_count,last_cursor,
 	last_known_good_revision,last_known_good_summary,last_error,last_duration_ms,
 	last_attempt_at,last_success_at,updated_at`
 

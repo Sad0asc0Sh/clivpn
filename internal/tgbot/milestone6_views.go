@@ -512,6 +512,8 @@ func (b *Bot) uxInfraViewPage(ctx context.Context, page int) (string, *InlineKey
 	}
 	nodes, _ := b.deps.Store.Nodes()
 	inbs, _ := b.deps.Store.Inbounds()
+	allInbs, _ := b.deps.Store.InboundsIncludingStale()
+	staleInbs := len(allInbs) - len(inbs)
 	prots, _ := b.deps.Store.ListInboundProtections()
 	protMap := map[string]bool{}
 	for _, p := range prots {
@@ -545,11 +547,12 @@ func (b *Bot) uxInfraViewPage(ctx context.Context, page int) (string, *InlineKey
 			online++
 		}
 	}
-	fmt.Fprintf(&sb, "• %s: <b>%d/%d</b> | %s: <b>%d</b> | %s: <b>%d</b>\n",
+	fmt.Fprintf(&sb, "• %s: <b>%d/%d</b> | %s: <b>%d</b> (%s: %d) | %s: <b>%d</b>\n",
 		localized(b.cfg.Language, "سرورهای آنلاین", "Online servers"), online, len(nodes),
-		localized(b.cfg.Language, "کل اینباندها", "Inbounds"), len(inbs),
+		localized(b.cfg.Language, "اینباندهای جاری", "Current inbounds"), len(inbs),
+		localized(b.cfg.Language, "کهنه", "stale"), staleInbs,
 		localized(b.cfg.Language, "اینباندهای قفل‌شده", "Protected"), len(prots))
-	if invRep, ierr := automation.BuildInfraInventoryReport(b.deps.Store, now); ierr == nil && invRep.InboundCount > 0 {
+	if invRep, ierr := automation.BuildInfraInventoryReport(b.deps.Store, now); ierr == nil && invRep.TotalInboundRecords > 0 {
 		matched := invRep.InboundCount - invRep.UnmatchedInboundCnt
 		if matched < 0 {
 			matched = 0

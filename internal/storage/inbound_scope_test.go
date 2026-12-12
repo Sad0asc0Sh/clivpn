@@ -86,6 +86,31 @@ func TestReconcileInboundsSharedPairSurvivesWhileAnotherSourceClaimsIt(t *testin
 	}
 }
 
+func TestReconcileInboundsLegacyAdoptionIgnoresNodeAgentSources(t *testing.T) {
+	st := openScopeStore(t)
+	if err := st.UpsertInbounds([]Inbound{{ID: 1, NodeID: "master", Port: 443}}); err != nil {
+		t.Fatal(err)
+	}
+	// A node-agent source is monitoring evidence, not another inbound authority.
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "node:agent-1", Complete: true}, []Inbound{{ID: 2, NodeID: "agent-1", Port: 8443}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReconcileInbounds(InboundReconcileScope{SourceKey: "panel:p1", Complete: true, AdoptLegacy: true}, []Inbound{{ID: 1, NodeID: "master", Port: 443}}); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := st.Inbounds()
+	byID := map[int]Inbound{}
+	for _, in := range list {
+		byID[in.ID] = in
+	}
+	if byID[1].SourceKey != "panel:p1" {
+		t.Fatalf("legacy row was not adopted despite only node sources: %+v", byID[1])
+	}
+	if byID[2].SourceKey != "node:agent-1" || byID[2].Stale {
+		t.Fatalf("node source row was disturbed: %+v", byID[2])
+	}
+}
+
 func TestReconcileInboundsLegacyAdoptionRequiresSingleSource(t *testing.T) {
 	st := openScopeStore(t)
 	// Legacy row written before source-scoped reconciliation.

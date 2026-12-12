@@ -14,6 +14,47 @@ import (
 	"clivpn/internal/xui"
 )
 
+func TestAutoInventoryViewSeparatesNamesStaleAndSubCounts(t *testing.T) {
+	st := testStore(t)
+	now := time.Date(2026, 12, 8, 20, 0, 0, 0, time.UTC)
+	var twins []storage.InboundDigitalTwinRecord
+	for id := 1; id <= 20; id++ {
+		enable := true
+		exclude := false
+		if id <= 7 {
+			enable = false
+		} else if id <= 10 {
+			exclude = true
+		}
+		twins = append(twins, automation.BuildInboundDigitalTwin("panel-ui", "master", "Master", xui.Inbound{
+			ID: id, Port: uint16(20000 + id), Protocol: "vless", Transport: "tcp", Security: "tls",
+			Remark: fmt.Sprintf("Edge %d", ((id-1)%14)+1), Enable: enable,
+			ExcludeFromSub: exclude, ExcludeFromSubKnown: true,
+			ClientCount: 2, ClientCountKnown: true,
+		}))
+	}
+	if _, err := automation.SyncMultiNodeXUIInventory(st, "panel-ui", twins, true, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := automation.SyncMultiNodeXUIInventory(st, "panel-ui", twins[:15], true, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	b := &Bot{cfg: Config{Language: "en"}, deps: Dependencies{Store: st}}
+	text, _, err := b.autoInventoryView(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"current=<b>15</b>", "stale=5", "total records=20", "unique names=14",
+		"sub_eligible=5", "sub_excluded=3", "sub_unknown=0",
+		"client_attachments=30 in 15 inbounds",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("inventory view missing %q:\n%s", want, text)
+		}
+	}
+}
+
 func TestPhase3TelegramInfraDashboardPaginationAuthAndRedaction(t *testing.T) {
 	mock := newMockTelegram(t)
 	st := testStore(t)
